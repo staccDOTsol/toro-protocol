@@ -4,9 +4,20 @@ Single unified **Anchor v2 (`anchor-lang = "=2.0.0-rc.4"`, Pinocchio `#![no_std]
 
 1. **Appreciating-Floor StakePool LST Launchpad** (`programs/toro-protocol/src/launchpad.rs`): permissionless launch of Token-2022 transfer-fee SPL/Sanctum StakePool LSTs with on-chain `FeeLever` (`AutoTwap` / `Hybrid` / `CreatorSet`) and permanent `burnt-toroSOL` sink.
 2. **Recursive PR #694 Appreciating Token-Wrap** (`programs/toro-protocol/src/wrap.rs`): `escrow / wrapped_supply` monotonic floor pricing for any SPL or Token-2022 asset (including recursive multi-layer wrapping, e.g. `USDC -> toroUSDC -> toro2USDC`), creator deposit/wrap referral incentives, and permissionless harvest-and-burn cranks.
-3. **0-Custody `60/40` POL & Conditional `50/50` Graph Engine** (`programs/toro-protocol/src/liq_manager.rs`): mandatory PDA-owned `Asset / toroSOL` Orca Whirlpool pairing (`60%` permanent burn / `40%` LP depth), floor-anchored recentering, adaptive LP fee levers, and `handle_graph` (disc `30`) conditional `50/50` Width-vs-Depth expansion across Tier 0 (`PreferredMember`), Tier 1 (`12Nqk2jy` `proto25` Empire), and Tier 2 (Pyth-verified canonical Orca pools).
+3. **PDA-Held `60/40` POL & Conditional `50/50` Graph Engine** (`programs/toro-protocol/src/liq_manager.rs`): mandatory PDA-owned `Asset / toroSOL` Orca Whirlpool pairing (`60%` permanent burn / `40%` LP depth), floor-anchored recentering, adaptive LP fee levers, and `handle_graph` (disc `30`) conditional `50/50` Width-vs-Depth expansion across Tier 0 (`PreferredMember`), Tier 1 (`12Nqk2jy` `proto25` Empire), and Tier 2 (Pyth-verified canonical Orca pools).
 4. **Permissionless OKX PR #4 LST & Composed Router** (`programs/toro-protocol/src/router.rs`): zero-registry `wSOL <-> SPL/T22 LST`, atomic `LST_A <-> LST_B`, and composed `wSOL <-> toroSOL <-> wrapped/launched` swaps with post-CPI balance-delta slippage enforcement and `SlotReferenceFee` (PR #1508) quadratic bot-repetition protection.
 5. **1x Atomic `<= 4,096 B` Solana `TransactionV1` (`0x81`) + Truncation-Proof `emit_cpi!`**: every user and keeper flow executes in a single atomic `TransactionV1` and emits self-CPI events indexed live at **[https://torosol.fun](https://torosol.fun)**.
+
+## Authorities, Security & Disclosures
+
+- **Audit Status**: **Unaudited / Live Mainnet Beta**.
+- **Program Upgrade Authority**: **`331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth`** (active during `v2.x` launchpad rollout on `toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG` / ProgramData `4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw`; the program becomes permanently immutable only after upgrade authority is frozen/revoked).
+- **Per-Mint Token & LP Authorities**:
+  - **Factory launches on `toroWtvp…`**: Each launched LST or wrapped asset has its **own** on-chain program PDA (`LaunchedLst` or `WrapVault`, e.g. `toroUSDC` = `54gbPDBL…`, `toro2USDC` = `7pK3m1kM…`, `toroLST-ARpP` = `CVMAcNmY…`, `stacc` = `GKezbAup…`) holding its Token-2022 `transferFeeConfigAuthority` and `withdrawWithheldAuthority`, and per-pair `ManagedPair` PDAs holding Orca Whirlpool LP NFTs (not `331n`).
+  - **Flagship `toroSOL` (`Gmd2K22W…`)**: Deployed prior to `toroWtvp…` on unmodified Sanctum `SP12tWFx` (`3X1zrKG6…`); its `freezeAuthority` is permanently revoked (`None`), `mintAuthority` is the Sanctum PDA (`yGRadR1W…`), and its StakePool `manager`/`staker` + T22 fee keys are held by operator EOA `331nEBz4…6Mth` (keeper-burned by policy).
+- **Dynamic Per-Mint Token-2022 Transfer Fees**: Transfer fees on launched LSTs and wrapped assets are **dynamically updated on-chain per mint** by permissionless `crank_*_fee_lever` instructions. Do NOT rely on static fee tables; always inspect live `olderTransferFee`, `newerTransferFee`, and the current epoch directly on-chain (`spl-token display <mint> --program-2022`).
+- **Declared Operator Arb-Inducer Flow**: Live DEX volume across `toroSOL` and paired protocol pools includes **declared operator keeper-induced arb flow** (`github.com/staccDOTsol/torosol`) alongside organic DEX trades. Historical floor growth is distinct from new-buyer entry floor, and on-chain redemption floor is distinct from thin-pool DEX spot prices.
+- **Personal / Research Forks Note**: References to `staccDOTsol/agave` or `staccDOTsol/lean-svm-jit` are strictly **personal/research forks and local SBF test toolchains**, NOT Solana mainnet validator or consensus changes.
 
 ## Live Mainnet Deployment
 
@@ -14,6 +25,8 @@ Single unified **Anchor v2 (`anchor-lang = "=2.0.0-rc.4"`, Pinocchio `#![no_std]
 |---|---|
 | Program ID | [`toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG`](https://solscan.io/account/toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG) |
 | ProgramData | [`4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw`](https://solscan.io/account/4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw) |
+| Upgrade Authority | [`331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth`](https://solscan.io/account/331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth) (active during `v2.x` beta) |
+| Audit Status | Unaudited / Live Mainnet Beta |
 | Deploy Slot / Size | Slot `476023942` · `729,864` bytes · SHA-256 `e35d6f41fb9850c1b87ef00a2f77d9acf191d2c40198bf0a73b808de7fba175d` |
 | Deploy Transaction | [`3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR`](https://solscan.io/tx/3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR) |
 | `ProtocolConfig` PDA | [`5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf`](https://solscan.io/account/5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf) (`MostAggro`) |
@@ -30,9 +43,9 @@ Full catalog of every confirmed mainnet transaction, created mint, StakePool, `W
 - Reproducible script: [scripts/mainnet_e2e_litany.ts](scripts/mainnet_e2e_litany.ts)
 
 Highlights proved live on mainnet (`100%` `0x81` `TransactionV1`, max `1,421 B <= 4,096 B`):
-- **Recursive PR #694 Shield Stack**: `USDC` -> `toroUSDC` (`FYyD1er1MQAquZBfncbVbUcoQyrcucyMLrpMTQnUwwG4`, `1.000000 -> 1.010452 USDC`, `+1.05%`) -> `toro2USDC` (`3Sa4PBbWekqtzRZ4ks8zXAyjtgR2fANCFY8nFwWkzKde`, `1.000000 -> 1.017923 toroUSDC`, `+1.79%`) = **`1.028562x` stacked USDC floor (`+2.86%`)**.
+- **Recursive PR #694 Shield Stack**: `USDC` -> `toroUSDC` (`FYyD1er1MQAquZBfncbVbUcoQyrcucyMLrpMTQnUwwG4`, `1.000000 -> 1.010452 USDC`, `+1.05%`) -> `toro2USDC` (`3Sa4PBbWekqtzRZ4ks8zXAyjtgR2fANCFY8nFwWkzKde`, `1.000000 -> 1.017923 toroUSDC`, `+1.79%`) = **`1.028562x` stacked USDC floor (`+2.86%`)** at Gate 3 completion (continuing to climb via live fee burns).
 - **Live T22 Transfer-Fee StakePool LST Launch**: `ARpP8tFULRYiqoMmdAi4yMycVEuqgBnMkUbj8qBmE1av` on Sanctum `SP12tWFx...` StakePool `75h5aG9VPdsVrE9jjUF79zVJJgvQMdLmyHP76RUFGyrh` (`1.000000 -> 1.015192 SOL`, `+1.52%`) + atomic OKX PR #4 `swap_lst_to_lst` into `toroSOL`.
-- **0-Custody `toroUSDC / toroSOL` POL & `handle_graph` (disc `30`)**: `ManagedPair` `DnNSoB1KQrrue2rZdjDgc8eYxBU7KnE1o4AQDZPZ3LNr`, core Whirlpool `AowCFrJnuwXFCqXrukTpnrAwUsN8TjKcLLWdDg5ENrW6`, and Tier-0 `PreferredMember` Width edge `toro2USDC / toroSOL` (`BDVSAJqju1thg2KtCn3ei3QLpjqFoyKeTTo24XzzKwh8`) expanded via [`5Zfsb9qPVK...`](https://solscan.io/tx/5Zfsb9qPVKcRpTnjLjgEjpouagQ7ewySoiGpW8PCp3inkt3YYF5eyxy3rQZs5gMBwFHY6ChaDCF82DAAoH6zNDsB).
+- **PDA-Held `toroUSDC / toroSOL` POL & `handle_graph` (disc `30`)**: `ManagedPair` `DnNSoB1KQrrue2rZdjDgc8eYxBU7KnE1o4AQDZPZ3LNr`, core Whirlpool `AowCFrJnuwXFCqXrukTpnrAwUsN8TjKcLLWdDg5ENrW6`, and Tier-0 `PreferredMember` Width edge `toro2USDC / toroSOL` (`BDVSAJqju1thg2KtCn3ei3QLpjqFoyKeTTo24XzzKwh8`) expanded via [`5Zfsb9qPVK...`](https://solscan.io/tx/5Zfsb9qPVKcRpTnjLjgEjpouagQ7ewySoiGpW8PCp3inkt3YYF5eyxy3rQZs5gMBwFHY6ChaDCF82DAAoH6zNDsB).
 
 ## Repository Layout
 
