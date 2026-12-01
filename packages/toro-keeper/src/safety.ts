@@ -2,6 +2,7 @@ import { PublicKey } from '@solana/web3.js'
 import {
   MAX_WRAP_CHAIN_DEPTH,
   PYUSD_MINT,
+  SANCTUM_MULTI_STAKE_POOL_PROGRAM,
   SPL_STAKE_POOL_PROGRAM,
   TOROSOL_MINT,
   TOROSOL_STAKE_POOL_PROGRAM,
@@ -97,7 +98,11 @@ export interface ProtocolSafetySummary {
 }
 
 export function isCanonicalStakePoolProgram(programId: PublicKey): boolean {
-  return programId.equals(SPL_STAKE_POOL_PROGRAM) || programId.equals(TOROSOL_STAKE_POOL_PROGRAM)
+  return (
+    programId.equals(SPL_STAKE_POOL_PROGRAM) ||
+    programId.equals(TOROSOL_STAKE_POOL_PROGRAM) ||
+    programId.equals(SANCTUM_MULTI_STAKE_POOL_PROGRAM)
+  )
 }
 
 function checkLaunchedLstBacking(

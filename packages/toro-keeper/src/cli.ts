@@ -15,6 +15,9 @@ export interface ParsedCliOptions {
   floorSol: number
   computeUnitLimit: number
   priorityMicroLamports: number
+  allowWlMaintenanceCranks: boolean
+  enableV21Extensions: boolean
+  maintenanceCooldownMs: number
   printLaunchd: boolean
   help: boolean
 }
@@ -38,6 +41,9 @@ export function formatCliHelp(): string {
     `  --floor-sol <sol>                Wallet SOL floor guard (default ${DEFAULT_SOL_DEPLOY_FLOOR_SOL})`,
     '  --compute-units <n>              Compute unit limit per tx (default 400000)',
     '  --priority-microlamports <n>     Optional compute unit price in microLamports (default 0)',
+    '  --no-wl-maintenance              Disable explicit-WL maintenance cranks (pure +EV bounties only)',
+    '  --no-v21                         Disable v2.1 trailing accounts / disc 31 extensions',
+    '  --maintenance-cooldown-ms <ms>   Per-target WL maintenance cooldown in ms (default 120000)',
     '  --print-launchd                  Print macOS launchd sidecar plist template and exit',
     '  -h, --help                       Show this help message',
   ].join('\n')
@@ -58,6 +64,9 @@ export function parseCliArgs(
   let floorSol = DEFAULT_SOL_DEPLOY_FLOOR_SOL
   let computeUnitLimit = 400_000
   let priorityMicroLamports = 0
+  let allowWlMaintenanceCranks = true
+  let enableV21Extensions = true
+  let maintenanceCooldownMs = 120_000
   let printLaunchd = false
   let help = false
 
@@ -140,6 +149,21 @@ export function parseCliArgs(
         i += 1
         break
       }
+      case '--no-wl-maintenance':
+        allowWlMaintenanceCranks = false
+        break
+      case '--no-v21':
+        enableV21Extensions = false
+        break
+      case '--maintenance-cooldown-ms': {
+        const parsed = Number(nextValue(i, arg))
+        if (!Number.isFinite(parsed) || parsed < 1_000) {
+          throw new Error(`Invalid --maintenance-cooldown-ms value: ${argv[i + 1]}`)
+        }
+        maintenanceCooldownMs = Math.floor(parsed)
+        i += 1
+        break
+      }
       case '--print-launchd':
         printLaunchd = true
         break
@@ -163,6 +187,9 @@ export function parseCliArgs(
     floorSol,
     computeUnitLimit,
     priorityMicroLamports,
+    allowWlMaintenanceCranks,
+    enableV21Extensions,
+    maintenanceCooldownMs,
     printLaunchd,
     help,
   }
@@ -205,6 +232,9 @@ async function main(): Promise<void> {
     computeUnitLimit: opts.computeUnitLimit,
     priorityMicroLamports: opts.priorityMicroLamports,
     intervalMs: opts.intervalMs,
+    allowWlMaintenanceCranks: opts.allowWlMaintenanceCranks,
+    enableV21Extensions: opts.enableV21Extensions,
+    maintenanceCooldownMs: opts.maintenanceCooldownMs,
   })
 
   process.on('SIGINT', () => runner.stop())

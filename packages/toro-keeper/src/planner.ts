@@ -1,5 +1,6 @@
 import {
   AccountMeta,
+  Keypair,
   PublicKey,
   SYSVAR_CLOCK_PUBKEY,
   SYSVAR_STAKE_HISTORY_PUBKEY,
@@ -25,8 +26,12 @@ import {
   MAX_WITHHELD_ACCOUNTS_PER_TX,
   MEMBER_PRIORITY_BOUNTY_BONUS_BPS,
   MEMO_PROGRAM_ID,
+  MIN_SINK_BURN_LAMPORTS,
   ORCA_MAINNET_WHIRLPOOLS_CONFIG,
+  ORCA_NFT_UPDATE_AUTH,
+  ORCA_SOL_TOROSOL_POOL,
   ORCA_WHIRLPOOL_PROGRAM_ID,
+  PAIR_FLAG_FLOOR_HARD_BOUND,
   PAIR_FLAG_HAS_FEE_AUTHORITY,
   STAKE_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
@@ -41,6 +46,8 @@ import {
   deriveEventAuthorityPda,
   derivePairSolBridgePda,
   deriveProtocolConfigPda,
+  deriveRouterConfigPda,
+  deriveRouterFeeVaultPda,
   deriveStakePoolWithdrawAuthority,
   deriveTorosolSinkPda,
   deriveWrapSolBridgePda,
@@ -53,6 +60,7 @@ import {
   DecodedOrcaWhirlpool,
   DecodedOrcaWhirlpoolsConfig,
   DecodedWrapVault,
+  DiscoveredGraphEdgePosition,
   DiscoveredProtocolState,
   ParsedPythPriceUpdateV2,
   buildMemberMintMap,
@@ -149,6 +157,8 @@ export interface BuildCrankHarvestAndBurnParams {
   minTorosolBurned?: bigint
   /** Token-2022 accounts (holder ATAs & Orca Whirlpool vaults) holding withheld transfer fees */
   withheldSourceAccounts?: PublicKey[]
+  /** Optional v2.1 trailing ManagedPair PDA to atomically credit pending_add_liq_asset with the 40% LP share */
+  managedPair?: PublicKey
   programId?: PublicKey
 }
 
@@ -213,8 +223,12 @@ export function buildCrankHarvestAndBurnIx(params: BuildCrankHarvestAndBurnParam
   ]
 
   const allKeys = withEventCpi(keys, programId)
-  for (const src of (params.withheldSourceAccounts ?? []).slice(0, MAX_WITHHELD_ACCOUNTS_PER_TX)) {
+  const maxSources = params.managedPair ? Math.max(0, MAX_WITHHELD_ACCOUNTS_PER_TX - 1) : MAX_WITHHELD_ACCOUNTS_PER_TX
+  for (const src of (params.withheldSourceAccounts ?? []).slice(0, maxSources)) {
     allKeys.push({ pubkey: src, isSigner: false, isWritable: true })
+  }
+  if (params.managedPair) {
+    allKeys.push({ pubkey: params.managedPair, isSigner: false, isWritable: true })
   }
 
   return new TransactionInstruction({
@@ -321,6 +335,9 @@ export function buildWrapCrankHarvestAndBurnIx(params: {
   wrapVault: DecodedWrapVault
   crankerWrappedAta?: PublicKey
   withheldSourceAccounts?: PublicKey[]
+  /** Optional v2.1 trailing (ManagedPair, pairAssetAta) to route 40% Auto-LP & credit pending_add_liq_asset */
+  managedPair?: PublicKey
+  managedPairWrappedAta?: PublicKey
   programId?: PublicKey
 }): TransactionInstruction {
   const programId = params.programId ?? TORO_PROTOCOL_PROGRAM_ID
@@ -345,8 +362,16 @@ export function buildWrapCrankHarvestAndBurnIx(params: {
     { pubkey: TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
   const keys = withEventCpi(baseKeys, programId)
-  for (const src of (params.withheldSourceAccounts ?? []).slice(0, MAX_WITHHELD_ACCOUNTS_PER_TX)) {
+  const hasManagedPairTail = Boolean(params.managedPair && params.managedPairWrappedAta)
+  const maxSources = hasManagedPairTail ? Math.max(0, MAX_WITHHELD_ACCOUNTS_PER_TX - 2) : MAX_WITHHELD_ACCOUNTS_PER_TX
+  for (const src of (params.withheldSourceAccounts ?? []).slice(0, maxSources)) {
     keys.push({ pubkey: src, isSigner: false, isWritable: true })
+  }
+  if (params.managedPair && params.managedPairWrappedAta) {
+    keys.push(
+      { pubkey: params.managedPair, isSigner: false, isWritable: true },
+      { pubkey: params.managedPairWrappedAta, isSigner: false, isWritable: true },
+    )
   }
   return new TransactionInstruction({
     programId,
@@ -471,6 +496,8 @@ export function buildCrank6040Ix(params: {
   harvestWithheldMint?: boolean
   collectLpFees?: boolean
   withheldSourceAccounts?: PublicKey[]
+  /** Optional v2.1 backing PDA (`LaunchedLst` or `WrapVault`) enabling cross-module T22 harvest in crank_60_40 */
+  backingAuthority?: PublicKey
   hookALen?: number
   hookBLen?: number
   programId?: PublicKey
@@ -517,9 +544,13 @@ export function buildCrank6040Ix(params: {
     { pubkey: ORCA_WHIRLPOOL_PROGRAM_ID, isSigner: false, isWritable: false },
   ]
   const keys = withEventCpi(baseKeys, programId)
-  const withheldSources = params.withheldSourceAccounts ?? []
+  const withheldSources = (params.withheldSourceAccounts ?? []).slice(0, MAX_WITHHELD_ACCOUNTS_PER_TX)
   for (const src of withheldSources) {
     keys.push({ pubkey: src, isSigner: false, isWritable: true })
+  }
+  // v2.1 cross-module T22 harvest authority sits at remaining_accounts[withheld_source_count + hook_a_len + hook_b_len]
+  if (params.backingAuthority) {
+    keys.push({ pubkey: params.backingAuthority, isSigner: false, isWritable: true })
   }
   const data = Buffer.from([
     IX_DISCRIM.crank_60_40,
@@ -757,15 +788,22 @@ export function buildFlushProtocolSinkIx(params: {
 export function buildRebalanceInventoryIx(params: {
   caller: PublicKey
   pair: DecodedManagedPair
-  assetReserveStake: PublicKey
-  assetManagerFeeAccount: PublicKey
+  assetReserveStake?: PublicKey
+  assetManagerFeeAccount?: PublicKey
   callerBountyTorosolAta: PublicKey
   minTorosolOut?: bigint
+  /** Required for v2.1 PairKind::WrappedAsset (pairKind === 1) Whirlpool swap tail */
+  currentTick?: number
+  tokenProgramA?: PublicKey
+  tokenProgramB?: PublicKey
   programId?: PublicKey
 }): TransactionInstruction {
   const programId = params.programId ?? TORO_PROTOCOL_PROGRAM_ID
+  const isWrapped = params.pair.pairKind === 1
   const [solBridge] = derivePairSolBridgePda(params.pair.address, programId)
-  const [assetWithdrawAuth] = deriveStakePoolWithdrawAuthority(params.pair.backingAccount, params.pair.backingProgram)
+  const assetWithdrawAuth = isWrapped
+    ? params.pair.backingAccount
+    : deriveStakePoolWithdrawAuthority(params.pair.backingAccount, params.pair.backingProgram)[0]
   const [torosolWithdrawAuth] = deriveStakePoolWithdrawAuthority(TOROSOL_STAKE_POOL, TOROSOL_STAKE_POOL_PROGRAM)
 
   const keys: AccountMeta[] = [
@@ -774,8 +812,8 @@ export function buildRebalanceInventoryIx(params: {
     { pubkey: solBridge, isSigner: false, isWritable: true },
     { pubkey: params.pair.backingAccount, isSigner: false, isWritable: true },
     { pubkey: assetWithdrawAuth, isSigner: false, isWritable: false },
-    { pubkey: params.assetReserveStake, isSigner: false, isWritable: true },
-    { pubkey: params.assetManagerFeeAccount, isSigner: false, isWritable: true },
+    { pubkey: params.assetReserveStake ?? params.pair.backingAccount, isSigner: false, isWritable: true },
+    { pubkey: params.assetManagerFeeAccount ?? params.pair.pairAssetAta, isSigner: false, isWritable: true },
     { pubkey: params.pair.assetMint, isSigner: false, isWritable: true },
     { pubkey: TOROSOL_STAKE_POOL, isSigner: false, isWritable: true },
     { pubkey: torosolWithdrawAuth, isSigner: false, isWritable: false },
@@ -785,7 +823,7 @@ export function buildRebalanceInventoryIx(params: {
     { pubkey: params.pair.pairAssetAta, isSigner: false, isWritable: true },
     { pubkey: params.pair.pairTorosolAta, isSigner: false, isWritable: true },
     { pubkey: params.callerBountyTorosolAta, isSigner: false, isWritable: true },
-    { pubkey: params.pair.whirlpool, isSigner: false, isWritable: false },
+    { pubkey: params.pair.whirlpool, isSigner: false, isWritable: isWrapped },
     { pubkey: params.pair.position, isSigner: false, isWritable: false },
     { pubkey: SYSVAR_CLOCK_PUBKEY, isSigner: false, isWritable: false },
     { pubkey: SYSVAR_STAKE_HISTORY_PUBKEY, isSigner: false, isWritable: false },
@@ -795,9 +833,32 @@ export function buildRebalanceInventoryIx(params: {
     { pubkey: params.pair.backingProgram, isSigner: false, isWritable: false },
     { pubkey: TOROSOL_STAKE_POOL_PROGRAM, isSigner: false, isWritable: false },
   ]
+  const allKeys = withEventCpi(keys, programId)
+  if (isWrapped) {
+    const curTick = params.currentTick ?? Math.floor((params.pair.tickLower + params.pair.tickUpper) / 2)
+    const ticksInArray = params.pair.tickSpacing * TICK_ARRAY_SIZE
+    const start0 = tickArrayStartIndex(curTick, params.pair.tickSpacing)
+    const dir = params.pair.torosolIsA ? 1 : -1
+    const ta0 = deriveWhirlpoolTickArrayPda(params.pair.whirlpool, start0)
+    const ta1 = deriveWhirlpoolTickArrayPda(params.pair.whirlpool, start0 + dir * ticksInArray)
+    const ta2 = deriveWhirlpoolTickArrayPda(params.pair.whirlpool, start0 + dir * 2 * ticksInArray)
+    const oracle = deriveWhirlpoolOraclePda(params.pair.whirlpool)
+    allKeys.push(
+      { pubkey: params.pair.tokenVaultA, isSigner: false, isWritable: true },
+      { pubkey: params.pair.tokenVaultB, isSigner: false, isWritable: true },
+      { pubkey: ta0, isSigner: false, isWritable: true },
+      { pubkey: ta1, isSigner: false, isWritable: true },
+      { pubkey: ta2, isSigner: false, isWritable: true },
+      { pubkey: oracle, isSigner: false, isWritable: true },
+      { pubkey: params.tokenProgramA ?? TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: params.tokenProgramB ?? TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: MEMO_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: ORCA_WHIRLPOOL_PROGRAM_ID, isSigner: false, isWritable: false },
+    )
+  }
   return new TransactionInstruction({
     programId,
-    keys: withEventCpi(keys, programId),
+    keys: allKeys,
     data: encodeDiscU64(IX_DISCRIM.rebalance_inventory, params.minTorosolOut ?? 0n),
   })
 }
@@ -869,6 +930,136 @@ export function buildHandleGraphIx(params: BuildHandleGraphParams): TransactionI
   data.writeUInt8((params.hookBLen ?? 0) & 0xff, 12)
 
   return new TransactionInstruction({ programId, keys: withEventCpi(keys, programId), data })
+}
+
+export interface BuildCollectGraphEdgeFeesParams {
+  caller: PublicKey
+  pair: DecodedManagedPair
+  bridgeWhirlpool: PublicKey
+  bridgePosition: PublicKey
+  bridgePositionTokenAccount: PublicKey
+  mintA: PublicKey
+  mintB: PublicKey
+  pdaAtaA: PublicKey
+  pdaAtaB: PublicKey
+  vaultA: PublicKey
+  vaultB: PublicKey
+  tickArrayLower: PublicKey
+  tickArrayUpper: PublicKey
+  callerBountyTorosolAta: PublicKey
+  tokenProgramA?: PublicKey
+  tokenProgramB?: PublicKey
+  hookALen?: number
+  hookBLen?: number
+  programId?: PublicKey
+}
+
+/**
+ * v2.1 disc 31 `collect_graph_edge_fees` (Board #932):
+ * Exact 22-account layout incl. #[event_cpi], 3-byte data `[31, hook_a_len, hook_b_len]`.
+ */
+export function buildCollectGraphEdgeFeesIx(params: BuildCollectGraphEdgeFeesParams): TransactionInstruction {
+  const programId = params.programId ?? TORO_PROTOCOL_PROGRAM_ID
+  const keys: AccountMeta[] = [
+    { pubkey: params.caller, isSigner: true, isWritable: false },
+    { pubkey: params.pair.address, isSigner: false, isWritable: true },
+    { pubkey: params.bridgeWhirlpool, isSigner: false, isWritable: true },
+    { pubkey: params.bridgePosition, isSigner: false, isWritable: true },
+    { pubkey: params.bridgePositionTokenAccount, isSigner: false, isWritable: false },
+    { pubkey: params.mintA, isSigner: false, isWritable: false },
+    { pubkey: params.mintB, isSigner: false, isWritable: false },
+    { pubkey: params.pdaAtaA, isSigner: false, isWritable: true },
+    { pubkey: params.pdaAtaB, isSigner: false, isWritable: true },
+    { pubkey: params.vaultA, isSigner: false, isWritable: true },
+    { pubkey: params.vaultB, isSigner: false, isWritable: true },
+    { pubkey: params.tickArrayLower, isSigner: false, isWritable: true },
+    { pubkey: params.tickArrayUpper, isSigner: false, isWritable: true },
+    { pubkey: params.callerBountyTorosolAta, isSigner: false, isWritable: true },
+    { pubkey: params.pair.pairTorosolAta, isSigner: false, isWritable: true },
+    { pubkey: TOROSOL_MINT, isSigner: false, isWritable: false },
+    { pubkey: params.tokenProgramA ?? TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: params.tokenProgramB ?? TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: MEMO_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: ORCA_WHIRLPOOL_PROGRAM_ID, isSigner: false, isWritable: false },
+  ]
+  const data = Buffer.from([
+    IX_DISCRIM.collect_graph_edge_fees,
+    (params.hookALen ?? 0) & 0xff,
+    (params.hookBLen ?? 0) & 0xff,
+  ])
+  return new TransactionInstruction({ programId, keys: withEventCpi(keys, programId), data })
+}
+
+// =============================================================================
+// 3b. Router Permissionless Cranks (Discs 43, 47 - router.rs)
+// =============================================================================
+
+export function buildCrankRouterFeeLeverIx(params: {
+  caller: PublicKey
+  referenceWhirlpool?: PublicKey
+  /** Set true ONLY for pre-v2.1 deployments expecting 40-byte zeroed legacy args */
+  legacyArgs?: boolean
+  programId?: PublicKey
+}): TransactionInstruction {
+  const programId = params.programId ?? TORO_PROTOCOL_PROGRAM_ID
+  const [routerConfig] = deriveRouterConfigPda(programId)
+  const [routerFeeVault] = deriveRouterFeeVaultPda(programId)
+  const refWp =
+    params.referenceWhirlpool && !params.referenceWhirlpool.equals(PublicKey.default)
+      ? params.referenceWhirlpool
+      : TOROSOL_STAKE_POOL
+  const keys: AccountMeta[] = [
+    { pubkey: params.caller, isSigner: true, isWritable: true },
+    { pubkey: routerConfig, isSigner: false, isWritable: true },
+    { pubkey: routerFeeVault, isSigner: false, isWritable: true },
+    { pubkey: TOROSOL_STAKE_POOL, isSigner: false, isWritable: false },
+    { pubkey: refWp, isSigner: false, isWritable: false },
+    { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+  ]
+  const data = params.legacyArgs
+    ? (() => {
+        const b = Buffer.alloc(41)
+        b.writeUInt8(IX_DISCRIM.crank_router_fee_lever, 0)
+        return b
+      })()
+    : encodeDiscOnly(IX_DISCRIM.crank_router_fee_lever)
+  return new TransactionInstruction({ programId, keys: withEventCpi(keys, programId), data })
+}
+
+export function buildFlushRouterFeeVaultToSinkIx(params: {
+  caller: PublicKey
+  minTorosolBurned?: bigint
+  programId?: PublicKey
+}): TransactionInstruction {
+  const programId = params.programId ?? TORO_PROTOCOL_PROGRAM_ID
+  const [routerConfig] = deriveRouterConfigPda(programId)
+  const [protocolConfig] = deriveProtocolConfigPda(programId)
+  const [routerFeeVault] = deriveRouterFeeVaultPda(programId)
+  const [sinkPda] = deriveTorosolSinkPda(programId)
+  const sinkTorosolAta = getAssociatedTokenAddressSync(TOROSOL_MINT, sinkPda, true, TOKEN_2022_PROGRAM_ID)
+  const [torosolWithdrawAuth] = deriveStakePoolWithdrawAuthority(TOROSOL_STAKE_POOL, TOROSOL_STAKE_POOL_PROGRAM)
+
+  const keys: AccountMeta[] = [
+    { pubkey: params.caller, isSigner: true, isWritable: true },
+    { pubkey: routerConfig, isSigner: false, isWritable: true },
+    { pubkey: protocolConfig, isSigner: false, isWritable: true },
+    { pubkey: routerFeeVault, isSigner: false, isWritable: true },
+    { pubkey: sinkPda, isSigner: false, isWritable: false },
+    { pubkey: sinkTorosolAta, isSigner: false, isWritable: true },
+    { pubkey: TOROSOL_STAKE_POOL_PROGRAM, isSigner: false, isWritable: false },
+    { pubkey: TOROSOL_STAKE_POOL, isSigner: false, isWritable: true },
+    { pubkey: torosolWithdrawAuth, isSigner: false, isWritable: false },
+    { pubkey: TOROSOL_RESERVE_STAKE, isSigner: false, isWritable: true },
+    { pubkey: TOROSOL_MANAGER_FEE_ATA, isSigner: false, isWritable: true },
+    { pubkey: TOROSOL_MINT, isSigner: false, isWritable: true },
+    { pubkey: TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+  ]
+  return new TransactionInstruction({
+    programId,
+    keys: withEventCpi(keys, programId),
+    data: encodeDiscU64(IX_DISCRIM.flush_router_fee_vault_to_sink, params.minTorosolBurned ?? 1n),
+  })
 }
 
 // =============================================================================
@@ -1046,23 +1237,86 @@ export function rankGraphExpansionCandidates(params: {
 }
 
 // =============================================================================
-// 5. Dutch Auction Price & Net-Profitability Planner
+// 5. Dutch Auction Price, Graph Edge Conversion & Net-Profitability Planner
 // =============================================================================
 
+export const ORCA_MIN_SQRT_PRICE_X64 = 4_295_048_016n
+export const ORCA_MAX_SQRT_PRICE_X64 = 79_226_673_515_401_279_992_447_579_055n
+export const FEE_LEVER_MODE_CREATOR_SET = 0
+export const DEFAULT_FEE_LEVER_MIN_INTERVAL_SECS = 60n
+export const DEFAULT_MAX_AUCTION_TOROSOL_SPEND = 500_000_000n
+
+/**
+ * Exact TypeScript mirror of `wrap::current_auction_price_torosol` (wrap.rs:466-492).
+ */
 export function computeWrapDutchAuctionPrice(vault: DecodedWrapVault, nowUnixSecs: bigint): bigint {
-  if (vault.auctionDurationSecs <= 0n || nowUnixSecs <= vault.auctionStartTs) {
+  if (vault.auctionMinTorosolBid <= 0n || vault.auctionDurationSecs <= 0n) {
+    return vault.auctionStartPriceTorosol
+  }
+  if (vault.auctionStartPriceTorosol <= vault.auctionMinTorosolBid) {
+    return vault.auctionMinTorosolBid
+  }
+  if (nowUnixSecs <= vault.auctionStartTs) {
     return vault.auctionStartPriceTorosol
   }
   const elapsed = nowUnixSecs - vault.auctionStartTs
   if (elapsed >= vault.auctionDurationSecs) {
     return vault.auctionMinTorosolBid
   }
-  const spread =
-    vault.auctionStartPriceTorosol > vault.auctionMinTorosolBid
-      ? vault.auctionStartPriceTorosol - vault.auctionMinTorosolBid
-      : 0n
-  const decayed = (spread * elapsed) / vault.auctionDurationSecs
-  return vault.auctionStartPriceTorosol - decayed
+  const remaining = vault.auctionDurationSecs - elapsed
+  const spread = vault.auctionStartPriceTorosol - vault.auctionMinTorosolBid
+  const decayPart = (spread * remaining + vault.auctionDurationSecs - 1n) / vault.auctionDurationSecs
+  return vault.auctionMinTorosolBid + decayPart
+}
+
+/**
+ * Converts dynamically discovered PDA-owned Orca external bridge positions (`state.graphEdgePositionsByPair`)
+ * into `GraphEdgeCandidate[]` for `handle_graph` (disc 30) 50/50 Width expansion.
+ */
+export function discoveredGraphEdgesToCandidates(
+  edges: DiscoveredGraphEdgePosition[],
+): GraphEdgeCandidate[] {
+  return edges.map((edge) => ({
+    whirlpool: edge.whirlpool,
+    whirlpoolsConfig: edge.whirlpoolsConfig,
+    targetPosition: edge.position.address,
+    targetPositionTokenAccount: edge.positionTokenAccount,
+    pdaAtaA: edge.pdaAtaA,
+    pdaAtaB: edge.pdaAtaB,
+    tickLower: edge.position.tickLowerIndex,
+    tickUpper: edge.position.tickUpperIndex,
+    isNewEdge: false,
+    tokenProgramA: edge.tokenProgramA,
+    tokenProgramB: edge.tokenProgramB,
+  }))
+}
+
+/**
+ * Mirrors `liq_manager::compute_floor_anchored_range` to derive accurate new tick-array PDAs
+ * for `rebalance_range` (disc 22) and `recenter_to_floor` (disc 23).
+ */
+export function computeFloorAnchoredRangeTicks(
+  pair: DecodedManagedPair,
+  spotTick: number,
+): { newTickLower: number; newTickUpper: number } {
+  const ts = Math.max(1, pair.tickSpacing)
+  const floorHardBound = (pair.flags & PAIR_FLAG_FLOOR_HARD_BOUND) !== 0
+  const center = floorHardBound
+    ? pair.torosolIsA
+      ? Math.min(spotTick, pair.lastFloorTick)
+      : Math.max(spotTick, pair.lastFloorTick)
+    : pair.lastFloorTick
+  const lowerWidth = Math.max(ts, pair.lowerWidthTicks)
+  const upperWidth = Math.max(ts, pair.upperWidthTicks)
+  const alignFloor = (t: number) => Math.floor(t / ts) * ts
+  const alignCeil = (t: number) => Math.ceil(t / ts) * ts
+  let newTickLower = alignFloor(center - lowerWidth)
+  let newTickUpper = alignCeil(center + upperWidth)
+  if (newTickLower >= newTickUpper) {
+    newTickLower = alignFloor(center) - ts
+    newTickUpper = newTickLower + ts * 2
+  }
+  return { newTickLower, newTickUpper }
 }
 
 export interface ProfitabilityAssessment {
@@ -1092,15 +1346,21 @@ export type PlannedCrankKind =
   | 'crank_harvest_and_burn'
   | 'crank_epoch_stake_pool'
   | 'crank_lst_fee_lever'
+  | 'crank_protocol_fee_lever'
   | 'wrap_crank_harvest_and_burn'
   | 'flush_wsol_protocol_fees'
+  | 'buy_protocol_fees_with_torosol'
   | 'crank_wrap_fee_levers'
   | 'crank_60_40'
   | 'rebalance_range'
+  | 'recenter_to_floor'
   | 'crank_adaptive_fee'
   | 'flush_protocol_sink'
   | 'rebalance_inventory'
   | 'handle_graph'
+  | 'collect_graph_edge_fees'
+  | 'crank_router_fee_lever'
+  | 'flush_router_fee_vault_to_sink'
 
 export interface RequiredKeeperAta {
   ata: PublicKey
@@ -1113,6 +1373,10 @@ export interface PlannedCrankAction {
   targetAccount: PublicKey
   description: string
   instructions: TransactionInstruction[]
+  /** Optional additional signers (e.g. fresh `newPositionMint` Keypair for `recenter_to_floor` disc 23) */
+  extraSigners?: Keypair[]
+  /** Optional pre-v2.1 wire fallback instructions used automatically if v2.1 simulation reverts prior to program upgrade */
+  v20FallbackInstructions?: TransactionInstruction[]
   profitability: ProfitabilityAssessment
   whitelisted: boolean
   rootUnderlying: string
@@ -1120,6 +1384,10 @@ export interface PlannedCrankAction {
   requiredKeeperAtas?: RequiredKeeperAta[]
   edgeTier?: GraphEdgeTier
   graphMode?: GraphLegMode
+  /** True when scheduled under explicit-WL maintenance mode rather than pure keeper-bounty +EV */
+  isMaintenance?: boolean
+  /** Total lamport value of protocol fees / burn / sink lift unlocked by this crank */
+  harvestableValueLamports?: bigint
 }
 
 export interface PlannerOptions {
@@ -1136,6 +1404,23 @@ export interface PlannerOptions {
   lamportsPerAtomByMint?: Map<string, bigint>
   /** Optional extra explicitly whitelisted root underlying mints */
   extraWhitelist?: ReadonlySet<string>
+  /**
+   * P3-4: Allow explicit-WL / canonical StakePool maintenance cranks (adaptive fees, rebalance,
+   * recenter, sink flush, inventory rebalance, handle_graph, fee levers, edge fee collection)
+   * even when `keeperBountyPoolTorosol === 0`. Default `false` to preserve pure +EV filtering
+   * for third-party keepers; `ToroKeeperRunner` enables `true` by default for WL protocol ops.
+   */
+  allowWlMaintenanceCranks?: boolean
+  /** Enable v2.1 protocol extensions (trailing ManagedPair on disc 2/13, backingAuthority on disc 21, WrappedAsset disc 29, disc 31, 1-byte disc 43). Default `true`. */
+  enableV21Extensions?: boolean
+  /** Keeper wallet toroSOL raw balance (atoms) for disc 15 Dutch auction budgeting; defaults to `state.keeperTokenBalances` */
+  keeperTorosolBalance?: bigint
+  /** Max toroSOL raw atoms willing to spend on a single disc 15 Dutch auction (default 0.5 toroSOL) */
+  maxAuctionTorosolSpend?: bigint
+  /** Minimum interval in seconds between fee-lever cranks (default 60s) */
+  feeLeverMinIntervalSecs?: bigint
+  /** Prefer `recenter_to_floor` (disc 23) over `rebalance_range` (disc 22) when a ManagedPair is OOR */
+  preferRecenterToFloor?: boolean
 }
 
 /**
@@ -1214,6 +1499,13 @@ export function planProfitableCranks(
 ): PlannedCrankAction[] {
   const txFee = options.estimatedTxFeeLamports ?? 5_000n
   const minProfit = options.minProfitLamports ?? 10_000n
+  const allowWlMaintenance = options.allowWlMaintenanceCranks ?? false
+  const enableV21 = options.enableV21Extensions ?? true
+  const feeLeverMinInterval = options.feeLeverMinIntervalSecs ?? DEFAULT_FEE_LEVER_MIN_INTERVAL_SECS
+  const maxAuctionSpend = options.maxAuctionTorosolSpend ?? DEFAULT_MAX_AUCTION_TOROSOL_SPEND
+  const keeperTorosolBal =
+    options.keeperTorosolBalance ?? state.keeperTokenBalances?.get(TOROSOL_MINT.toBase58()) ?? 0n
+
   const memberMintMap = buildMemberMintMap(state)
   const actions: PlannedCrankAction[] = []
 
@@ -1227,22 +1519,39 @@ export function planProfitableCranks(
   const valLamports = (atoms: bigint, mint: PublicKey): bigint => valueAtomsInLamports(atoms, mint, state, options)
   const safetyFor = (mint: PublicKey) => checkUnderlyingSafety(mint, state, { extraWhitelist: options.extraWhitelist })
 
+  const twapSpacingElapsed = (lastTs: bigint | undefined, minObsSpacingSecs: number | undefined): boolean => {
+    const spacing = BigInt(Math.max(Number(feeLeverMinInterval), minObsSpacingSecs ?? 0))
+    if (lastTs === undefined || lastTs === 0n) return true
+    return state.unixTimestamp >= lastTs + spacing
+  }
+
+  const pairByAssetMint = new Map<string, DecodedManagedPair>()
+  for (const p of state.managedPairs) pairByAssetMint.set(p.assetMint.toBase58(), p)
+
+  const lstByMint = new Map<string, DecodedLaunchedLst>()
+  for (const l of state.launchedLsts) lstByMint.set(l.mint.toBase58(), l)
+
+  const wrapByMint = new Map<string, DecodedWrapVault>()
+  for (const v of state.wrapVaults) wrapByMint.set(v.wrappedMint.toBase58(), v)
+
   // ---------------------------------------------------------------------------
-  // A. LaunchedLst Cranks (disc 2 T22 withheld harvest+burn, disc 50 epoch crank)
+  // A. LaunchedLst Cranks (disc 2 harvest+burn, disc 50 epoch, disc 5 fee lever)
   // ---------------------------------------------------------------------------
   const tipBpsGlobal = BigInt(Math.min(state.protocolConfig?.crankTipBps ?? 100, MAX_CRANK_TIP_BPS))
   for (const lst of state.launchedLsts) {
     const safety = safetyFor(lst.mint)
     if (!safety.safeForZeroCapitalCrank) continue
 
+    const matchingPair = pairByAssetMint.get(lst.mint.toBase58())
     const lstFeeAta = getAssociatedTokenAddressSync(lst.mint, lst.address, true, TOKEN_2022_PROGRAM_ID)
     const feeBalance = state.tokenBalances.get(lstFeeAta.toBase58())?.amount ?? 0n
     const withheldSummary = state.withheldByMint?.get(lst.mint.toBase58())
+    const maxSources = enableV21 && matchingPair ? MAX_WITHHELD_ACCOUNTS_PER_TX - 1 : MAX_WITHHELD_ACCOUNTS_PER_TX
     const harvestSources = (withheldSummary?.sourceAccounts ?? [])
-      .slice(0, MAX_WITHHELD_ACCOUNTS_PER_TX)
+      .slice(0, maxSources)
       .map((s) => s.address)
     const harvestSourcesTotal = (withheldSummary?.sourceAccounts ?? [])
-      .slice(0, MAX_WITHHELD_ACCOUNTS_PER_TX)
+      .slice(0, maxSources)
       .reduce((acc, s) => acc + s.withheldAmount, 0n)
     const totalHarvestable = feeBalance + (withheldSummary?.mintWithheld ?? 0n) + harvestSourcesTotal
 
@@ -1250,38 +1559,65 @@ export function planProfitableCranks(
     const cooldownElapsed =
       lst.lastHarvestTs === 0n || state.unixTimestamp - lst.lastHarvestTs >= BigInt(lst.minCrankCooldownSecs)
 
+    // A1. disc 2 crank_harvest_and_burn (with v2.1 trailing ManagedPair + v2.0 fallback)
     if (totalHarvestable >= lst.minHarvestThreshold && totalHarvestable > 0n && cooldownElapsed) {
+      const harvestableValueLamports = valLamports(totalHarvestable, lst.mint)
       const bountyAtoms = (totalHarvestable * tipBpsGlobal) / 10_000n
       const bountyLamports = valLamports(bountyAtoms, lst.mint)
       const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
-      if (prof.profitable) {
+      const wlMaintenanceOk =
+        allowWlMaintenance && safety.whitelisted && harvestableValueLamports >= txFee * 10n
+      if (prof.profitable || wlMaintenanceOk) {
+        const useV21Tail = enableV21 && Boolean(matchingPair)
+        const primaryIx = buildCrankHarvestAndBurnIx({
+          cranker: options.keeper,
+          launchedLst: lst,
+          crankerLstAta: keeperLstAta,
+          withheldSourceAccounts: harvestSources,
+          managedPair: useV21Tail ? matchingPair?.address : undefined,
+          programId: state.programId,
+        })
+        const v20Fallback = useV21Tail
+          ? [
+              buildCrankHarvestAndBurnIx({
+                cranker: options.keeper,
+                launchedLst: lst,
+                crankerLstAta: keeperLstAta,
+                withheldSourceAccounts: harvestSources,
+                programId: state.programId,
+              }),
+            ]
+          : undefined
         actions.push({
           kind: 'crank_harvest_and_burn',
           targetAccount: lst.address,
-          description: `Harvest & burn ${totalHarvestable} LST fee atoms (${harvestSources.length} T22 sources) -> 60/40 + burnt-toroSOL`,
-          instructions: [
-            buildCrankHarvestAndBurnIx({
-              cranker: options.keeper,
-              launchedLst: lst,
-              crankerLstAta: keeperLstAta,
-              withheldSourceAccounts: harvestSources,
-              programId: state.programId,
-            }),
-          ],
+          description: `Harvest & burn ${totalHarvestable} LST fee atoms (${harvestSources.length} T22 sources${useV21Tail ? ' +v2.1 ManagedPair' : ''}) -> 60/40 + burnt-toroSOL`,
+          instructions: [primaryIx],
+          v20FallbackInstructions: v20Fallback,
           profitability: prof,
           whitelisted: safety.whitelisted,
           rootUnderlying: safety.rootUnderlying,
           safetyReason: safety.reason,
           requiredKeeperAtas: [{ ata: keeperLstAta, mint: lst.mint, tokenProgram: TOKEN_2022_PROGRAM_ID }],
+          isMaintenance: !prof.profitable,
+          harvestableValueLamports,
         })
       }
     }
 
-    if (BigInt(state.epoch) > lst.lastEpochCranked && feeBalance > 0n) {
+    // A2. disc 50 crank_epoch_stake_pool (skip when StakePool itself is already updated to current epoch!)
+    const spState = state.stakePoolStates?.get(lst.stakePool.toBase58())
+    const spAlreadyCurrent =
+      spState?.lastUpdateEpoch !== undefined && spState.lastUpdateEpoch >= BigInt(state.epoch)
+    if (
+      !spAlreadyCurrent &&
+      BigInt(state.epoch) > lst.lastEpochCranked &&
+      (feeBalance > 0n || (allowWlMaintenance && safety.whitelisted))
+    ) {
       const epochBountyAtoms = (feeBalance * tipBpsGlobal) / 10_000n
       const epochBountyLamports = valLamports(epochBountyAtoms, lst.mint)
       const prof = evaluateProfitability(epochBountyLamports, txFee, minProfit)
-      if (prof.profitable) {
+      if (prof.profitable || (allowWlMaintenance && safety.whitelisted)) {
         actions.push({
           kind: 'crank_epoch_stake_pool',
           targetAccount: lst.address,
@@ -1299,26 +1635,58 @@ export function planProfitableCranks(
           rootUnderlying: safety.rootUnderlying,
           safetyReason: safety.reason,
           requiredKeeperAtas: [{ ata: keeperLstAta, mint: lst.mint, tokenProgram: TOKEN_2022_PROGRAM_ID }],
+          isMaintenance: !prof.profitable,
         })
       }
+    }
+
+    // A3. P1-3 disc 5 crank_lst_fee_lever (AutoTwap/Hybrid TWAP observation + adaptive T22 transfer fee)
+    const lstLeverMode = lst.transferFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET
+    if (
+      allowWlMaintenance &&
+      safety.whitelisted &&
+      lstLeverMode !== FEE_LEVER_MODE_CREATOR_SET &&
+      twapSpacingElapsed(lst.twapLastCrankTs, lst.twapMinObsSpacingSecs)
+    ) {
+      actions.push({
+        kind: 'crank_lst_fee_lever',
+        targetAccount: lst.address,
+        description: `crank_lst_fee_lever on LaunchedLst (${lst.mint.toBase58().slice(0, 6)}.., mode=${lstLeverMode})`,
+        instructions: [
+          buildCrankLstFeeLeverIx({
+            cranker: options.keeper,
+            launchedLst: lst,
+            optionalSpotWhirlpool: matchingPair?.whirlpool,
+            programId: state.programId,
+          }),
+        ],
+        profitability: evaluateProfitability(0n, txFee, minProfit),
+        whitelisted: safety.whitelisted,
+        rootUnderlying: safety.rootUnderlying,
+        safetyReason: safety.reason,
+        isMaintenance: true,
+      })
     }
   }
 
   // ---------------------------------------------------------------------------
-  // B. WrapVault Cranks (disc 13 T22 withheld harvest+burn, disc 14 wSOL flush)
+  // B. WrapVault Cranks (disc 13 harvest+burn, disc 14 wSOL flush,
+  //    disc 15 Dutch auction -> burnt-toroSOL, disc 16 wrap fee levers)
   // ---------------------------------------------------------------------------
   for (const vault of state.wrapVaults) {
     const safety = safetyFor(vault.wrappedMint)
     if (!safety.safeForZeroCapitalCrank) continue
 
+    const matchingPair = pairByAssetMint.get(vault.wrappedMint.toBase58())
     const feeVaultBal = state.tokenBalances.get(vault.feeVault.toBase58())?.amount ?? 0n
     const treasuryBal = state.tokenBalances.get(vault.protocolFeeTreasury.toBase58())?.amount ?? 0n
     const withheldSummary = state.withheldByMint?.get(vault.wrappedMint.toBase58())
+    const maxSources = enableV21 && matchingPair ? MAX_WITHHELD_ACCOUNTS_PER_TX - 2 : MAX_WITHHELD_ACCOUNTS_PER_TX
     const harvestSources = (withheldSummary?.sourceAccounts ?? [])
-      .slice(0, MAX_WITHHELD_ACCOUNTS_PER_TX)
+      .slice(0, maxSources)
       .map((s) => s.address)
     const harvestSourcesTotal = (withheldSummary?.sourceAccounts ?? [])
-      .slice(0, MAX_WITHHELD_ACCOUNTS_PER_TX)
+      .slice(0, maxSources)
       .reduce((acc, s) => acc + s.withheldAmount, 0n)
     const totalHarvestable = feeVaultBal + (withheldSummary?.mintWithheld ?? 0n) + harvestSourcesTotal
 
@@ -1329,37 +1697,65 @@ export function planProfitableCranks(
       TOKEN_2022_PROGRAM_ID,
     )
 
-    if (totalHarvestable >= vault.minHarvestThreshold && totalHarvestable > 0n && vault.crankTipBps > 0) {
-      const bountyAtoms = (totalHarvestable * BigInt(Math.min(vault.crankTipBps, MAX_CRANK_TIP_BPS))) / 10_000n
+    // B1. disc 13 wrap_crank_harvest_and_burn (with v2.1 trailing [managedPair, pairAssetAta] + v2.0 fallback)
+    if (totalHarvestable >= vault.minHarvestThreshold && totalHarvestable > 0n) {
+      const harvestableValueLamports = valLamports(totalHarvestable, vault.wrappedMint)
+      const bountyAtoms =
+        vault.crankTipBps > 0
+          ? (totalHarvestable * BigInt(Math.min(vault.crankTipBps, MAX_CRANK_TIP_BPS))) / 10_000n
+          : 0n
       const bountyLamports = valLamports(bountyAtoms, vault.wrappedMint)
       const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
-      if (prof.profitable) {
+      const wlMaintenanceOk =
+        allowWlMaintenance && safety.whitelisted && harvestableValueLamports >= txFee * 10n
+      if (prof.profitable || wlMaintenanceOk) {
+        const useV21Tail = enableV21 && Boolean(matchingPair)
+        const primaryIx = buildWrapCrankHarvestAndBurnIx({
+          cranker: options.keeper,
+          wrapVault: vault,
+          crankerWrappedAta: keeperWrappedAta,
+          withheldSourceAccounts: harvestSources,
+          managedPair: useV21Tail ? matchingPair?.address : undefined,
+          managedPairWrappedAta: useV21Tail ? matchingPair?.pairAssetAta : undefined,
+          programId: state.programId,
+        })
+        const v20Fallback = useV21Tail
+          ? [
+              buildWrapCrankHarvestAndBurnIx({
+                cranker: options.keeper,
+                wrapVault: vault,
+                crankerWrappedAta: keeperWrappedAta,
+                withheldSourceAccounts: harvestSources,
+                programId: state.programId,
+              }),
+            ]
+          : undefined
         actions.push({
           kind: 'wrap_crank_harvest_and_burn',
           targetAccount: vault.address,
-          description: `WrapVault(d=${vault.wrapDepth}) harvest+burn ${totalHarvestable} atoms (${harvestSources.length} T22 sources)`,
-          instructions: [
-            buildWrapCrankHarvestAndBurnIx({
-              cranker: options.keeper,
-              wrapVault: vault,
-              crankerWrappedAta: keeperWrappedAta,
-              withheldSourceAccounts: harvestSources,
-              programId: state.programId,
-            }),
-          ],
+          description: `WrapVault(d=${vault.wrapDepth}) harvest+burn ${totalHarvestable} atoms (${harvestSources.length} T22 sources${useV21Tail ? ' +v2.1 60/40' : ''})`,
+          instructions: [primaryIx],
+          v20FallbackInstructions: v20Fallback,
           profitability: prof,
           whitelisted: safety.whitelisted,
           rootUnderlying: safety.rootUnderlying,
           safetyReason: safety.reason,
           requiredKeeperAtas: [{ ata: keeperWrappedAta, mint: vault.wrappedMint, tokenProgram: TOKEN_2022_PROGRAM_ID }],
+          isMaintenance: !prof.profitable,
+          harvestableValueLamports,
         })
       }
     }
 
-    if (vault.unwrappedMint.equals(WSOL_MINT) && treasuryBal > 0n && vault.crankTipBps > 0) {
-      const bountyLamports = (treasuryBal * BigInt(Math.min(vault.crankTipBps, MAX_CRANK_TIP_BPS))) / 10_000n
+    // B2. disc 14 flush_wsol_protocol_fees (wSOL treasury -> burnt-toroSOL sink)
+    if (vault.unwrappedMint.equals(WSOL_MINT) && treasuryBal > 0n) {
+      const bountyLamports =
+        vault.crankTipBps > 0
+          ? (treasuryBal * BigInt(Math.min(vault.crankTipBps, MAX_CRANK_TIP_BPS))) / 10_000n
+          : 0n
       const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
-      if (prof.profitable) {
+      const wlMaintenanceOk = allowWlMaintenance && safety.whitelisted && treasuryBal >= MIN_SINK_BURN_LAMPORTS
+      if (prof.profitable || wlMaintenanceOk) {
         actions.push({
           kind: 'flush_wsol_protocol_fees',
           targetAccount: vault.address,
@@ -1376,6 +1772,100 @@ export function planProfitableCranks(
           whitelisted: safety.whitelisted,
           rootUnderlying: safety.rootUnderlying,
           safetyReason: safety.reason,
+          isMaintenance: !prof.profitable,
+          harvestableValueLamports: treasuryBal,
+        })
+      }
+    }
+
+    // B3. P1-1 disc 15 buy_protocol_fees_with_torosol (Dutch auction clearing non-wSOL protocol treasury -> burnt-toroSOL!)
+    // Strictly +EV only (never runs as maintenance because it spends keeper toroSOL) & strictly explicit WL!
+    if (
+      safety.whitelisted &&
+      !vault.unwrappedMint.equals(WSOL_MINT) &&
+      !vault.unwrappedMint.equals(TOROSOL_MINT) &&
+      treasuryBal > 0n &&
+      vault.auctionMinTorosolBid > 0n &&
+      vault.auctionDurationSecs > 0n
+    ) {
+      const requiredTorosol = computeWrapDutchAuctionPrice(vault, state.unixTimestamp)
+      if (requiredTorosol > 0n && requiredTorosol <= maxAuctionSpend && keeperTorosolBal >= requiredTorosol) {
+        const treasuryValueLamports = valLamports(treasuryBal, vault.unwrappedMint)
+        const torosolCostLamports = valLamports(requiredTorosol, TOROSOL_MINT)
+        const grossMarginLamports =
+          treasuryValueLamports > torosolCostLamports ? treasuryValueLamports - torosolCostLamports : 0n
+        const prof = evaluateProfitability(grossMarginLamports, txFee, minProfit)
+        if (prof.profitable) {
+          const buyerUnwrappedAta = getAssociatedTokenAddressSync(
+            vault.unwrappedMint,
+            options.keeper,
+            false,
+            vault.unwrappedTokenProgram,
+          )
+          // Allow up to 5% T22 transfer fee headroom for recursive depth-2 wraps (e.g. toro2USDC treasury holding toroUSDC)
+          const minTokensOut = (treasuryBal * 95n) / 100n > 0n ? (treasuryBal * 95n) / 100n : 1n
+          actions.push({
+            kind: 'buy_protocol_fees_with_torosol',
+            targetAccount: vault.address,
+            description: `Dutch auction buy ${treasuryBal} ${safety.symbol} treasury atoms for ${requiredTorosol} burnt-toroSOL atoms`,
+            instructions: [
+              buildBuyProtocolFeesWithToroSolIx({
+                buyer: options.keeper,
+                wrapVault: vault,
+                buyerUnwrappedAta,
+                buyerTorosolAta: keeperTorosolAta,
+                maxTorosolIn: requiredTorosol,
+                minTokensOut,
+                programId: state.programId,
+              }),
+            ],
+            profitability: prof,
+            whitelisted: safety.whitelisted,
+            rootUnderlying: safety.rootUnderlying,
+            safetyReason: safety.reason,
+            requiredKeeperAtas: [
+              { ata: buyerUnwrappedAta, mint: vault.unwrappedMint, tokenProgram: vault.unwrappedTokenProgram },
+              { ata: keeperTorosolAta, mint: TOROSOL_MINT, tokenProgram: TOKEN_2022_PROGRAM_ID },
+            ],
+            harvestableValueLamports: treasuryValueLamports,
+          })
+        }
+      }
+    }
+
+    // B4. P1-3 disc 16 crank_wrap_fee_levers (TWAP ring + transfer/unwrap/referral fee levers)
+    const anyWrapLeverAuto =
+      (vault.transferFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET ||
+      (vault.unwrapFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET ||
+      (vault.referralFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET
+    if (anyWrapLeverAuto && twapSpacingElapsed(vault.twapLastCrankTs, vault.twapMinObsSpacingSecs)) {
+      const bountyAtoms =
+        feeVaultBal > 0n && vault.crankTipBps > 0
+          ? (feeVaultBal * BigInt(Math.min(vault.crankTipBps, MAX_CRANK_TIP_BPS))) / 10_000n
+          : 0n
+      const prof = evaluateProfitability(valLamports(bountyAtoms, vault.wrappedMint), txFee, minProfit)
+      if (prof.profitable || (allowWlMaintenance && safety.whitelisted)) {
+        actions.push({
+          kind: 'crank_wrap_fee_levers',
+          targetAccount: vault.address,
+          description: `crank_wrap_fee_levers on WrapVault(d=${vault.wrapDepth}, ${vault.wrappedMint.toBase58().slice(0, 6)}..)`,
+          instructions: [
+            buildCrankWrapFeeLeversIx({
+              cranker: options.keeper,
+              wrapVault: vault,
+              // In maintenance mode, pass vault.feeVault to waive keeper tip so $0 ATA rent is ever needed
+              crankerWrappedAta: prof.profitable ? keeperWrappedAta : vault.feeVault,
+              programId: state.programId,
+            }),
+          ],
+          profitability: prof,
+          whitelisted: safety.whitelisted,
+          rootUnderlying: safety.rootUnderlying,
+          safetyReason: safety.reason,
+          requiredKeeperAtas: prof.profitable
+            ? [{ ata: keeperWrappedAta, mint: vault.wrappedMint, tokenProgram: TOKEN_2022_PROGRAM_ID }]
+            : undefined,
+          isMaintenance: !prof.profitable,
         })
       }
     }
@@ -1383,17 +1873,18 @@ export function planProfitableCranks(
 
   // ---------------------------------------------------------------------------
   // C. ManagedPair Cranks (disc 21 60/40, disc 22 rebalance_range,
-  //    disc 24 crank_adaptive_fee, disc 30 handle_graph 50/50 Tier 0/1/2!)
+  //    disc 23 recenter_to_floor, disc 24 crank_adaptive_fee,
+  //    disc 28 flush_protocol_sink, disc 29 rebalance_inventory,
+  //    disc 30 handle_graph 50/50 Width+Depth, disc 31 collect_graph_edge_fees)
   // ---------------------------------------------------------------------------
-  const wrapByMint = new Map<string, DecodedWrapVault>()
-  for (const v of state.wrapVaults) wrapByMint.set(v.wrappedMint.toBase58(), v)
-
   for (const pair of state.managedPairs) {
     const safety = safetyFor(pair.assetMint)
     if (!safety.safeForZeroCapitalCrank) continue
 
     const wp = state.whirlpools.get(pair.whirlpool.toBase58())
     const pos = state.positions?.get(pair.position.toBase58())
+    const backingLst = lstByMint.get(pair.assetMint.toBase58())
+    const backingVault = wrapByMint.get(pair.assetMint.toBase58())
     const keeperAssetAta = getAssociatedTokenAddressSync(
       pair.assetMint,
       options.keeper,
@@ -1401,36 +1892,73 @@ export function planProfitableCranks(
       TOKEN_2022_PROGRAM_ID,
     )
 
-    // C1. crank_60_40 when pending PR #1508 fees OR uncollected Orca LP fees are ready
-    const lpFeeAsset = pos ? (pair.torosolIsA ? pos.feeOwedB : pos.feeOwedA) : 0n
-    const lpFeeToro = pos ? (pair.torosolIsA ? pos.feeOwedA : pos.feeOwedB) : 0n
-    const harvestableAsset = pair.pendingSlotRefAsset + lpFeeAsset
-    const harvestableToro = pair.pendingSlotRefTorosol + lpFeeToro
+    // C1. disc 21 crank_60_40 (uses live estimated uncollected Orca LP fees + pendingSlotRef + v2.1 stranded recovery)
+    const liveFeeA = pos ? (pos.estimatedFeeA ?? pos.feeOwedA) : 0n
+    const liveFeeB = pos ? (pos.estimatedFeeB ?? pos.feeOwedB) : 0n
+    const lpFeeAsset = pair.torosolIsA ? liveFeeB : liveFeeA
+    const lpFeeToro = pair.torosolIsA ? liveFeeA : liveFeeB
+
+    const pairAssetBal = state.tokenBalances.get(pair.pairAssetAta.toBase58())?.amount ?? 0n
+    const pairToroBal = state.tokenBalances.get(pair.pairTorosolAta.toBase58())?.amount ?? 0n
+    const reservedAsset =
+      pair.pendingProtocolSinkAsset + pair.pendingSlotRefAsset + pair.keeperBountyPoolAsset
+    const reservedToro = pair.pendingSlotRefTorosol + pair.keeperBountyPoolTorosol
+    const strandedAsset =
+      pairAssetBal > reservedAsset + pair.pendingAddLiqAsset
+        ? pairAssetBal - reservedAsset - pair.pendingAddLiqAsset
+        : 0n
+    const strandedToro =
+      pairToroBal > reservedToro + pair.pendingAddLiqTorosol
+        ? pairToroBal - reservedToro - pair.pendingAddLiqTorosol
+        : 0n
+
+    const v20Pending = pair.pendingSlotRefAsset + pair.pendingSlotRefTorosol + lpFeeAsset + lpFeeToro
+    const harvestableAsset = pair.pendingSlotRefAsset + lpFeeAsset + (enableV21 ? strandedAsset : 0n)
+    const harvestableToro = pair.pendingSlotRefTorosol + lpFeeToro + (enableV21 ? strandedToro : 0n)
     const totalPending = harvestableAsset + harvestableToro
 
     if (totalPending >= pair.minHarvestThreshold && totalPending > 0n) {
+      const harvestableValueLamports =
+        valLamports(harvestableAsset, pair.assetMint) + valLamports(harvestableToro, TOROSOL_MINT)
       const tipBps = BigInt(Math.min(pair.crankTipBps, MAX_CRANK_TIP_BPS))
-      const expectedBounty =
-        ((valLamports(harvestableAsset, pair.assetMint) + valLamports(harvestableToro, TOROSOL_MINT)) * tipBps) /
-        10_000n
+      const expectedBounty = (harvestableValueLamports * tipBps) / 10_000n
       const prof = evaluateProfitability(expectedBounty, txFee, minProfit)
-      if (prof.profitable) {
+      // In WL maintenance mode, only spend txFee when unlocked protocol value >= 2x txFee (never burn gas on dust)
+      const wlMaintenanceOk = allowWlMaintenance && safety.whitelisted && harvestableValueLamports >= txFee * 2n
+      if (prof.profitable || wlMaintenanceOk) {
+        const backingAuthority = pair.pairKind === 0 ? backingLst?.address : backingVault?.address
+        const useV21Backing = enableV21 && Boolean(backingAuthority)
+        const primaryIx = buildCrank6040Ix({
+          caller: options.keeper,
+          pair,
+          callerTipAssetAta: keeperAssetAta,
+          callerTipTorosolAta: keeperTorosolAta,
+          harvestWithheldMint: useV21Backing,
+          collectLpFees: true,
+          backingAuthority: useV21Backing ? backingAuthority : undefined,
+          programId: state.programId,
+        })
+        // Only fall back to v2.0 crank_60_40 when non-stranded fees alone meet threshold (avoid empty v2.0 no-op!)
+        const v20Fallback =
+          useV21Backing && v20Pending >= pair.minHarvestThreshold
+            ? [
+                buildCrank6040Ix({
+                  caller: options.keeper,
+                  pair,
+                  callerTipAssetAta: keeperAssetAta,
+                  callerTipTorosolAta: keeperTorosolAta,
+                  harvestWithheldMint: false,
+                  collectLpFees: true,
+                  programId: state.programId,
+                }),
+              ]
+            : undefined
         actions.push({
           kind: 'crank_60_40',
           targetAccount: pair.address,
-          description: `crank_60_40 on ManagedPair (${pair.assetMint.toBase58().slice(0, 6)}../toroSOL, lpFees=${lpFeeAsset + lpFeeToro})`,
-          instructions: [
-            buildCrank6040Ix({
-              caller: options.keeper,
-              pair,
-              callerTipAssetAta: keeperAssetAta,
-              callerTipTorosolAta: keeperTorosolAta,
-              // Only harvest mint directly if pair owns withdraw authority (StakePoolLst); WrappedAsset is harvested via WrapVault!
-              harvestWithheldMint: pair.pairKind === 0,
-              collectLpFees: true,
-              programId: state.programId,
-            }),
-          ],
+          description: `crank_60_40 on ManagedPair (${pair.assetMint.toBase58().slice(0, 6)}../toroSOL, lpFees=${lpFeeAsset + lpFeeToro}, stranded=${strandedAsset + strandedToro})`,
+          instructions: [primaryIx],
+          v20FallbackInstructions: v20Fallback,
           profitability: prof,
           whitelisted: safety.whitelisted,
           rootUnderlying: safety.rootUnderlying,
@@ -1439,22 +1967,23 @@ export function planProfitableCranks(
             { ata: keeperAssetAta, mint: pair.assetMint, tokenProgram: TOKEN_2022_PROGRAM_ID },
             { ata: keeperTorosolAta, mint: TOROSOL_MINT, tokenProgram: TOKEN_2022_PROGRAM_ID },
           ],
+          isMaintenance: !prof.profitable,
+          harvestableValueLamports,
         })
       }
     }
 
-    // C2. crank_adaptive_fee when fee authority is delegated & spot drifted beyond hysteresis
+    // C2. disc 24 crank_adaptive_fee (P3-4: never starved on keeperBountyPoolTorosol === 0 for WL pairs)
     if (
       wp &&
       (pair.flags & PAIR_FLAG_HAS_FEE_AUTHORITY) !== 0 &&
       state.unixTimestamp - pair.twapLastTimestamp >= 15n &&
-      Math.abs(wp.tickCurrentIndex - pair.lastFloorTick) >= Math.max(pair.hysteresisTicks, pair.tickSpacing) &&
-      pair.keeperBountyPoolTorosol > 0n
+      Math.abs(wp.tickCurrentIndex - pair.lastFloorTick) >= Math.max(pair.hysteresisTicks, pair.tickSpacing)
     ) {
-      const bountyLamports = valLamports(pair.keeperBountyPoolTorosol, TOROSOL_MINT)
+      const bountyLamports =
+        pair.keeperBountyPoolTorosol > 0n ? valLamports(pair.keeperBountyPoolTorosol, TOROSOL_MINT) : 0n
       const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
-      if (prof.profitable) {
-        const backingVault = wrapByMint.get(pair.assetMint.toBase58())
+      if ((pair.keeperBountyPoolTorosol > 0n && prof.profitable) || (allowWlMaintenance && safety.whitelisted)) {
         actions.push({
           kind: 'crank_adaptive_fee',
           targetAccount: pair.address,
@@ -1472,52 +2001,177 @@ export function planProfitableCranks(
           whitelisted: safety.whitelisted,
           rootUnderlying: safety.rootUnderlying,
           safetyReason: safety.reason,
+          isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
         })
       }
     }
 
-    // C3. rebalance_range when live Whirlpool tick exits [tickLower, tickUpper] and slot cooldown elapsed
-    if (
-      wp &&
-      (wp.tickCurrentIndex < pair.tickLower || wp.tickCurrentIndex > pair.tickUpper) &&
-      BigInt(state.slot) >= pair.lastRebalanceSlot + pair.minRebalanceSlots &&
-      pair.keeperBountyPoolTorosol > 0n
-    ) {
-      const bountyLamports = valLamports(pair.keeperBountyPoolTorosol, TOROSOL_MINT)
+    // C3. disc 22 rebalance_range & P1-4 disc 23 recenter_to_floor (P3-4: unblocked at bounty === 0 for WL pairs)
+    const isOor = Boolean(wp && (wp.tickCurrentIndex < pair.tickLower || wp.tickCurrentIndex >= pair.tickUpper))
+    const rebalanceSlotReady = BigInt(state.slot) >= pair.lastRebalanceSlot + pair.minRebalanceSlots
+    const rebalanceTsReady = state.unixTimestamp >= pair.lastRebalanceTs + pair.minCrankCooldownSecs
+    if (wp && isOor && rebalanceSlotReady && rebalanceTsReady) {
+      const bountyLamports =
+        pair.keeperBountyPoolTorosol > 0n ? valLamports(pair.keeperBountyPoolTorosol, TOROSOL_MINT) : 0n
       const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
-      if (prof.profitable) {
-        const backingVault = wrapByMint.get(pair.assetMint.toBase58())
-        const alignedCenter = Math.floor(wp.tickCurrentIndex / pair.tickSpacing) * pair.tickSpacing
+      if ((pair.keeperBountyPoolTorosol > 0n && prof.profitable) || (allowWlMaintenance && safety.whitelisted)) {
+        const { newTickLower, newTickUpper } = computeFloorAnchoredRangeTicks(pair, wp.tickCurrentIndex)
+        const oldMid = Math.floor((pair.tickLower + pair.tickUpper) / 2)
+        const bandWidth = Math.max(pair.tickSpacing, pair.tickUpper - pair.tickLower)
+        const isDeepDrift = Math.abs(wp.tickCurrentIndex - oldMid) > Math.max(bandWidth * 2, pair.hysteresisTicks * 4)
+        const useRecenter = Boolean(
+          options.preferRecenterToFloor || (pos !== undefined && pos.liquidity === 0n) || isDeepDrift,
+        )
+
+        if (useRecenter) {
+          const newPosMintKp = Keypair.generate()
+          actions.push({
+            kind: 'recenter_to_floor',
+            targetAccount: pair.address,
+            description: `recenter_to_floor ManagedPair (tick=${wp.tickCurrentIndex} outside [${pair.tickLower},${pair.tickUpper}] -> [${newTickLower},${newTickUpper}])`,
+            instructions: [
+              buildRecenterToFloorIx({
+                funder: options.keeper,
+                newPositionMint: newPosMintKp.publicKey,
+                pair,
+                newTickLower,
+                newTickUpper,
+                metadataUpdateAuth: ORCA_NFT_UPDATE_AUTH,
+                wrappedEscrow: backingVault?.escrow,
+                wrappedUnderlyingMint: backingVault?.unwrappedMint,
+                programId: state.programId,
+              }),
+            ],
+            extraSigners: [newPosMintKp],
+            profitability: prof,
+            whitelisted: safety.whitelisted,
+            rootUnderlying: safety.rootUnderlying,
+            safetyReason: safety.reason,
+            isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
+          })
+        } else {
+          actions.push({
+            kind: 'rebalance_range',
+            targetAccount: pair.address,
+            description: `rebalance_range ManagedPair (tick=${wp.tickCurrentIndex} outside [${pair.tickLower},${pair.tickUpper}] -> [${newTickLower},${newTickUpper}])`,
+            instructions: [
+              buildRebalanceRangeIx({
+                funder: options.keeper,
+                pair,
+                newTickLower,
+                newTickUpper,
+                wrappedEscrow: backingVault?.escrow,
+                wrappedUnderlyingMint: backingVault?.unwrappedMint,
+                programId: state.programId,
+              }),
+            ],
+            profitability: prof,
+            whitelisted: safety.whitelisted,
+            rootUnderlying: safety.rootUnderlying,
+            safetyReason: safety.reason,
+            isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
+          })
+        }
+      }
+    }
+
+    // C4. P1-4 disc 28 flush_protocol_sink (swaps pendingProtocolSinkAsset -> 100% burnt-toroSOL sink)
+    if (wp && pair.pendingProtocolSinkAsset > 0n && allowWlMaintenance && safety.whitelisted) {
+      const sinkValueLamports = valLamports(pair.pendingProtocolSinkAsset, pair.assetMint)
+      if (sinkValueLamports >= txFee * 2n) {
+        const aToB = !pair.torosolIsA
         actions.push({
-          kind: 'rebalance_range',
+          kind: 'flush_protocol_sink',
           targetAccount: pair.address,
-          description: `rebalance_range ManagedPair (tick=${wp.tickCurrentIndex} outside [${pair.tickLower},${pair.tickUpper}])`,
+          description: `flush_protocol_sink ${pair.pendingProtocolSinkAsset} asset atoms -> 100% burnt-toroSOL`,
           instructions: [
-            buildRebalanceRangeIx({
-              funder: options.keeper,
+            buildFlushProtocolSinkIx({
+              caller: options.keeper,
               pair,
-              newTickLower: alignedCenter - pair.lowerWidthTicks,
-              newTickUpper: alignedCenter + pair.upperWidthTicks,
-              wrappedEscrow: backingVault?.escrow,
-              wrappedUnderlyingMint: backingVault?.unwrappedMint,
+              currentTick: wp.tickCurrentIndex,
+              minTorosolBurned: 1n,
+              sqrtPriceLimit: aToB ? ORCA_MIN_SQRT_PRICE_X64 : ORCA_MAX_SQRT_PRICE_X64,
               programId: state.programId,
             }),
           ],
-          profitability: prof,
+          profitability: evaluateProfitability(0n, txFee, minProfit),
           whitelisted: safety.whitelisted,
           rootUnderlying: safety.rootUnderlying,
           safetyReason: safety.reason,
+          isMaintenance: true,
+          harvestableValueLamports: sinkValueLamports,
         })
       }
     }
 
-    // C4. handle_graph (disc 30): Conditional 50/50 Width-vs-Depth + Tier 0 > Tier 1 > Tier 2!
+    // C5. P1-4 disc 29 rebalance_inventory (StakePoolLst WithdrawSol->DepositSol OR v2.1 WrappedAsset Whirlpool swap!)
+    if (
+      wp &&
+      pair.pendingAddLiqAsset > 0n &&
+      (pair.pairKind === 0 ? Boolean(backingLst) : enableV21)
+    ) {
+      const assetVal = valLamports(pair.pendingAddLiqAsset, pair.assetMint)
+      const toroVal = valLamports(pair.pendingAddLiqTorosol, TOROSOL_MINT)
+      const totalVal = assetVal + toroVal
+      const imbalanceBps =
+        totalVal > 0n && assetVal > toroVal ? ((assetVal - toroVal) * 10_000n) / totalVal : 0n
+      if (imbalanceBps >= BigInt(Math.max(pair.inventoryImbalanceBps, 1))) {
+        const bountyLamports =
+          pair.keeperBountyPoolTorosol > 0n ? valLamports(pair.keeperBountyPoolTorosol, TOROSOL_MINT) : 0n
+        const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
+        if (
+          (pair.keeperBountyPoolTorosol > 0n && prof.profitable) ||
+          (allowWlMaintenance && safety.whitelisted && assetVal >= txFee * 2n)
+        ) {
+          actions.push({
+            kind: 'rebalance_inventory',
+            targetAccount: pair.address,
+            description: `rebalance_inventory (${pair.pairKind === 0 ? 'StakePoolLst' : 'WrappedAsset v2.1'}, imbalance=${imbalanceBps}bp)`,
+            instructions: [
+              buildRebalanceInventoryIx({
+                caller: options.keeper,
+                pair,
+                assetReserveStake: backingLst?.reserveStake,
+                assetManagerFeeAccount: backingLst?.managerFeeAccount,
+                callerBountyTorosolAta: keeperTorosolAta,
+                minTorosolOut: 1n,
+                currentTick: wp.tickCurrentIndex,
+                programId: state.programId,
+              }),
+            ],
+            profitability: prof,
+            whitelisted: safety.whitelisted,
+            rootUnderlying: safety.rootUnderlying,
+            safetyReason: safety.reason,
+            requiredKeeperAtas: [{ ata: keeperTorosolAta, mint: TOROSOL_MINT, tokenProgram: TOKEN_2022_PROGRAM_ID }],
+            isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
+            harvestableValueLamports: assetVal,
+          })
+        }
+      }
+    }
+
+    // C6. P1-2 disc 30 handle_graph (50/50 Width+Depth using live discovered PDA bridge positions + caller candidates!)
     const surplus = pair.pendingAddLiqAsset + pair.pendingAddLiqTorosol
-    if (surplus > 0n && pair.keeperBountyPoolTorosol > 0n && wp) {
-      const extCandidates = options.graphCandidatesByPair?.get(pair.address.toBase58()) ?? []
+    if (surplus > 0n && wp) {
+      const pairKey = pair.address.toBase58()
+      const explicitCandidates = options.graphCandidatesByPair?.get(pairKey) ?? []
+      const discoveredCandidates = discoveredGraphEdgesToCandidates(
+        state.graphEdgePositionsByPair?.get(pairKey) ?? [],
+      )
+      const mergedCandidates: GraphEdgeCandidate[] = []
+      const seenPos = new Set<string>()
+      for (const c of [...explicitCandidates, ...discoveredCandidates]) {
+        const k = c.targetPosition.toBase58()
+        if (!seenPos.has(k)) {
+          seenPos.add(k)
+          mergedCandidates.push(c)
+        }
+      }
+
       const rankedExt = rankGraphExpansionCandidates({
         pair,
-        candidates: extCandidates,
+        candidates: mergedCandidates,
         memberMintMap,
         nowUnixSecs: state.unixTimestamp,
       })
@@ -1539,8 +2193,13 @@ export function planProfitableCranks(
       const rawBounty = (decision.maxBudget * BigInt(decision.effBountyBps)) / 10_000n
       const cappedBounty = rawBounty < pair.keeperBountyPoolTorosol ? rawBounty : pair.keeperBountyPoolTorosol
       const prof = evaluateProfitability(valLamports(cappedBounty, TOROSOL_MINT), txFee, minProfit)
+      const surplusValLamports =
+        valLamports(pair.pendingAddLiqAsset, pair.assetMint) + valLamports(pair.pendingAddLiqTorosol, TOROSOL_MINT)
 
-      if (prof.profitable) {
+      if (
+        (pair.keeperBountyPoolTorosol > 0n && prof.profitable) ||
+        (allowWlMaintenance && safety.whitelisted && surplusValLamports >= txFee * 2n)
+      ) {
         if (decision.mode === GRAPH_MODE_WIDTH_EXPAND && topWidthCandidate) {
           const c = topWidthCandidate.candidate
           const taLower = deriveWhirlpoolTickArrayPda(
@@ -1588,6 +2247,8 @@ export function planProfitableCranks(
             requiredKeeperAtas: [{ ata: keeperTorosolAta, mint: TOROSOL_MINT, tokenProgram: TOKEN_2022_PROGRAM_ID }],
             edgeTier: topWidthCandidate.edgeTier,
             graphMode: GRAPH_MODE_WIDTH_EXPAND,
+            isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
+            harvestableValueLamports: surplusValLamports,
           })
         } else {
           // Depth leg back into mandatory Asset/toroSOL Whirlpool
@@ -1634,18 +2295,193 @@ export function planProfitableCranks(
             requiredKeeperAtas: [{ ata: keeperTorosolAta, mint: TOROSOL_MINT, tokenProgram: TOKEN_2022_PROGRAM_ID }],
             edgeTier: EDGE_TIER_MEMBER,
             graphMode: GRAPH_MODE_DEPTH,
+            isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
+            harvestableValueLamports: surplusValLamports,
+          })
+        }
+      }
+    }
+
+    // C7. v2.1 disc 31 collect_graph_edge_fees (harvests accrued LP fees on PDA-owned external bridge positions!)
+    if (enableV21) {
+      const edges = state.graphEdgePositionsByPair?.get(pair.address.toBase58()) ?? []
+      for (const edge of edges) {
+        if (edge.whirlpool.address.equals(pair.whirlpool)) continue
+        const edgeFeeA = edge.position.estimatedFeeA ?? edge.position.feeOwedA
+        const edgeFeeB = edge.position.estimatedFeeB ?? edge.position.feeOwedB
+        if (edgeFeeA + edgeFeeB === 0n) continue
+
+        const edgeFeeLamports =
+          valLamports(edgeFeeA, edge.whirlpool.tokenMintA) + valLamports(edgeFeeB, edge.whirlpool.tokenMintB)
+        const tipBps = BigInt(Math.min(pair.keeperBountyBps || pair.crankTipBps, MAX_CRANK_TIP_BPS))
+        const rawBountyLamports = (edgeFeeLamports * tipBps) / 10_000n
+        const maxPoolLamports = valLamports(pair.keeperBountyPoolTorosol, TOROSOL_MINT)
+        const cappedBountyLamports = rawBountyLamports < maxPoolLamports ? rawBountyLamports : maxPoolLamports
+        const prof = evaluateProfitability(cappedBountyLamports, txFee, minProfit)
+
+        if (prof.profitable || (allowWlMaintenance && safety.whitelisted && edgeFeeLamports >= txFee * 2n)) {
+          const taLower = deriveWhirlpoolTickArrayPda(
+            edge.whirlpool.address,
+            tickArrayStartIndex(edge.position.tickLowerIndex, edge.whirlpool.tickSpacing),
+          )
+          const taUpper = deriveWhirlpoolTickArrayPda(
+            edge.whirlpool.address,
+            tickArrayStartIndex(edge.position.tickUpperIndex, edge.whirlpool.tickSpacing),
+          )
+          actions.push({
+            kind: 'collect_graph_edge_fees',
+            targetAccount: edge.position.address,
+            description: `collect_graph_edge_fees on bridge ${edge.whirlpool.address.toBase58().slice(0, 6)}.. (feeA=${edgeFeeA}, feeB=${edgeFeeB})`,
+            instructions: [
+              buildCollectGraphEdgeFeesIx({
+                caller: options.keeper,
+                pair,
+                bridgeWhirlpool: edge.whirlpool.address,
+                bridgePosition: edge.position.address,
+                bridgePositionTokenAccount: edge.positionTokenAccount,
+                mintA: edge.whirlpool.tokenMintA,
+                mintB: edge.whirlpool.tokenMintB,
+                pdaAtaA: edge.pdaAtaA,
+                pdaAtaB: edge.pdaAtaB,
+                vaultA: edge.whirlpool.tokenVaultA,
+                vaultB: edge.whirlpool.tokenVaultB,
+                tickArrayLower: taLower,
+                tickArrayUpper: taUpper,
+                callerBountyTorosolAta: keeperTorosolAta,
+                tokenProgramA: edge.tokenProgramA,
+                tokenProgramB: edge.tokenProgramB,
+                programId: state.programId,
+              }),
+            ],
+            profitability: prof,
+            whitelisted: safety.whitelisted,
+            rootUnderlying: safety.rootUnderlying,
+            safetyReason: safety.reason,
+            requiredKeeperAtas: [{ ata: keeperTorosolAta, mint: TOROSOL_MINT, tokenProgram: TOKEN_2022_PROGRAM_ID }],
+            isMaintenance: !prof.profitable,
+            harvestableValueLamports: edgeFeeLamports,
           })
         }
       }
     }
   }
 
-  // Sort strictly by highest expected net profit first!
+  // ---------------------------------------------------------------------------
+  // D. Global Protocol & Router Cranks (disc 51 protocol lever,
+  //    disc 43 router fee lever, disc 47 router fee vault -> burnt-toroSOL sink)
+  // ---------------------------------------------------------------------------
+  if (state.protocolConfig && allowWlMaintenance) {
+    const protoAuto =
+      (state.protocolConfig.protocolFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET ||
+      (state.protocolConfig.routerFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET
+    if (protoAuto && twapSpacingElapsed(state.protocolConfig.twapLastCrankTs, state.protocolConfig.twapMinObsSpacingSecs)) {
+      actions.push({
+        kind: 'crank_protocol_fee_lever',
+        targetAccount: state.protocolConfig.address,
+        description: `crank_protocol_fee_lever (protoMode=${state.protocolConfig.protocolFeeLeverMode}, routerMode=${state.protocolConfig.routerFeeLeverMode})`,
+        instructions: [
+          buildCrankProtocolFeeLeverIx({
+            cranker: options.keeper,
+            optionalSpotWhirlpool: ORCA_SOL_TOROSOL_POOL,
+            programId: state.programId,
+          }),
+        ],
+        profitability: evaluateProfitability(0n, txFee, minProfit),
+        whitelisted: true,
+        rootUnderlying: TOROSOL_MINT.toBase58(),
+        safetyReason: 'CANONICAL_PROTOCOL_CONFIG',
+        isMaintenance: true,
+      })
+    }
+  }
+
+  if (state.routerConfig) {
+    const routerDistributable =
+      (state.routerFeeVaultLamports ?? 0n) > (state.routerFeeVaultRentExemptLamports ?? 0n)
+        ? (state.routerFeeVaultLamports ?? 0n) - (state.routerFeeVaultRentExemptLamports ?? 0n)
+        : 0n
+    const routerTipBps = BigInt(Math.min(state.routerConfig.crankTipBps, MAX_CRANK_TIP_BPS))
+
+    // D2. P1-3 disc 43 crank_router_fee_lever (v2.1 1-byte `[43]` with v2.0 41-byte fallback)
+    const routerLeverAuto =
+      (state.routerConfig.feeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET
+    if (routerLeverAuto && twapSpacingElapsed(state.routerConfig.twapLastCrankTs, state.routerConfig.twapMinObsSpacingSecs)) {
+      const bountyLamports =
+        routerDistributable >= MIN_SINK_BURN_LAMPORTS ? (routerDistributable * routerTipBps) / 10_000n : 0n
+      const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
+      if (prof.profitable || allowWlMaintenance) {
+        const primaryIx = buildCrankRouterFeeLeverIx({
+          caller: options.keeper,
+          referenceWhirlpool: state.routerConfig.referenceWhirlpool,
+          legacyArgs: !enableV21,
+          programId: state.programId,
+        })
+        const v20Fallback = enableV21
+          ? [
+              buildCrankRouterFeeLeverIx({
+                caller: options.keeper,
+                referenceWhirlpool: state.routerConfig.referenceWhirlpool,
+                legacyArgs: true,
+                programId: state.programId,
+              }),
+            ]
+          : undefined
+        actions.push({
+          kind: 'crank_router_fee_lever',
+          targetAccount: state.routerConfig.address,
+          description: `crank_router_fee_lever (mode=${state.routerConfig.feeLeverMode}, currentBps=${state.routerConfig.feeLeverCurrentBps ?? 0})`,
+          instructions: [primaryIx],
+          v20FallbackInstructions: v20Fallback,
+          profitability: prof,
+          whitelisted: true,
+          rootUnderlying: TOROSOL_MINT.toBase58(),
+          safetyReason: 'CANONICAL_ROUTER_CONFIG',
+          isMaintenance: !prof.profitable,
+        })
+      }
+    }
+
+    // D3. P1-4 disc 47 flush_router_fee_vault_to_sink (flushes router SOL fees >= 10k lamports -> burnt-toroSOL sink!)
+    if (routerDistributable >= MIN_SINK_BURN_LAMPORTS) {
+      const tipLamports = (routerDistributable * routerTipBps) / 10_000n
+      const prof = evaluateProfitability(tipLamports, txFee, minProfit)
+      if (prof.profitable || allowWlMaintenance) {
+        actions.push({
+          kind: 'flush_router_fee_vault_to_sink',
+          targetAccount: state.routerConfig.address,
+          description: `flush_router_fee_vault_to_sink (${routerDistributable} lamports -> burnt-toroSOL sink)`,
+          instructions: [
+            buildFlushRouterFeeVaultToSinkIx({
+              caller: options.keeper,
+              minTorosolBurned: 1n,
+              programId: state.programId,
+            }),
+          ],
+          profitability: prof,
+          whitelisted: true,
+          rootUnderlying: TOROSOL_MINT.toBase58(),
+          safetyReason: 'CANONICAL_ROUTER_CONFIG',
+          isMaintenance: !prof.profitable,
+          harvestableValueLamports: routerDistributable,
+        })
+      }
+    }
+  }
+
+  // Sort strictly by: (1) pure +EV actions before maintenance actions, (2) highest netProfitLamports,
+  // (3) highest harvestableValueLamports, (4) deterministic target+kind tiebreak.
   actions.sort((a, b) => {
+    const aMaint = a.isMaintenance ? 1 : 0
+    const bMaint = b.isMaintenance ? 1 : 0
+    if (aMaint !== bMaint) return aMaint - bMaint
     if (a.profitability.netProfitLamports !== b.profitability.netProfitLamports) {
       return a.profitability.netProfitLamports > b.profitability.netProfitLamports ? -1 : 1
     }
-    return a.targetAccount.toBase58().localeCompare(b.targetAccount.toBase58())
+    const aVal = a.harvestableValueLamports ?? 0n
+    const bVal = b.harvestableValueLamports ?? 0n
+    if (aVal !== bVal) return aVal > bVal ? -1 : 1
+    const cmpAddr = a.targetAccount.toBase58().localeCompare(b.targetAccount.toBase58())
+    return cmpAddr !== 0 ? cmpAddr : a.kind.localeCompare(b.kind)
   })
 
   return actions

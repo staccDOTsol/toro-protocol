@@ -11,8 +11,12 @@ export const TOROSOL_MINT = new PublicKey('Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8G
 export const TOROSOL_STAKE_POOL = new PublicKey('3X1zrKG6mkWPrbKNuBckNEwUKeQkEB3FEcbSAUdzzAfp')
 export const TOROSOL_STAKE_POOL_PROGRAM = new PublicKey('SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY')
 export const SPL_STAKE_POOL_PROGRAM = new PublicKey('SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy')
+export const SANCTUM_MULTI_STAKE_POOL_PROGRAM = new PublicKey('SPMBzsVUuoHA4Jm6KunbsotaahvVikZs1JyTW6iJvbn')
 export const TOROSOL_RESERVE_STAKE = new PublicKey('FewUSFpSCUorumAgnUjTTSG1zaQXTnKwNQjFo2fSRhuS')
 export const TOROSOL_MANAGER_FEE_ATA = new PublicKey('DruV37zLUcsTdDmPzMWZSw2jXKBrogcTo9BYCc2TQgLj')
+export const ORCA_SOL_TOROSOL_POOL = new PublicKey('3m5V1UfeYiFUiMRQxvdZQv6kktUcSCHzbMa4HsVSt2Up')
+export const ORCA_NFT_UPDATE_AUTH = new PublicKey('3axbTs2z5GBy6usVbNVoqEgZMng3vZvMnAoX29BFfwhr')
+export const MIN_SINK_BURN_LAMPORTS = 10_000n
 
 export const WSOL_MINT = new PublicKey('So11111111111111111111111111111111111111112')
 export const USDC_MINT = new PublicKey('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')
@@ -54,7 +58,11 @@ export const DEFAULT_MAX_ORACLE_AGE_SECS = 120
 export const MAX_PYTH_CONF_BPS = 500 // <= 5% confidence band
 export const MAX_WITHHELD_ACCOUNTS_PER_TX = 16
 export const DEFAULT_SOL_USD = 85
-export const PAIR_FLAG_HAS_FEE_AUTHORITY = 1
+export const PAIR_FLAG_FLOOR_HARD_BOUND = 1 << 0
+export const PAIR_FLAG_HAS_FEE_AUTHORITY = 1 << 1
+export const PAIR_FLAG_TRANSFER_HOOK_ENABLED = 1 << 2
+export const PAIR_FLAG_ENABLE_GRAPH_EXPAND = 1 << 3
+export const PAIR_FLAG_DISABLE_GRAPH_EXPAND = 1 << 4
 
 // =============================================================================
 // Anchor v2 Single-Byte Instruction Discriminators (#[discrim = N])
@@ -73,7 +81,7 @@ export const IX_DISCRIM = {
   flush_wsol_protocol_fees: 14,
   buy_protocol_fees_with_torosol: 15,
   crank_wrap_fee_levers: 16,
-  // Liq Manager & Graph Expansion (20..=30)
+  // Liq Manager & Graph Expansion (20..=31)
   crank_60_40: 21,
   rebalance_range: 22,
   recenter_to_floor: 23,
@@ -81,6 +89,7 @@ export const IX_DISCRIM = {
   flush_protocol_sink: 28,
   rebalance_inventory: 29,
   handle_graph: 30,
+  collect_graph_edge_fees: 31,
   // Router (33..=47)
   crank_router_fee_lever: 43,
   flush_router_fee_vault_to_sink: 47,
@@ -99,6 +108,7 @@ export function anchorAccountDiscriminator(structName: string): Uint8Array {
 
 export const ACCOUNT_DISCRIM = {
   ProtocolConfig: anchorAccountDiscriminator('ProtocolConfig'),
+  RouterConfig: anchorAccountDiscriminator('RouterConfig'),
   LaunchedLst: anchorAccountDiscriminator('LaunchedLst'),
   WrapVault: anchorAccountDiscriminator('WrapVault'),
   ManagedPair: anchorAccountDiscriminator('ManagedPair'),
@@ -111,6 +121,8 @@ export const ACCOUNT_DISCRIM = {
 
 export const SEEDS = {
   PROTOCOL_CONFIG: Buffer.from('protocol-config'),
+  ROUTER_CONFIG: Buffer.from('router-config'),
+  ROUTER_FEE_VAULT: Buffer.from('router-fee-vault'),
   TOROSOL_SINK_VAULT: Buffer.from('torosol-sink'),
   LAUNCHED_LST: Buffer.from('launched-lst'),
   WRAP_VAULT: Buffer.from('wrap-vault'),
@@ -127,6 +139,14 @@ export const SEEDS = {
 
 export function deriveProtocolConfigPda(programId = TORO_PROTOCOL_PROGRAM_ID): [PublicKey, number] {
   return PublicKey.findProgramAddressSync([SEEDS.PROTOCOL_CONFIG], programId)
+}
+
+export function deriveRouterConfigPda(programId = TORO_PROTOCOL_PROGRAM_ID): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync([SEEDS.ROUTER_CONFIG], programId)
+}
+
+export function deriveRouterFeeVaultPda(programId = TORO_PROTOCOL_PROGRAM_ID): [PublicKey, number] {
+  return PublicKey.findProgramAddressSync([SEEDS.ROUTER_FEE_VAULT], programId)
 }
 
 export function deriveTorosolSinkPda(programId = TORO_PROTOCOL_PROGRAM_ID): [PublicKey, number] {

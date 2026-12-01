@@ -126,6 +126,16 @@ export interface KeeperRunnerConfig {
   computeUnitLimit?: number
   priorityMicroLamports?: number
   intervalMs?: number
+  /** P3-4: Allow explicit-WL maintenance cranks when keeperBountyPoolTorosol === 0 (default true). */
+  allowWlMaintenanceCranks?: boolean
+  /** Enable v2.1 extensions with automatic preflight v2.0 fallback (default true). */
+  enableV21Extensions?: boolean
+  /** Cooldown between repeated WL maintenance cranks on the same (kind, target) (default 120000 ms). */
+  maintenanceCooldownMs?: number
+  /** Cap on WL maintenance cranks submitted per cycle (default 3). */
+  maxMaintenanceActionsPerCycle?: number
+  /** Max toroSOL raw atoms to spend in a single disc 15 Dutch auction (default 0.5 toroSOL). */
+  maxAuctionTorosolSpend?: bigint
   logger?: (entry: Record<string, unknown>) => void
 }
 
@@ -143,6 +153,8 @@ export interface KeeperActionReport {
   simulatedOk: boolean
   unitsConsumed: number
   submitted: boolean
+  isMaintenance?: boolean
+  usedV20Fallback?: boolean
   signature?: string
   error?: string
 }
@@ -157,9 +169,11 @@ export interface KeeperCycleSummary {
   floorBlocked: boolean
   discovered: {
     hasConfig: boolean
+    hasRouterConfig: boolean
     launchedLsts: number
     wrapVaults: number
     managedPairs: number
+    graphEdges: number
   }
   plannedCount: number
   reports: KeeperActionReport[]
@@ -177,6 +191,8 @@ export class ToroKeeperRunner {
   /** Cooldown map preventing repeated simulation of reverting/hostile accounts */
   private readonly simQuarantineUntilMs = new Map<string, number>()
   private readonly simQuarantineMs = 60_000
+  /** Per-target cooldown map preventing rapid re-firing of WL maintenance cranks */
+  private readonly maintenanceCooldownUntilMs = new Map<string, number>()
 
   constructor(private readonly config: KeeperRunnerConfig) {
     this.connection = new Connection(config.rpcUrl, 'confirmed')
@@ -228,6 +244,7 @@ export class ToroKeeperRunner {
       feePayer: this.config.keypair,
       recentBlockhash,
       instructions: action.instructions,
+      extraSigners: action.extraSigners,
       config: {
         computeUnitLimit: cuLimit,
         priorityFeeLamports,
@@ -249,7 +266,13 @@ export class ToroKeeperRunner {
     const balanceLamports = BigInt(await this.connection.getBalance(keeperPubkey, 'confirmed'))
     const floorCheck = checkSidecarBalanceFloor(balanceLamports, this.floorSol)
 
-    const state = preloadedState ?? (await discoverProtocolAccounts(this.connection, this.programId))
+    const state =
+      preloadedState ?? (await discoverProtocolAccounts(this.connection, this.programId, { keeper: keeperPubkey }))
+
+    let totalGraphEdges = 0
+    for (const edges of state.graphEdgePositionsByPair?.values() ?? []) {
+      totalGraphEdges += edges.length
+    }
 
     const summary: KeeperCycleSummary = {
       timestamp: new Date().toISOString(),
@@ -261,9 +284,11 @@ export class ToroKeeperRunner {
       floorBlocked: !floorCheck.allowed,
       discovered: {
         hasConfig: Boolean(state.protocolConfig),
+        hasRouterConfig: Boolean(state.routerConfig),
         launchedLsts: state.launchedLsts.length,
         wrapVaults: state.wrapVaults.length,
         managedPairs: state.managedPairs.length,
+        graphEdges: totalGraphEdges,
       },
       plannedCount: 0,
       reports: [],
@@ -282,12 +307,20 @@ export class ToroKeeperRunner {
 
     await this.refreshMarketPricingIfStale()
 
+    const allowWlMaintenance = this.config.allowWlMaintenanceCranks ?? true
+    const enableV21 = this.config.enableV21Extensions ?? true
+    const maintenanceCooldownMs = this.config.maintenanceCooldownMs ?? 120_000
+    const maxMaintenancePerCycle = this.config.maxMaintenanceActionsPerCycle ?? 3
+
     const plannerOptions: PlannerOptions = {
       keeper: keeperPubkey,
       estimatedTxFeeLamports: this.config.estimatedTxFeeLamports ?? 5_000n,
       minProfitLamports: this.config.minProfitLamports ?? 10_000n,
       solUsd: this.cachedSolUsd,
       torosolNavSol: this.cachedTorosolNavSol,
+      allowWlMaintenanceCranks: allowWlMaintenance,
+      enableV21Extensions: enableV21,
+      maxAuctionTorosolSpend: this.config.maxAuctionTorosolSpend,
     }
     const planned = planProfitableCranks(state, plannerOptions)
     summary.plannedCount = planned.length
@@ -334,38 +367,95 @@ export class ToroKeeperRunner {
     const nowMs = Date.now()
     const txFee = this.config.estimatedTxFeeLamports ?? 5_000n
     const minProfit = this.config.minProfitLamports ?? 10_000n
+    const floorLamports = BigInt(Math.round(this.floorSol * LAMPORTS_PER_SOL))
+    let remainingHeadroomLamports = balanceLamports > floorLamports ? balanceLamports - floorLamports : 0n
+
+    let maintenanceProcessed = 0
+    let skippedQuarantine = 0
+    let skippedCooldown = 0
+    let skippedRentGate = 0
+    let skippedMaintCap = 0
 
     for (const action of planned) {
       if (this.stopped) break
       const qKey = `${action.kind}:${action.targetAccount.toBase58()}`
       const quarantineUntil = this.simQuarantineUntilMs.get(qKey) ?? 0
-      if (nowMs < quarantineUntil) continue
+      if (nowMs < quarantineUntil) {
+        skippedQuarantine += 1
+        continue
+      }
 
-      const missingAtas = (action.requiredKeeperAtas ?? []).filter((r) => !existingAtas.has(r.ata.toBase58()))
-      let effectiveAction = action
-      if (missingAtas.length > 0) {
-        const rentNeeded = ATA_RENT_LAMPORTS * BigInt(missingAtas.length)
-        if (action.profitability.expectedBountyLamports <= txFee + rentNeeded + minProfit) {
-          // Strict +EV gate: never spend 0.00207 SOL rent opening a keeper ATA for dust bounties
+      if (action.isMaintenance) {
+        const maintUntil = this.maintenanceCooldownUntilMs.get(qKey) ?? 0
+        if (nowMs < maintUntil) {
+          skippedCooldown += 1
           continue
         }
-        const createIxs = missingAtas.map((r) =>
-          createAssociatedTokenAccountIdempotentInstruction(
-            keeperPubkey,
-            r.ata,
-            keeperPubkey,
-            r.mint,
-            r.tokenProgram,
-          ),
-        )
+        if (maintenanceProcessed >= maxMaintenancePerCycle) {
+          skippedMaintCap += 1
+          continue
+        }
+      }
+
+      const missingAtas = (action.requiredKeeperAtas ?? []).filter((r) => !existingAtas.has(r.ata.toBase58()))
+      const createIxs = missingAtas.map((r) =>
+        createAssociatedTokenAccountIdempotentInstruction(
+          keeperPubkey,
+          r.ata,
+          keeperPubkey,
+          r.mint,
+          r.tokenProgram,
+        ),
+      )
+
+      let effectiveAction = action
+      let rentNeeded = 0n
+      if (missingAtas.length > 0) {
+        rentNeeded = ATA_RENT_LAMPORTS * BigInt(missingAtas.length)
+        const strictProfitable = action.profitability.expectedBountyLamports > txFee + rentNeeded + minProfit
+        // #946/#959 fix: for explicitly whitelisted launches (e.g. stacc with 0.00473 SOL withheld),
+        // allow one-time refundable ATA creation STRICTLY when protocol burn/sink floor lift > ATA rent
+        // AND keeper balance stays strictly above SOL_DEPLOY_FLOOR.
+        const wlAmortizedOk =
+          allowWlMaintenance &&
+          action.whitelisted &&
+          remainingHeadroomLamports >= rentNeeded + txFee &&
+          (action.harvestableValueLamports ?? 0n) > rentNeeded
+        if (!strictProfitable && !wlAmortizedOk) {
+          skippedRentGate += 1
+          continue
+        }
         effectiveAction = {
           ...action,
           instructions: [...createIxs, ...action.instructions],
         }
       }
 
-      const built = this.buildSignedActionTxV1(effectiveAction, blockhash)
-      const sim = await simulateTransactionV1(this.config.rpcUrl, built.wireBytes)
+      // #959 fix: enforce floorSol headroom guard even when missingAtas.length === 0 so maintenance
+      // cranks can never dip keeper wallet below SOL_DEPLOY_FLOOR (0.25 SOL).
+      if (action.isMaintenance && remainingHeadroomLamports < rentNeeded + txFee) {
+        skippedRentGate += 1
+        continue
+      }
+
+      let built = this.buildSignedActionTxV1(effectiveAction, blockhash)
+      let sim = await simulateTransactionV1(this.config.rpcUrl, built.wireBytes)
+      let usedV20Fallback = false
+
+      if (!sim.ok && action.v20FallbackInstructions && action.v20FallbackInstructions.length > 0) {
+        const fallbackAction: PlannedCrankAction = {
+          ...action,
+          instructions: [...createIxs, ...action.v20FallbackInstructions],
+        }
+        const fallbackBuilt = this.buildSignedActionTxV1(fallbackAction, blockhash)
+        const fallbackSim = await simulateTransactionV1(this.config.rpcUrl, fallbackBuilt.wireBytes)
+        if (fallbackSim.ok) {
+          built = fallbackBuilt
+          sim = fallbackSim
+          usedV20Fallback = true
+        }
+      }
+
       const report: KeeperActionReport = {
         kind: action.kind,
         targetAccount: action.targetAccount.toBase58(),
@@ -380,29 +470,58 @@ export class ToroKeeperRunner {
         simulatedOk: sim.ok,
         unitsConsumed: sim.unitsConsumed,
         submitted: false,
+        isMaintenance: action.isMaintenance,
+        usedV20Fallback,
       }
 
       if (!sim.ok) {
         report.error = typeof sim.err === 'string' ? sim.err : JSON.stringify(sim.err)
         this.simQuarantineUntilMs.set(qKey, nowMs + this.simQuarantineMs)
-      } else if (this.config.execute) {
-        try {
-          const sig = await sendTransactionV1(this.config.rpcUrl, built.wireBytes)
-          await this.connection.confirmTransaction(
-            { signature: sig, blockhash, lastValidBlockHeight },
-            'confirmed',
-          )
-          report.submitted = true
-          report.signature = sig
-          for (const r of missingAtas) existingAtas.add(r.ata.toBase58())
-        } catch (err) {
-          report.error = err instanceof Error ? err.message : String(err)
-          this.simQuarantineUntilMs.set(qKey, nowMs + this.simQuarantineMs)
+      } else {
+        if (action.isMaintenance) {
+          maintenanceProcessed += 1
+        }
+        if (this.config.execute) {
+          try {
+            const sig = await sendTransactionV1(this.config.rpcUrl, built.wireBytes)
+            await this.connection.confirmTransaction(
+              { signature: sig, blockhash, lastValidBlockHeight },
+              'confirmed',
+            )
+            report.submitted = true
+            report.signature = sig
+            for (const r of missingAtas) existingAtas.add(r.ata.toBase58())
+            if (remainingHeadroomLamports > rentNeeded + txFee) {
+              remainingHeadroomLamports -= rentNeeded + txFee
+            } else {
+              remainingHeadroomLamports = 0n
+            }
+            if (action.isMaintenance) {
+              this.maintenanceCooldownUntilMs.set(qKey, nowMs + maintenanceCooldownMs)
+            }
+          } catch (err) {
+            report.error = err instanceof Error ? err.message : String(err)
+            this.simQuarantineUntilMs.set(qKey, nowMs + this.simQuarantineMs)
+          }
         }
       }
 
       summary.reports.push(report)
       this.logger({ event: 'keeper_action', execute: this.config.execute, ...report })
+    }
+
+    if (summary.reports.length === 0) {
+      this.logger({
+        event: 'keeper_cycle_skipped',
+        slot: state.slot,
+        epoch: state.epoch,
+        plannedCount: planned.length,
+        skippedQuarantine,
+        skippedCooldown,
+        skippedRentGate,
+        skippedMaintCap,
+        discovered: summary.discovered,
+      })
     }
 
     return summary

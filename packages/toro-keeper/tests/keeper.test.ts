@@ -15,10 +15,16 @@ import {
   IX_DISCRIM,
   MAX_CRANK_TIP_BPS,
   ORCA_MAINNET_WHIRLPOOLS_CONFIG,
+  ORCA_NFT_UPDATE_AUTH,
+  ORCA_SOL_TOROSOL_POOL,
+  PAIR_FLAG_FLOOR_HARD_BOUND,
+  PAIR_FLAG_HAS_FEE_AUTHORITY,
   PYTH_PRICE_UPDATE_V2_DISC,
   PYTH_RECEIVER_PROGRAM_ID,
   PYUSD_MINT,
+  SANCTUM_MULTI_STAKE_POOL_PROGRAM,
   TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
   TOROSOL_MINT,
   TOROSOL_STAKE_POOL,
   TOROSOL_STAKE_POOL_PROGRAM,
@@ -30,36 +36,48 @@ import {
   deriveLaunchedLstPda,
   deriveManagedPairPda,
   deriveProtocolConfigPda,
+  deriveRouterConfigPda,
   deriveWrapVaultPda,
 } from '../src/constants.js'
 import {
   EXPLICIT_UNDERLYING_WHITELIST,
   checkUnderlyingSafety,
+  isCanonicalStakePoolProgram,
   summarizeProtocolSafety,
 } from '../src/safety.js'
 import {
   LAUNCHED_LST_SIZE,
   MANAGED_PAIR_SIZE,
   PROTOCOL_CONFIG_SIZE,
+  ROUTER_CONFIG_SIZE,
   WRAP_VAULT_SIZE,
   buildMemberMintMap,
   decodeLaunchedLst,
   decodeManagedPair,
   decodeProtocolConfig,
+  decodeRouterConfig,
+  decodeStakePoolState,
   decodeWrapVault,
+  estimateOrcaPositionFees,
   parsePythPriceUpdateV2,
   verifyPythPriceFreshAndTight,
   type DecodedLaunchedLst,
   type DecodedManagedPair,
+  type DecodedOrcaPosition,
   type DecodedOrcaWhirlpool,
   type DecodedProtocolConfig,
   type DecodedWrapVault,
   type DiscoveredProtocolState,
 } from '../src/discovery.js'
 import {
+  ORCA_MAX_SQRT_PRICE_X64,
+  ORCA_MIN_SQRT_PRICE_X64,
+  buildCollectGraphEdgeFeesIx,
   buildCrank6040Ix,
   buildCrankEpochStakePoolIx,
   buildCrankHarvestAndBurnIx,
+  buildCrankRouterFeeLeverIx,
+  buildFlushRouterFeeVaultToSinkIx,
   buildFlushWsolProtocolFeesIx,
   buildHandleGraphIx,
   buildRebalanceInventoryIx,
@@ -72,6 +90,7 @@ import {
   valueAtomsInLamports,
   type GraphEdgeCandidate,
 } from '../src/planner.js'
+import { ToroKeeperRunner } from '../src/runner.js'
 import { V1_MAX_TX_BYTES, V1_VERSION_PREFIX, compileAndSignTransactionV1, inspectTransactionV1Wire } from '../src/txv1.js'
 import { checkSidecarBalanceFloor, generateLaunchdPlist, resolveSidecarConfig } from '../src/splice.js'
 import { formatCliHelp, parseCliArgs } from '../src/cli.js'
@@ -1144,5 +1163,709 @@ describe('profitability planner, 331n sidecar guard, and fail-closed CLI', () =>
     })
     expect(lstVerified.whitelisted).toBe(true)
     expect(lstVerified.reason).toBe('CANONICAL_SOL_STAKE_POOL_LST')
+  })
+})
+
+describe('Wave B: P1-1..P1-4, P1-7, P3-4, v2.1 disc 31 & trailing ManagedPairs', () => {
+  function makeRouterConfigBuffer(): Buffer {
+    const buf = Buffer.alloc(ROUTER_CONFIG_SIZE)
+    Buffer.from(ACCOUNT_DISCRIM.RouterConfig).copy(buf, 0)
+    TOROSOL_MINT.toBuffer().copy(buf, 8)
+    TOROSOL_STAKE_POOL.toBuffer().copy(buf, 40)
+    ORCA_SOL_TOROSOL_POOL.toBuffer().copy(buf, 72)
+    buf.writeBigUInt64LE(42n, 104) // total_routes
+    buf.writeBigUInt64LE(10_000_000_000n, 112) // total_sol_routed
+    buf.writeBigUInt64LE(9_500_000_000n, 120) // last_cranked_sol_routed
+    buf.writeBigUInt64LE(15_000_000n, 128) // total_fees_skimmed_lamports
+    buf.writeBigUInt64LE(7_000_000n, 136) // total_torosol_burned
+    buf.writeUInt16LE(100, 144) // crank_tip_bps
+    buf.writeUInt8(2, 146) // aggro_preset
+    buf.writeUInt8(255, 147) // bump
+    buf.writeUInt8(254, 148) // fee_vault_bump
+    buf.writeUInt16LE(15, 184) // fee_lever.current_bps
+    buf.writeUInt8(2, 198) // fee_lever.mode = Hybrid
+    buf.writeBigInt64LE(1_796_099_000n, 280) // twap_ring.last_crank_ts
+    buf.writeUInt32LE(60, 296) // twap_ring.min_obs_spacing_secs
+    return buf
+  }
+
+  function makeTickArrayBuffer(startTick: number, tickSpacing: number, targetTick: number, fgOutA: bigint, fgOutB: bigint): Buffer {
+    const buf = Buffer.alloc(9988)
+    buf.writeInt32LE(startTick, 8)
+    const offsetIdx = Math.floor((targetTick - startTick) / tickSpacing)
+    const tickOff = 12 + offsetIdx * 113
+    buf.writeUInt8(1, tickOff) // initialized
+    const mask64 = (1n << 64n) - 1n
+    buf.writeBigUInt64LE(fgOutA & mask64, tickOff + 33)
+    buf.writeBigUInt64LE((fgOutA >> 64n) & mask64, tickOff + 41)
+    buf.writeBigUInt64LE(fgOutB & mask64, tickOff + 49)
+    buf.writeBigUInt64LE((fgOutB >> 64n) & mask64, tickOff + 57)
+    return buf
+  }
+
+  test('P1-7: accepts Sanctum Multi StakePool program SPMBzsVU as canonical while rejecting spoofed programs', () => {
+    expect(isCanonicalStakePoolProgram(SANCTUM_MULTI_STAKE_POOL_PROGRAM)).toBe(true)
+    expect(isCanonicalStakePoolProgram(TOROSOL_STAKE_POOL_PROGRAM)).toBe(true)
+    expect(isCanonicalStakePoolProgram(Keypair.generate().publicKey)).toBe(false)
+
+    const lstMint = Keypair.generate().publicKey
+    const [lstPda] = deriveLaunchedLstPda(lstMint)
+    const lstBuf = makeLaunchedLstBuffer(lstMint, Keypair.generate().publicKey)
+    SANCTUM_MULTI_STAKE_POOL_PROGRAM.toBuffer().copy(lstBuf, 72) // stake_pool_program
+    const lst = decodeLaunchedLst(lstPda, lstBuf)
+
+    const spBuf = Buffer.alloc(300)
+    spBuf.writeBigUInt64LE(2_500_000_000n, 258)
+    spBuf.writeBigUInt64LE(2_000_000_000n, 266)
+    spBuf.writeBigUInt64LE(1102n, 274)
+    const spState = decodeStakePoolState(lst.stakePool, SANCTUM_MULTI_STAKE_POOL_PROGRAM, spBuf)
+    expect(spState.lastUpdateEpoch).toBe(1102n)
+
+    const state: DiscoveredProtocolState = {
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_068_000,
+      epoch: 1102,
+      unixTimestamp: 1_796_105_000n,
+      protocolConfig: null,
+      launchedLsts: [lst],
+      wrapVaults: [],
+      managedPairs: [],
+      whirlpools: new Map(),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map(),
+      stakePoolOwners: new Map([[lst.stakePool.toBase58(), SANCTUM_MULTI_STAKE_POOL_PROGRAM]]),
+      stakePoolStates: new Map([[lst.stakePool.toBase58(), spState]]),
+      mintSafety: new Map([
+        [
+          lstMint.toBase58(),
+          {
+            mint: lstMint,
+            mintAuthority: lst.withdrawAuthority,
+            freezeAuthority: null,
+            hasPermanentDelegate: false,
+            hasNonTransferable: false,
+            hasFrozenDefaultState: false,
+            activeFeeBps: 200,
+            transferHookProgramId: null,
+          },
+        ],
+      ]),
+    }
+
+    const safety = checkUnderlyingSafety(lstMint, state)
+    expect(safety.whitelisted).toBe(true)
+    expect(safety.reason).toBe('CANONICAL_SOL_STAKE_POOL_LST')
+
+    // Spoofed StakePool owner mismatch fails closed with STAKE_POOL_OWNER_MISMATCH
+    const spoofProg = Keypair.generate().publicKey
+    const mismatchSafety = checkUnderlyingSafety(lstMint, {
+      ...state,
+      stakePoolOwners: new Map([[lst.stakePool.toBase58(), spoofProg]]),
+    })
+    expect(mismatchSafety.whitelisted).toBe(false)
+    expect(mismatchSafety.reason).toBe('STAKE_POOL_OWNER_MISMATCH')
+
+    // Non-canonical StakePool program on both LaunchedLst & account owner fails closed with NON_CANONICAL_STAKE_POOL
+    const spoofLstBuf = makeLaunchedLstBuffer(lstMint, Keypair.generate().publicKey)
+    spoofProg.toBuffer().copy(spoofLstBuf, 72)
+    const spoofLst = decodeLaunchedLst(lstPda, spoofLstBuf)
+    const spoofSafety = checkUnderlyingSafety(lstMint, {
+      ...state,
+      launchedLsts: [spoofLst],
+      stakePoolOwners: new Map([[spoofLst.stakePool.toBase58(), spoofProg]]),
+    })
+    expect(spoofSafety.whitelisted).toBe(false)
+    expect(spoofSafety.reason).toBe('NON_CANONICAL_STAKE_POOL_PROGRAM')
+  })
+
+  test('P1-1: disc 15 buy_protocol_fees_with_torosol schedules strictly +EV WL Dutch auctions and rejects negative-EV / non-WL / low-balance', () => {
+    const keeper = Keypair.generate().publicKey
+    const toroUsdcMint = Keypair.generate().publicKey
+    const scamMint = Keypair.generate().publicKey
+    const toroScamMint = Keypair.generate().publicKey
+
+    const [wrapPda] = deriveWrapVaultPda(USDC_MINT, 1n)
+    const buf = makeWrapVaultBuffer(USDC_MINT, toroUsdcMint, 1n)
+    buf.writeBigInt64LE(1_796_090_000n, 392) // auction_start_ts
+    buf.writeBigUInt64LE(3_600n, 400) // auction_duration_secs (expired -> at min bid!)
+    buf.writeBigUInt64LE(50_000_000n, 408) // auction_start_price_torosol (0.05)
+    buf.writeBigUInt64LE(10_000_000n, 416) // auction_min_torosol_bid (0.01 toroSOL = ~0.0215 SOL)
+    buf.writeUInt8(6, 1730)
+    buf.writeUInt8(1, 1736)
+    const vault = decodeWrapVault(wrapPda, buf)
+
+    const [scamPda] = deriveWrapVaultPda(scamMint, 2n)
+    const scamBuf = makeWrapVaultBuffer(scamMint, toroScamMint, 2n)
+    scamBuf.writeBigInt64LE(1_796_090_000n, 392)
+    scamBuf.writeBigUInt64LE(3_600n, 400)
+    scamBuf.writeBigUInt64LE(10_000_000n, 408)
+    scamBuf.writeBigUInt64LE(1_000n, 416)
+    const scamVault = decodeWrapVault(scamPda, scamBuf)
+
+    const state: DiscoveredProtocolState = {
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_068_000,
+      epoch: 1102,
+      unixTimestamp: 1_796_100_000n,
+      protocolConfig: null,
+      launchedLsts: [],
+      wrapVaults: [vault, scamVault],
+      managedPairs: [],
+      whirlpools: new Map(),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map([
+        // $10.00 USDC in protocolFeeTreasury (~0.1176 SOL at $85/SOL >> 0.0215 SOL toroSOL cost!)
+        [vault.protocolFeeTreasury.toBase58(), { address: vault.protocolFeeTreasury, mint: USDC_MINT, owner: vault.address, amount: 10_000_000n }],
+        [scamVault.protocolFeeTreasury.toBase58(), { address: scamVault.protocolFeeTreasury, mint: scamMint, owner: scamVault.address, amount: 999_999_999n }],
+      ]),
+      keeperTokenBalances: new Map([[TOROSOL_MINT.toBase58(), 100_000_000n]]),
+    }
+
+    const actions = planProfitableCranks(state, {
+      keeper,
+      solUsd: 85,
+      torosolNavSol: 2.15,
+      estimatedTxFeeLamports: 5_000n,
+      minProfitLamports: 10_000n,
+    })
+
+    const auction = actions.find((a) => a.kind === 'buy_protocol_fees_with_torosol')
+    expect(auction).toBeDefined()
+    expect(auction!.targetAccount.equals(wrapPda)).toBe(true)
+    expect(auction!.instructions[0]!.data.readUInt8(0)).toBe(IX_DISCRIM.buy_protocol_fees_with_torosol)
+    expect(auction!.instructions[0]!.data.readBigUInt64LE(1)).toBe(10_000_000n)
+    expect(auction!.profitability.profitable).toBe(true)
+    // Non-WL scam vault MUST NEVER trigger Dutch auction!
+    expect(actions.some((a) => a.targetAccount.equals(scamPda))).toBe(false)
+
+    // Insufficient keeper toroSOL balance blocks auction cleanly
+    const noFunds = planProfitableCranks(state, {
+      keeper,
+      solUsd: 85,
+      torosolNavSol: 2.15,
+      keeperTorosolBalance: 5_000_000n,
+    })
+    expect(noFunds.some((a) => a.kind === 'buy_protocol_fees_with_torosol')).toBe(false)
+
+    // Negative EV ($0.50 USDC treasury vs 0.01 toroSOL = $1.83 cost) blocks auction even with allowWlMaintenanceCranks: true
+    const negEvState: DiscoveredProtocolState = {
+      ...state,
+      tokenBalances: new Map([
+        [vault.protocolFeeTreasury.toBase58(), { address: vault.protocolFeeTreasury, mint: USDC_MINT, owner: vault.address, amount: 500_000n }],
+      ]),
+    }
+    const negEv = planProfitableCranks(negEvState, {
+      keeper,
+      solUsd: 85,
+      torosolNavSol: 2.15,
+      allowWlMaintenanceCranks: true,
+    })
+    expect(negEv.some((a) => a.kind === 'buy_protocol_fees_with_torosol')).toBe(false)
+  })
+
+  test('P1-2 + v2.1 disc 31: discovered graphEdgePositionsByPair drives handle_graph WIDTH and collect_graph_edge_fees (22 accts, 3 B)', () => {
+    const keeperKp = Keypair.generate()
+    const keeper = keeperKp.publicKey
+    const toroUsdcMint = Keypair.generate().publicKey
+    const [wrapPda] = deriveWrapVaultPda(USDC_MINT, 1n)
+    const wrapBuf = makeWrapVaultBuffer(USDC_MINT, toroUsdcMint, 1n)
+    wrapBuf.writeUInt8(6, 1730)
+    wrapBuf.writeUInt8(1, 1736)
+    const vault = decodeWrapVault(wrapPda, wrapBuf)
+
+    const [pairPda] = deriveManagedPairPda(toroUsdcMint)
+    const coreWp = Keypair.generate().publicKey
+    const pairBuf = makeManagedPairBuffer(toroUsdcMint, coreWp)
+    pairBuf.writeUInt8(1, 1976) // PairKind::WrappedAsset
+    wrapPda.toBuffer().copy(pairBuf, 1528) // backing_account = wrapPda
+    pairBuf.writeBigUInt64LE(500_000n, 1264) // pending_add_liq_asset
+    pairBuf.writeBigUInt64LE(500_000n, 1272) // pending_add_liq_torosol
+    pairBuf.writeBigUInt64LE(100_000_000n, 1384) // keeper_bounty_pool_torosol
+    pairBuf.writeBigUInt64LE(100_000n, 1408) // min_expand_surplus
+    const pair = decodeManagedPair(pairPda, pairBuf)
+
+    const bridgeWpAddr = Keypair.generate().publicKey
+    const bridgePosAddr = Keypair.generate().publicKey
+    const bridgePosAta = Keypair.generate().publicKey
+    const bridgeWhirlpool: DecodedOrcaWhirlpool = {
+      address: bridgeWpAddr,
+      whirlpoolsConfig: EMPIRE_DEFAULT_ORCA_CONFIG,
+      tickSpacing: 8,
+      feeRate: 3000,
+      protocolFeeRate: 2500,
+      liquidity: 500_000_000n,
+      sqrtPrice: 1n << 64n,
+      tickCurrentIndex: 0,
+      protocolFeeOwedA: 0n,
+      protocolFeeOwedB: 0n,
+      tokenMintA: toroUsdcMint,
+      tokenVaultA: Keypair.generate().publicKey,
+      tokenMintB: USDC_MINT,
+      tokenVaultB: Keypair.generate().publicKey,
+    }
+    const bridgePos: DecodedOrcaPosition = {
+      address: bridgePosAddr,
+      whirlpool: bridgeWpAddr,
+      positionMint: Keypair.generate().publicKey,
+      liquidity: 10_000_000n,
+      tickLowerIndex: -160,
+      tickUpperIndex: 160,
+      feeOwedA: 0n,
+      feeOwedB: 0n,
+      estimatedFeeA: 100_000n, // $0.10 toroUSDC accrued live
+      estimatedFeeB: 100_000n, // $0.10 USDC accrued live
+    }
+    const coreWhirlpool: DecodedOrcaWhirlpool = {
+      ...bridgeWhirlpool,
+      address: coreWp,
+      tokenMintA: TOROSOL_MINT,
+      tokenMintB: toroUsdcMint,
+      tokenVaultA: pair.tokenVaultA,
+      tokenVaultB: pair.tokenVaultB,
+    }
+
+    const state: DiscoveredProtocolState = {
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_068_000,
+      epoch: 1102,
+      unixTimestamp: 1_796_100_000n,
+      protocolConfig: null,
+      launchedLsts: [],
+      wrapVaults: [vault],
+      managedPairs: [pair],
+      whirlpools: new Map([
+        [coreWp.toBase58(), coreWhirlpool],
+        [bridgeWpAddr.toBase58(), bridgeWhirlpool],
+      ]),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map(),
+      graphEdgePositionsByPair: new Map([
+        [
+          pairPda.toBase58(),
+          [
+            {
+              pairAddress: pairPda,
+              whirlpool: bridgeWhirlpool,
+              position: bridgePos,
+              positionTokenAccount: bridgePosAta,
+              pdaAtaA: pair.pairAssetAta,
+              pdaAtaB: Keypair.generate().publicKey,
+              tokenProgramA: TOKEN_2022_PROGRAM_ID,
+              tokenProgramB: TOKEN_PROGRAM_ID,
+            },
+          ],
+        ],
+      ]),
+    }
+
+    const actions = planProfitableCranks(state, {
+      keeper,
+      allowWlMaintenanceCranks: true,
+      solUsd: 85,
+      estimatedTxFeeLamports: 5_000n,
+      minProfitLamports: 1_000n,
+    })
+
+    // WIDTH handle_graph auto-selected from state.graphEdgePositionsByPair without manual graphCandidatesByPair!
+    const widthAct = actions.find((a) => a.kind === 'handle_graph')
+    expect(widthAct).toBeDefined()
+    expect(widthAct!.graphMode).toBe(GRAPH_MODE_WIDTH_EXPAND)
+    expect(widthAct!.edgeTier).toBe(EDGE_TIER_EMPIRE_263K)
+
+    // v2.1 disc 31 collect_graph_edge_fees planned with exact 22 accounts + 3-byte data [31, 0, 0]
+    const collectAct = actions.find((a) => a.kind === 'collect_graph_edge_fees')
+    expect(collectAct).toBeDefined()
+    const collectIx = collectAct!.instructions[0]!
+    expect(collectIx.keys.length).toBe(22)
+    expect(collectIx.data.length).toBe(3)
+    expect(collectIx.data.readUInt8(0)).toBe(IX_DISCRIM.collect_graph_edge_fees)
+
+    const compiled = compileAndSignTransactionV1({
+      feePayer: keeperKp,
+      recentBlockhash: FAKE_BLOCKHASH,
+      instructions: [collectIx],
+    })
+    expect(compiled.fitsV1Limit).toBe(true)
+    expect(inspectTransactionV1Wire(compiled.signedTxBytes).versionByte).toBe(V1_VERSION_PREFIX)
+  })
+
+  test('P1-3 & P1-4: fee levers (5,16,43,51), recenter_to_floor (23, 2 signers), flush_protocol_sink (28), rebalance_inventory (29 LST+Wrapped), flush_router_fee_vault (47)', () => {
+    const keeperKp = Keypair.generate()
+    const keeper = keeperKp.publicKey
+    const lstMint = Keypair.generate().publicKey
+    const toroUsdcMint = Keypair.generate().publicKey
+
+    const [cfgPda] = deriveProtocolConfigPda()
+    const cfgBuf = makeProtocolConfigBuffer(Keypair.generate().publicKey)
+    cfgBuf.writeUInt8(2, 246) // protocol_fee_lever.mode = Hybrid
+    cfgBuf.writeBigInt64LE(1_796_099_000n, 384) // twap_ring.last_crank_ts
+    cfgBuf.writeUInt32LE(60, 400) // twap_ring.min_obs_spacing_secs
+    const protocolConfig = decodeProtocolConfig(cfgPda, cfgBuf)
+    expect(protocolConfig.protocolFeeLeverMode).toBe(2)
+
+    const [routerPda] = deriveRouterConfigPda()
+    const routerConfig = decodeRouterConfig(routerPda, makeRouterConfigBuffer())
+    expect(routerConfig.feeLeverMode).toBe(2)
+    expect(routerConfig.feeLeverCurrentBps).toBe(15)
+
+    const [lstPda] = deriveLaunchedLstPda(lstMint)
+    const lstBuf = makeLaunchedLstBuffer(lstMint, Keypair.generate().publicKey)
+    lstBuf.writeUInt8(1, 478) // transfer_fee_lever.mode = AutoTwap
+    lstBuf.writeBigInt64LE(1_796_099_000n, 560)
+    lstBuf.writeUInt32LE(60, 576)
+    const lst = decodeLaunchedLst(lstPda, lstBuf)
+
+    const [wrapPda] = deriveWrapVaultPda(USDC_MINT, 1n)
+    const wrapBuf = makeWrapVaultBuffer(USDC_MINT, toroUsdcMint, 1n)
+    wrapBuf.writeUInt8(2, 470) // transfer_fee_lever.mode = Hybrid
+    wrapBuf.writeBigInt64LE(1_796_099_000n, 664)
+    wrapBuf.writeUInt32LE(60, 680)
+    wrapBuf.writeUInt8(6, 1730)
+    wrapBuf.writeUInt8(1, 1736)
+    const vault = decodeWrapVault(wrapPda, wrapBuf)
+
+    // WrappedAsset ManagedPair that is deeply OOR + has protocol sink + imbalanced pendingAddLiqAsset
+    const [wrapPairPda] = deriveManagedPairPda(toroUsdcMint)
+    const wrapWpAddr = Keypair.generate().publicKey
+    const wrapPairBuf = makeManagedPairBuffer(toroUsdcMint, wrapWpAddr)
+    wrapPairBuf.writeUInt8(1, 1976) // PairKind::WrappedAsset
+    wrapPda.toBuffer().copy(wrapPairBuf, 1528) // backing_account = wrapPda
+    wrapPairBuf.writeBigUInt64LE(5_000_000n, 1264) // pending_add_liq_asset ($5)
+    wrapPairBuf.writeBigUInt64LE(0n, 1272) // pending_add_liq_torosol (0 -> 100% imbalanced!)
+    wrapPairBuf.writeBigUInt64LE(1_000_000n, 1280) // pending_protocol_sink_asset ($1)
+    wrapPairBuf.writeBigUInt64LE(0n, 1384) // keeper_bounty_pool_torosol = 0 (P3-4!)
+    wrapPairBuf.writeUInt32LE(PAIR_FLAG_FLOOR_HARD_BOUND | PAIR_FLAG_HAS_FEE_AUTHORITY, 1444)
+    const wrapPair = decodeManagedPair(wrapPairPda, wrapPairBuf)
+
+    const wrapWp: DecodedOrcaWhirlpool = {
+      address: wrapWpAddr,
+      whirlpoolsConfig: EMPIRE_DEFAULT_ORCA_CONFIG,
+      tickSpacing: 64,
+      feeRate: 3000,
+      protocolFeeRate: 2500,
+      liquidity: 1_000_000_000n,
+      sqrtPrice: 1n << 64n,
+      tickCurrentIndex: 6_000, // deeply outside [-1280, +1280] (> 2x bandWidth -> recenter_to_floor!)
+      protocolFeeOwedA: 0n,
+      protocolFeeOwedB: 0n,
+      tokenMintA: TOROSOL_MINT,
+      tokenMintB: toroUsdcMint,
+      tokenVaultA: wrapPair.tokenVaultA,
+      tokenVaultB: wrapPair.tokenVaultB,
+    }
+
+    const state: DiscoveredProtocolState = {
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_068_000,
+      epoch: 1102,
+      unixTimestamp: 1_796_100_000n,
+      protocolConfig,
+      routerConfig,
+      routerFeeVaultLamports: 1_700_000n,
+      routerFeeVaultRentExemptLamports: 650_240n, // 1,049,760 distributable >= 10,000!
+      launchedLsts: [lst],
+      wrapVaults: [vault],
+      managedPairs: [wrapPair],
+      whirlpools: new Map([[wrapWpAddr.toBase58(), wrapWp]]),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map(),
+    }
+
+    const actions = planProfitableCranks(state, {
+      keeper,
+      allowWlMaintenanceCranks: true,
+      solUsd: 85,
+      estimatedTxFeeLamports: 5_000n,
+      minProfitLamports: 3_000n,
+    })
+
+    const kinds = new Set(actions.map((a) => a.kind))
+    expect(kinds.has('crank_lst_fee_lever')).toBe(true)
+    expect(kinds.has('crank_wrap_fee_levers')).toBe(true)
+    expect(kinds.has('crank_router_fee_lever')).toBe(true)
+    expect(kinds.has('crank_protocol_fee_lever')).toBe(true)
+    expect(kinds.has('flush_router_fee_vault_to_sink')).toBe(true)
+    expect(kinds.has('crank_adaptive_fee')).toBe(true)
+    expect(kinds.has('recenter_to_floor')).toBe(true)
+    expect(kinds.has('flush_protocol_sink')).toBe(true)
+    expect(kinds.has('rebalance_inventory')).toBe(true)
+
+    // disc 43 uses v2.1 1-byte `[43]` primary + 41-byte legacy v2.0 fallback
+    const routerLever = actions.find((a) => a.kind === 'crank_router_fee_lever')!
+    expect(routerLever.instructions[0]!.data.length).toBe(1)
+    expect(routerLever.instructions[0]!.data[0]).toBe(IX_DISCRIM.crank_router_fee_lever)
+    expect(routerLever.v20FallbackInstructions![0]!.data.length).toBe(41)
+
+    // disc 23 recenter_to_floor has extraSigners: [newPosMint] + ORCA_NFT_UPDATE_AUTH and compiles cleanly in ToroKeeperRunner!
+    const recenter = actions.find((a) => a.kind === 'recenter_to_floor')!
+    expect(recenter.extraSigners?.length).toBe(1)
+    expect(recenter.instructions[0]!.keys.some((k) => k.pubkey.equals(ORCA_NFT_UPDATE_AUTH))).toBe(true)
+    const runner = new ToroKeeperRunner({ rpcUrl: 'http://127.0.0.1:8899', keypair: keeperKp, execute: false })
+    const recenterTx = runner.buildSignedActionTxV1(recenter, FAKE_BLOCKHASH)
+    expect(recenterTx.headerHex).toBe('0x81')
+    expect(inspectTransactionV1Wire(recenterTx.wireBytes).numSigners).toBe(2)
+
+    // disc 28 flush_protocol_sink encodes exact ORCA_MAX_SQRT_PRICE_X64 when torosolIsA === true (B -> A)
+    const sinkAct = actions.find((a) => a.kind === 'flush_protocol_sink')!
+    const sinkData = sinkAct.instructions[0]!.data
+    expect(sinkData.readUInt8(0)).toBe(IX_DISCRIM.flush_protocol_sink)
+    const spLo = sinkData.readBigUInt64LE(9)
+    const spHi = sinkData.readBigUInt64LE(17)
+    expect(spLo | (spHi << 64n)).toBe(ORCA_MAX_SQRT_PRICE_X64)
+
+    // disc 29 rebalance_inventory for WrappedAsset sets whirlpool writable + ALL 6 #[account(mut)] StakePool slots writable + 10-account Whirlpool tail (25 + 2 + 10 = 37 accounts)
+    const rebalInv = actions.find((a) => a.kind === 'rebalance_inventory')!
+    expect(rebalInv.instructions[0]!.keys.length).toBe(37)
+    for (const mutIdx of [3, 5, 6, 8, 10, 11, 16]) {
+      expect(rebalInv.instructions[0]!.keys[mutIdx]!.isWritable).toBe(true)
+    }
+
+    // disc 16 crank_wrap_fee_levers in maintenance mode waives tip (uses vault.feeVault) & requires $0 ATA rent
+    const wrapLever = actions.find((a) => a.kind === 'crank_wrap_fee_levers')!
+    expect(wrapLever.isMaintenance).toBe(true)
+    expect(wrapLever.requiredKeeperAtas).toBeUndefined()
+    expect(wrapLever.instructions[0]!.keys[5]!.pubkey.equals(vault.feeVault)).toBe(true)
+
+    // disc 47 flush_router_fee_vault_to_sink has 16 accounts (14 + 2 event_cpi) and compiles cleanly
+    const routerFlush = actions.find((a) => a.kind === 'flush_router_fee_vault_to_sink')!
+    expect(routerFlush.instructions[0]!.keys.length).toBe(16)
+    const routerFlushTx = runner.buildSignedActionTxV1(routerFlush, FAKE_BLOCKHASH)
+    expect(routerFlushTx.wireBytes.length).toBeLessThanOrEqual(V1_MAX_TX_BYTES)
+
+    // Pure +EV mode (allowWlMaintenanceCranks: false) STILL filters zero-bounty maintenance cranks!
+    const strictOnly = planProfitableCranks(state, {
+      keeper,
+      allowWlMaintenanceCranks: false,
+      solUsd: 85,
+      minProfitLamports: 100_000_000n,
+    })
+    expect(strictOnly.length).toBe(0)
+  })
+
+  test('v2.1 trailing ManagedPairs (disc 2, disc 13), backingAuthority (disc 21), and live estimateOrcaPositionFees', () => {
+    const keeper = Keypair.generate().publicKey
+    const lstMint = Keypair.generate().publicKey
+    const toroUsdcMint = Keypair.generate().publicKey
+
+    const [lstPda] = deriveLaunchedLstPda(lstMint)
+    const lst = decodeLaunchedLst(lstPda, makeLaunchedLstBuffer(lstMint, Keypair.generate().publicKey))
+    const [lstPairPda] = deriveManagedPairPda(lstMint)
+    const lstWpAddr = Keypair.generate().publicKey
+    const lstPair = decodeManagedPair(lstPairPda, makeManagedPairBuffer(lstMint, lstWpAddr))
+
+    const [wrapPda] = deriveWrapVaultPda(USDC_MINT, 1n)
+    const wrapBuf = makeWrapVaultBuffer(USDC_MINT, toroUsdcMint, 1n)
+    wrapBuf.writeBigUInt64LE(100n, 320)
+    wrapBuf.writeUInt8(6, 1730)
+    wrapBuf.writeUInt8(1, 1736)
+    const vault = decodeWrapVault(wrapPda, wrapBuf)
+    const [wrapPairPda] = deriveManagedPairPda(toroUsdcMint)
+    const wrapWpAddr = Keypair.generate().publicKey
+    const wrapPairBuf = makeManagedPairBuffer(toroUsdcMint, wrapWpAddr)
+    wrapPairBuf.writeUInt8(1, 1976) // PairKind::WrappedAsset
+    wrapPda.toBuffer().copy(wrapPairBuf, 1528) // backing_account = wrapPda
+    wrapPairBuf.writeBigUInt64LE(100n, 1352) // min_harvest_threshold
+    const wrapPair = decodeManagedPair(wrapPairPda, wrapPairBuf)
+
+    // Verify exact Orca uncollected fee math when pos.feeOwedA/B === 0n!
+    const wp: DecodedOrcaWhirlpool = {
+      address: wrapWpAddr,
+      whirlpoolsConfig: EMPIRE_DEFAULT_ORCA_CONFIG,
+      tickSpacing: 8,
+      feeRate: 3000,
+      protocolFeeRate: 2500,
+      liquidity: 100_000_000n,
+      sqrtPrice: 1n << 64n,
+      tickCurrentIndex: 16, // strictly in-range [0, 64]
+      protocolFeeOwedA: 0n,
+      protocolFeeOwedB: 0n,
+      tokenMintA: TOROSOL_MINT,
+      tokenMintB: toroUsdcMint,
+      tokenVaultA: wrapPair.tokenVaultA,
+      tokenVaultB: wrapPair.tokenVaultB,
+      feeGrowthGlobalA: 10n << 64n,
+      feeGrowthGlobalB: 25n << 64n,
+    }
+    const pos: DecodedOrcaPosition = {
+      address: wrapPair.position,
+      whirlpool: wrapWpAddr,
+      positionMint: wrapPair.positionMint,
+      liquidity: 1_000_000n,
+      tickLowerIndex: 0,
+      tickUpperIndex: 64,
+      feeGrowthCheckpointA: 2n << 64n,
+      feeOwedA: 0n,
+      feeGrowthCheckpointB: 5n << 64n,
+      feeOwedB: 0n,
+    }
+    const taBuf = makeTickArrayBuffer(0, 8, 0, 1n << 64n, 2n << 64n)
+    const est = estimateOrcaPositionFees(wp, pos, taBuf, makeTickArrayBuffer(0, 8, 64, 1n << 64n, 3n << 64n))
+    // feeGrowthInsideA = (10 - 1 - 1) - 2 = 6 -> 6 * 1_000_000 = 6_000_000
+    // feeGrowthInsideB = (25 - 2 - 3) - 5 = 15 -> 15 * 1_000_000 = 15_000_000
+    expect(est.feeA).toBe(6_000_000n)
+    expect(est.feeB).toBe(15_000_000n)
+    pos.estimatedFeeA = est.feeA
+    pos.estimatedFeeB = est.feeB
+
+    const state: DiscoveredProtocolState = {
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_068_000,
+      epoch: 1102,
+      unixTimestamp: 1_796_100_000n,
+      protocolConfig: null,
+      launchedLsts: [lst],
+      wrapVaults: [vault],
+      managedPairs: [lstPair, wrapPair],
+      whirlpools: new Map([[wrapWpAddr.toBase58(), wp]]),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map(),
+      positions: new Map([[wrapPair.position.toBase58(), pos]]),
+      withheldByMint: new Map([
+        [
+          lstMint.toBase58(),
+          {
+            mint: lstMint,
+            decimals: 9,
+            supply: 1_000_000_000n,
+            transferFeeBps: 200,
+            mintWithheld: 0n,
+            sourceAccounts: [{ address: Keypair.generate().publicKey, owner: Keypair.generate().publicKey, withheldAmount: 3_000_000n }],
+            totalHarvestable: 3_000_000n,
+          },
+        ],
+        [
+          toroUsdcMint.toBase58(),
+          {
+            mint: toroUsdcMint,
+            decimals: 6,
+            supply: 10_000_000n,
+            transferFeeBps: 300,
+            mintWithheld: 0n,
+            sourceAccounts: [{ address: Keypair.generate().publicKey, owner: Keypair.generate().publicKey, withheldAmount: 500_000n }],
+            totalHarvestable: 500_000n,
+          },
+        ],
+      ]),
+    }
+
+    const actions = planProfitableCranks(state, {
+      keeper,
+      solUsd: 85,
+      estimatedTxFeeLamports: 5_000n,
+      minProfitLamports: 1_000n,
+    })
+
+    // disc 2 appends trailing writable ManagedPair + carries v2.0 fallback without ManagedPair
+    const lstHarvest = actions.find((a) => a.kind === 'crank_harvest_and_burn')!
+    const lstKeys = lstHarvest.instructions[0]!.keys
+    expect(lstKeys[lstKeys.length - 1]!.pubkey.equals(lstPairPda)).toBe(true)
+    expect(lstKeys[lstKeys.length - 1]!.isWritable).toBe(true)
+    expect(lstHarvest.v20FallbackInstructions![0]!.keys.some((k) => k.pubkey.equals(lstPairPda))).toBe(false)
+
+    // disc 13 appends trailing writable [ManagedPair, pairAssetAta] + carries v2.0 fallback
+    const wrapHarvest = actions.find((a) => a.kind === 'wrap_crank_harvest_and_burn')!
+    const wrapKeys = wrapHarvest.instructions[0]!.keys
+    expect(wrapKeys[wrapKeys.length - 2]!.pubkey.equals(wrapPairPda)).toBe(true)
+    expect(wrapKeys[wrapKeys.length - 1]!.pubkey.equals(wrapPair.pairAssetAta)).toBe(true)
+    expect(wrapHarvest.v20FallbackInstructions![0]!.keys.some((k) => k.pubkey.equals(wrapPairPda))).toBe(false)
+
+    // disc 21 triggers from live estimatedFeeA/B (even though feeOwedA/B === 0!) and appends backingAuthority = wrapPda
+    const c6040 = actions.find((a) => a.kind === 'crank_60_40' && a.targetAccount.equals(wrapPairPda))!
+    expect(c6040).toBeDefined()
+    const c6040Keys = c6040.instructions[0]!.keys
+    expect(c6040Keys[c6040Keys.length - 1]!.pubkey.equals(wrapPda)).toBe(true)
+    expect(c6040.instructions[0]!.data[1]).toBe(1) // harvestWithheldMint = true on v2.1
+    expect(c6040.v20FallbackInstructions![0]!.data[1]).toBe(0) // harvestWithheldMint = false on v2.0 fallback
+  })
+
+  test('CLI parses Wave B flags (--no-wl-maintenance, --no-v21, --maintenance-cooldown-ms) fail-closed', () => {
+    const def = parseCliArgs([], {})
+    expect(def.allowWlMaintenanceCranks).toBe(true)
+    expect(def.enableV21Extensions).toBe(true)
+    expect(def.maintenanceCooldownMs).toBe(120_000)
+
+    const custom = parseCliArgs(['--no-wl-maintenance', '--no-v21', '--maintenance-cooldown-ms', '30000'], {})
+    expect(custom.allowWlMaintenanceCranks).toBe(false)
+    expect(custom.enableV21Extensions).toBe(false)
+    expect(custom.maintenanceCooldownMs).toBe(30_000)
+
+    expect(() => parseCliArgs(['--maintenance-cooldown-ms', '500'], {})).toThrow()
+  })
+
+  test('#946 stacc renounced creator & stranded-only v2.1 crank_60_40 guards', () => {
+    const keeper = Keypair.generate().publicKey
+    const staccMint = Keypair.generate().publicKey
+    const [lstPda] = deriveLaunchedLstPda(staccMint)
+    const lstBuf = makeLaunchedLstBuffer(staccMint, PublicKey.default) // renounced creator = 111111...
+    lstBuf.writeBigUInt64LE(1_000n, 384)
+    lstBuf.writeBigInt64LE(0n, 392) // never harvested yet
+    const lst = decodeLaunchedLst(lstPda, lstBuf)
+    expect(lst.creator.equals(PublicKey.default)).toBe(true)
+
+    const [pairPda] = deriveManagedPairPda(staccMint)
+    const wpAddr = Keypair.generate().publicKey
+    const pairBuf = makeManagedPairBuffer(staccMint, wpAddr)
+    pairBuf.writeBigUInt64LE(0n, 1264) // pending_add_liq_asset = 0
+    pairBuf.writeBigUInt64LE(0n, 1272) // pending_add_liq_torosol = 0
+    pairBuf.writeBigUInt64LE(0n, 1280) // pending_protocol_sink_asset = 0
+    pairBuf.writeBigUInt64LE(0n, 1288) // pending_slot_ref_asset = 0
+    pairBuf.writeBigUInt64LE(0n, 1296) // pending_slot_ref_torosol = 0
+    pairBuf.writeBigUInt64LE(0n, 1376) // keeper_bounty_pool_asset = 0
+    pairBuf.writeBigUInt64LE(0n, 1384) // keeper_bounty_pool_torosol = 0
+    pairBuf.writeBigUInt64LE(1_000n, 1352) // min_harvest_threshold
+    const pair = decodeManagedPair(pairPda, pairBuf)
+
+    const state: DiscoveredProtocolState = {
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_068_000,
+      epoch: 1102,
+      unixTimestamp: 1_796_105_000n,
+      protocolConfig: null,
+      launchedLsts: [lst],
+      wrapVaults: [],
+      managedPairs: [pair],
+      whirlpools: new Map(),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map([
+        // Stranded 3.48M lamports sitting unreserved in pairAssetAta (like live toroLST-ARpP)
+        [pair.pairAssetAta.toBase58(), { address: pair.pairAssetAta, mint: staccMint, owner: pair.address, amount: 3_480_441n }],
+      ]),
+      withheldByMint: new Map([
+        [
+          staccMint.toBase58(),
+          {
+            mint: staccMint,
+            decimals: 9,
+            supply: 283_400_000n,
+            transferFeeBps: 200,
+            mintWithheld: 0n,
+            sourceAccounts: [
+              { address: Keypair.generate().publicKey, owner: Keypair.generate().publicKey, withheldAmount: 4_732_775n },
+            ],
+            totalHarvestable: 4_732_775n,
+          },
+        ],
+      ]),
+    }
+
+    const actions = planProfitableCranks(state, {
+      keeper,
+      allowWlMaintenanceCranks: true,
+      estimatedTxFeeLamports: 5_000n,
+      minProfitLamports: 3_000n,
+    })
+
+    // 1. Renounced creator LST routes creatorLstAta cleanly to crankerLstAta and sets harvestableValueLamports = 4,732,775n (> ATA rent!)
+    const harvest = actions.find((a) => a.kind === 'crank_harvest_and_burn')!
+    expect(harvest).toBeDefined()
+    expect(harvest.harvestableValueLamports).toBe(4_732_775n)
+    const crankerAta = getAssociatedTokenAddressSync(staccMint, keeper, false, TOKEN_2022_PROGRAM_ID)
+    expect(harvest.instructions[0]!.keys[6]!.pubkey.equals(crankerAta)).toBe(true)
+    expect(harvest.instructions[0]!.keys[7]!.pubkey.equals(crankerAta)).toBe(true)
+
+    // 2. Stranded-only crank_60_40 (lpFees=0, pendingSlotRef=0) MUST NOT attach an empty v2.0 fallback!
+    const c6040 = actions.find((a) => a.kind === 'crank_60_40')!
+    expect(c6040).toBeDefined()
+    expect(c6040.v20FallbackInstructions).toBeUndefined()
   })
 })

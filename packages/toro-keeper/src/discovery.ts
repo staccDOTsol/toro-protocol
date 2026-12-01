@@ -23,8 +23,11 @@ import {
   PYTH_PRICE_UPDATE_V2_DISC,
   PYTH_RECEIVER_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
   TOROSOL_MINT,
   TORO_PROTOCOL_PROGRAM_ID,
+  deriveRouterConfigPda,
+  deriveRouterFeeVaultPda,
 } from './constants.js'
 
 // =============================================================================
@@ -33,6 +36,8 @@ import {
 
 export const PROTOCOL_CONFIG_HEADER_MIN_SIZE = 200
 export const PROTOCOL_CONFIG_SIZE = 1_440
+export const ROUTER_CONFIG_MIN_SIZE = 152
+export const ROUTER_CONFIG_SIZE = 1_336
 export const LAUNCHED_LST_HEADER_MIN_SIZE = 432
 export const LAUNCHED_LST_SIZE = 1_616
 export const WRAP_VAULT_SIZE = 1_744
@@ -68,6 +73,30 @@ export interface DecodedProtocolConfig {
   aggroPreset: number
   bump: number
   sinkBump: number
+  protocolFeeLeverMode?: number
+  routerFeeLeverMode?: number
+  twapLastCrankTs?: bigint
+  twapMinObsSpacingSecs?: number
+}
+
+export interface DecodedRouterConfig {
+  address: PublicKey
+  torosolMint: PublicKey
+  torosolStakePool: PublicKey
+  referenceWhirlpool: PublicKey
+  totalRoutes: bigint
+  totalSolRouted: bigint
+  lastCrankedSolRouted: bigint
+  totalFeesSkimmedLamports: bigint
+  totalTorosolBurned: bigint
+  crankTipBps: number
+  aggroPreset: number
+  bump: number
+  feeVaultBump: number
+  feeLeverCurrentBps?: number
+  feeLeverMode?: number
+  twapLastCrankTs?: bigint
+  twapMinObsSpacingSecs?: number
 }
 
 export interface DecodedLaunchedLst {
@@ -103,6 +132,9 @@ export interface DecodedLaunchedLst {
   bump: number
   hasManagedPair: boolean
   transferHookEnabled: boolean
+  transferFeeLeverMode?: number
+  twapLastCrankTs?: bigint
+  twapMinObsSpacingSecs?: number
 }
 
 export interface DecodedWrapVault {
@@ -146,6 +178,11 @@ export interface DecodedWrapVault {
   treasuryBump: number
   /** Recursive PR #694 Shield Stacking depth (1 = base/LST wrap, 2+ = wrap-of-a-wrap) */
   wrapDepth: number
+  transferFeeLeverMode?: number
+  unwrapFeeLeverMode?: number
+  referralFeeLeverMode?: number
+  twapLastCrankTs?: bigint
+  twapMinObsSpacingSecs?: number
 }
 
 export interface DecodedManagedPair {
@@ -251,6 +288,8 @@ export interface DecodedOrcaWhirlpool {
   tokenVaultA: PublicKey
   tokenMintB: PublicKey
   tokenVaultB: PublicKey
+  feeGrowthGlobalA?: bigint
+  feeGrowthGlobalB?: bigint
 }
 
 export interface DecodedOrcaWhirlpoolsConfig {
@@ -275,8 +314,25 @@ export interface DecodedOrcaPosition {
   liquidity: bigint
   tickLowerIndex: number
   tickUpperIndex: number
+  feeGrowthCheckpointA?: bigint
   feeOwedA: bigint
+  feeGrowthCheckpointB?: bigint
   feeOwedB: bigint
+  /** Live estimated uncollected fees (feeOwed + accrued feeGrowth delta), computed dynamically on discovery */
+  estimatedFeeA?: bigint
+  estimatedFeeB?: bigint
+}
+
+export interface DiscoveredGraphEdgePosition {
+  pairAddress: PublicKey
+  whirlpool: DecodedOrcaWhirlpool
+  whirlpoolsConfig?: DecodedOrcaWhirlpoolsConfig
+  position: DecodedOrcaPosition
+  positionTokenAccount: PublicKey
+  pdaAtaA: PublicKey
+  pdaAtaB: PublicKey
+  tokenProgramA: PublicKey
+  tokenProgramB: PublicKey
 }
 
 export interface WithheldSourceAccount {
@@ -289,7 +345,14 @@ export interface MintWithheldSummary {
   mint: PublicKey
   decimals: number
   supply: bigint
+  /** Active epoch-resolved transfer fee in bps (aligned with activeFeeBps). */
   transferFeeBps: number
+  /** Active epoch-resolved transfer fee in bps for the current epoch. */
+  activeFeeBps?: number
+  /** Scheduled newerTransferFee in bps (takes effect at newerEpoch). */
+  scheduledFeeBps?: number
+  /** Solana epoch at which scheduledFeeBps activates (0n if no TransferFeeConfig). */
+  newerEpoch?: bigint
   mintWithheld: bigint
   /** All Token-2022 holder accounts & Orca Whirlpool vaults with withheldAmount > 0, sorted DESC. */
   sourceAccounts: WithheldSourceAccount[]
@@ -302,6 +365,7 @@ export interface DecodedStakePoolState {
   owner: PublicKey
   totalLamports: bigint
   poolTokenSupply: bigint
+  lastUpdateEpoch?: bigint
 }
 
 export interface DiscoveredProtocolState {
@@ -310,6 +374,9 @@ export interface DiscoveredProtocolState {
   epoch: number
   unixTimestamp: bigint
   protocolConfig: DecodedProtocolConfig | null
+  routerConfig?: DecodedRouterConfig | null
+  routerFeeVaultLamports?: bigint
+  routerFeeVaultRentExemptLamports?: bigint
   launchedLsts: DecodedLaunchedLst[]
   wrapVaults: DecodedWrapVault[]
   managedPairs: DecodedManagedPair[]
@@ -317,10 +384,13 @@ export interface DiscoveredProtocolState {
   whirlpoolsConfigs: Map<string, DecodedOrcaWhirlpoolsConfig>
   tokenBalances: Map<string, DecodedTokenBalance>
   positions?: Map<string, DecodedOrcaPosition>
+  graphEdgePositionsByPair?: Map<string, DiscoveredGraphEdgePosition[]>
   withheldByMint?: Map<string, MintWithheldSummary>
   stakePoolOwners?: Map<string, PublicKey>
   stakePoolStates?: Map<string, DecodedStakePoolState>
   mintSafety?: Map<string, MintSafetySnapshot>
+  /** Optional keeper-owned token account balances (populated when discoverProtocolAccounts receives options.keeper) */
+  keeperTokenBalances?: Map<string, bigint>
 }
 
 // =============================================================================
@@ -358,6 +428,7 @@ export function decodeProtocolConfig(address: PublicKey, raw: Uint8Array): Decod
   if (buf.length < PROTOCOL_CONFIG_HEADER_MIN_SIZE || !hasDiscriminator(buf, ACCOUNT_DISCRIM.ProtocolConfig)) {
     throw new Error(`Invalid ProtocolConfig account ${address.toBase58()} (len=${buf.length})`)
   }
+  const hasFull = buf.length >= PROTOCOL_CONFIG_SIZE
   return {
     address,
     torosolMint: readPubkey(buf, 8),
@@ -378,6 +449,45 @@ export function decodeProtocolConfig(address: PublicKey, raw: Uint8Array): Decod
     aggroPreset: buf.readUInt8(194),
     bump: buf.readUInt8(195),
     sinkBump: buf.readUInt8(196),
+    ...(hasFull
+      ? {
+          protocolFeeLeverMode: buf.readUInt8(246),
+          routerFeeLeverMode: buf.readUInt8(302),
+          twapLastCrankTs: buf.readBigInt64LE(384),
+          twapMinObsSpacingSecs: buf.readUInt32LE(400),
+        }
+      : {}),
+  }
+}
+
+export function decodeRouterConfig(address: PublicKey, raw: Uint8Array): DecodedRouterConfig {
+  const buf = toBuffer(raw)
+  if (buf.length < ROUTER_CONFIG_MIN_SIZE || !hasDiscriminator(buf, ACCOUNT_DISCRIM.RouterConfig)) {
+    throw new Error(`Invalid RouterConfig account ${address.toBase58()} (len=${buf.length})`)
+  }
+  const hasFull = buf.length >= ROUTER_CONFIG_SIZE
+  return {
+    address,
+    torosolMint: readPubkey(buf, 8),
+    torosolStakePool: readPubkey(buf, 40),
+    referenceWhirlpool: readPubkey(buf, 72),
+    totalRoutes: buf.readBigUInt64LE(104),
+    totalSolRouted: buf.readBigUInt64LE(112),
+    lastCrankedSolRouted: buf.readBigUInt64LE(120),
+    totalFeesSkimmedLamports: buf.readBigUInt64LE(128),
+    totalTorosolBurned: buf.readBigUInt64LE(136),
+    crankTipBps: buf.readUInt16LE(144),
+    aggroPreset: buf.readUInt8(146),
+    bump: buf.readUInt8(147),
+    feeVaultBump: buf.readUInt8(148),
+    ...(hasFull
+      ? {
+          feeLeverCurrentBps: buf.readUInt16LE(184),
+          feeLeverMode: buf.readUInt8(198),
+          twapLastCrankTs: buf.readBigInt64LE(280),
+          twapMinObsSpacingSecs: buf.readUInt32LE(296),
+        }
+      : {}),
   }
 }
 
@@ -386,6 +496,7 @@ export function decodeLaunchedLst(address: PublicKey, raw: Uint8Array): DecodedL
   if (buf.length < LAUNCHED_LST_HEADER_MIN_SIZE || !hasDiscriminator(buf, ACCOUNT_DISCRIM.LaunchedLst)) {
     throw new Error(`Invalid LaunchedLst account ${address.toBase58()} (len=${buf.length})`)
   }
+  const hasFull = buf.length >= LAUNCHED_LST_SIZE
   return {
     address,
     mint: readPubkey(buf, 8),
@@ -419,6 +530,13 @@ export function decodeLaunchedLst(address: PublicKey, raw: Uint8Array): DecodedL
     bump: buf.readUInt8(424),
     hasManagedPair: buf.readUInt8(425) !== 0,
     transferHookEnabled: buf.readUInt8(426) !== 0,
+    ...(hasFull
+      ? {
+          transferFeeLeverMode: buf.readUInt8(478),
+          twapLastCrankTs: buf.readBigInt64LE(560),
+          twapMinObsSpacingSecs: buf.readUInt32LE(576),
+        }
+      : {}),
   }
 }
 
@@ -467,6 +585,11 @@ export function decodeWrapVault(address: PublicKey, raw: Uint8Array): DecodedWra
     feeVaultBump: buf.readUInt8(1734),
     treasuryBump: buf.readUInt8(1735),
     wrapDepth: buf.readUInt8(1736),
+    transferFeeLeverMode: buf.readUInt8(470),
+    unwrapFeeLeverMode: buf.readUInt8(526),
+    referralFeeLeverMode: buf.readUInt8(582),
+    twapLastCrankTs: buf.readBigInt64LE(664),
+    twapMinObsSpacingSecs: buf.readUInt32LE(680),
   }
 }
 
@@ -634,6 +757,12 @@ export function decodeOrcaWhirlpool(address: PublicKey, raw: Uint8Array): Decode
     tokenVaultA: readPubkey(buf, 133),
     tokenMintB: readPubkey(buf, 181),
     tokenVaultB: readPubkey(buf, 213),
+    ...(buf.length >= 261
+      ? {
+          feeGrowthGlobalA: readU128LE(buf, 165),
+          feeGrowthGlobalB: readU128LE(buf, 245),
+        }
+      : {}),
   }
 }
 
@@ -663,9 +792,96 @@ export function decodeOrcaPosition(address: PublicKey, raw: Uint8Array): Decoded
     liquidity: readU128LE(buf, 72),
     tickLowerIndex: buf.readInt32LE(88),
     tickUpperIndex: buf.readInt32LE(92),
+    feeGrowthCheckpointA: readU128LE(buf, 96),
     feeOwedA: buf.readBigUInt64LE(112),
+    feeGrowthCheckpointB: readU128LE(buf, 120),
     feeOwedB: buf.readBigUInt64LE(136),
   }
+}
+
+const U128_MASK = (1n << 128n) - 1n
+
+function subU128Wrap(a: bigint, b: bigint): bigint {
+  return (a - b) & U128_MASK
+}
+
+function readTickFeeGrowthOutside(
+  tickArrayData: Buffer | undefined,
+  tickIndex: number,
+  tickSpacing: number,
+): { a: bigint; b: bigint } | null {
+  if (!tickArrayData || tickArrayData.length < 12 + 88 * 113 || tickSpacing <= 0) return null
+  const startTickIndex = tickArrayData.readInt32LE(8)
+  const offset = (tickIndex - startTickIndex) / tickSpacing
+  if (!Number.isInteger(offset) || offset < 0 || offset >= 88) return null
+  const base = 12 + offset * 113
+  return {
+    a: readU128LE(tickArrayData, base + 33),
+    b: readU128LE(tickArrayData, base + 49),
+  }
+}
+
+/**
+ * Computes exact live uncollected Orca Whirlpool LP fees (including un-updated `feeGrowthGlobal`
+ * minus tick-boundary `feeGrowthOutside` minus `feeGrowthCheckpoint`), so `crank_60_40` and
+ * `collect_graph_edge_fees` fire whenever real trading fees accrue (never blind on `feeOwed === 0`)!
+ */
+export function estimateOrcaPositionFees(
+  whirlpool: DecodedOrcaWhirlpool | undefined,
+  pos: DecodedOrcaPosition,
+  lowerTickArrayData?: Buffer,
+  upperTickArrayData?: Buffer,
+): { feeA: bigint; feeB: bigint } {
+  let feeA = pos.feeOwedA
+  let feeB = pos.feeOwedB
+  if (
+    !whirlpool ||
+    pos.liquidity <= 0n ||
+    whirlpool.feeGrowthGlobalA === undefined ||
+    whirlpool.feeGrowthGlobalB === undefined ||
+    pos.feeGrowthCheckpointA === undefined ||
+    pos.feeGrowthCheckpointB === undefined
+  ) {
+    return { feeA, feeB }
+  }
+
+  const loOut = readTickFeeGrowthOutside(lowerTickArrayData, pos.tickLowerIndex, whirlpool.tickSpacing)
+  const hiOut = readTickFeeGrowthOutside(upperTickArrayData, pos.tickUpperIndex, whirlpool.tickSpacing)
+
+  let insideA: bigint
+  let insideB: bigint
+  if (loOut && hiOut) {
+    const belowA =
+      whirlpool.tickCurrentIndex >= pos.tickLowerIndex
+        ? loOut.a
+        : subU128Wrap(whirlpool.feeGrowthGlobalA, loOut.a)
+    const belowB =
+      whirlpool.tickCurrentIndex >= pos.tickLowerIndex
+        ? loOut.b
+        : subU128Wrap(whirlpool.feeGrowthGlobalB, loOut.b)
+    const aboveA =
+      whirlpool.tickCurrentIndex < pos.tickUpperIndex
+        ? hiOut.a
+        : subU128Wrap(whirlpool.feeGrowthGlobalA, hiOut.a)
+    const aboveB =
+      whirlpool.tickCurrentIndex < pos.tickUpperIndex
+        ? hiOut.b
+        : subU128Wrap(whirlpool.feeGrowthGlobalB, hiOut.b)
+    insideA = subU128Wrap(subU128Wrap(whirlpool.feeGrowthGlobalA, belowA), aboveA)
+    insideB = subU128Wrap(subU128Wrap(whirlpool.feeGrowthGlobalB, belowB), aboveB)
+  } else {
+    insideA = whirlpool.feeGrowthGlobalA
+    insideB = whirlpool.feeGrowthGlobalB
+  }
+
+  const deltaA = subU128Wrap(insideA, pos.feeGrowthCheckpointA)
+  const deltaB = subU128Wrap(insideB, pos.feeGrowthCheckpointB)
+  // Guard against absurd u128 wraparound on synthetic/stale tick data (> 1e15 atoms cap)
+  const accruedA = (deltaA * pos.liquidity) >> 64n
+  const accruedB = (deltaB * pos.liquidity) >> 64n
+  if (accruedA < 10n ** 15n) feeA += accruedA
+  if (accruedB < 10n ** 15n) feeB += accruedB
+  return { feeA, feeB }
 }
 
 export function decodeTokenAccountBalance(address: PublicKey, raw: Uint8Array): DecodedTokenBalance {
@@ -761,7 +977,26 @@ export function decodeStakePoolState(
     owner,
     totalLamports: buf.readBigUInt64LE(258),
     poolTokenSupply: buf.readBigUInt64LE(266),
+    lastUpdateEpoch: buf.length >= 282 ? buf.readBigUInt64LE(274) : undefined,
   }
+}
+
+export function resolveTransferFeeSchedule(
+  feeCfg: ReturnType<typeof getTransferFeeConfig>,
+  currentEpoch?: number,
+): { activeFeeBps: number; scheduledFeeBps: number; newerEpoch: bigint } {
+  if (!feeCfg) {
+    return { activeFeeBps: 0, scheduledFeeBps: 0, newerEpoch: 0n }
+  }
+  const newerEpoch = feeCfg.newerTransferFee.epoch
+  const scheduledFeeBps = feeCfg.newerTransferFee.transferFeeBasisPoints
+  const activeFeeBps =
+    currentEpoch !== undefined
+      ? BigInt(currentEpoch) >= newerEpoch
+        ? feeCfg.newerTransferFee.transferFeeBasisPoints
+        : feeCfg.olderTransferFee.transferFeeBasisPoints
+      : Math.max(feeCfg.olderTransferFee.transferFeeBasisPoints, feeCfg.newerTransferFee.transferFeeBasisPoints)
+  return { activeFeeBps, scheduledFeeBps, newerEpoch }
 }
 
 export async function scanMintWithheldAccounts(
@@ -781,14 +1016,8 @@ export async function scanMintWithheldAccounts(
   const unpackedMint = unpackMint(mint, mintInfo, TOKEN_2022_PROGRAM_ID)
   const feeCfg = getTransferFeeConfig(unpackedMint)
   const mintWithheld = feeCfg?.withheldAmount ?? 0n
-  const transferFeeBps = feeCfg?.newerTransferFee.transferFeeBasisPoints ?? 0
-  const activeFeeBps = feeCfg
-    ? currentEpoch !== undefined
-      ? BigInt(currentEpoch) >= feeCfg.newerTransferFee.epoch
-        ? feeCfg.newerTransferFee.transferFeeBasisPoints
-        : feeCfg.olderTransferFee.transferFeeBasisPoints
-      : Math.max(feeCfg.olderTransferFee.transferFeeBasisPoints, feeCfg.newerTransferFee.transferFeeBasisPoints)
-    : 0
+  const { activeFeeBps, scheduledFeeBps, newerEpoch } = resolveTransferFeeSchedule(feeCfg, currentEpoch)
+  const transferFeeBps = activeFeeBps
 
   const permanentDelegate = getPermanentDelegate(unpackedMint)
   const nonTransferable = getNonTransferable(unpackedMint)
@@ -837,6 +1066,9 @@ export async function scanMintWithheldAccounts(
     decimals: unpackedMint.decimals,
     supply: unpackedMint.supply,
     transferFeeBps,
+    activeFeeBps,
+    scheduledFeeBps,
+    newerEpoch,
     mintWithheld,
     sourceAccounts,
     totalHarvestable: mintWithheld + accWithheldTotal,
@@ -844,16 +1076,31 @@ export async function scanMintWithheldAccounts(
   }
 }
 
+function deriveTickArrayPdaLocal(whirlpool: PublicKey, tickIndex: number, tickSpacing: number): PublicKey {
+  const ticksInArray = tickSpacing * 88
+  const startTick = Math.floor(tickIndex / ticksInArray) * ticksInArray
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from('tick_array'), whirlpool.toBuffer(), Buffer.from(String(startTick))],
+    ORCA_WHIRLPOOL_PROGRAM_ID,
+  )[0]
+}
+
 export async function discoverProtocolAccounts(
   connection: Connection,
   programId = TORO_PROTOCOL_PROGRAM_ID,
+  options?: { keeper?: PublicKey },
 ): Promise<DiscoveredProtocolState> {
-  const [epochInfo, configRaw, lstsRaw, wrapsRaw, pairsRaw] = await Promise.all([
+  const [routerConfigPda] = deriveRouterConfigPda(programId)
+  const [routerFeeVaultPda] = deriveRouterFeeVaultPda(programId)
+
+  const [epochInfo, configRaw, lstsRaw, wrapsRaw, pairsRaw, routerInfos, rentExempt0] = await Promise.all([
     connection.getEpochInfo('confirmed'),
     fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.ProtocolConfig),
     fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.LaunchedLst),
     fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.WrapVault),
     fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.ManagedPair),
+    connection.getMultipleAccountsInfo([routerConfigPda, routerFeeVaultPda], 'confirmed').catch(() => [null, null]),
+    connection.getMinimumBalanceForRentExemption(0, 'confirmed').catch(() => 890_880),
   ])
 
   let unixTimestamp = BigInt(Math.floor(Date.now() / 1000))
@@ -868,6 +1115,18 @@ export async function discoverProtocolAccounts(
 
   const firstConfig = configRaw[0]
   const protocolConfig = firstConfig ? decodeProtocolConfig(firstConfig.pubkey, firstConfig.data) : null
+
+  let routerConfig: DecodedRouterConfig | null = null
+  const routerConfigInfo = routerInfos[0]
+  if (routerConfigInfo && routerConfigInfo.owner.equals(programId) && routerConfigInfo.data.length >= ROUTER_CONFIG_MIN_SIZE) {
+    try {
+      routerConfig = decodeRouterConfig(routerConfigPda, routerConfigInfo.data)
+    } catch {
+      routerConfig = null
+    }
+  }
+  const routerFeeVaultLamports = BigInt(routerInfos[1]?.lamports ?? 0)
+  const routerFeeVaultRentExemptLamports = BigInt(rentExempt0)
 
   const launchedLsts: DecodedLaunchedLst[] = []
   for (const row of lstsRaw) {
@@ -896,13 +1155,14 @@ export async function discoverProtocolAccounts(
     }
   }
 
-  // Enrich Whirlpools, Positions, WhirlpoolsConfigs, and fee/treasury token accounts in one batched RPC sweep
+  // Enrich Whirlpools, Positions, WhirlpoolsConfigs, TickArrays, and fee/treasury token accounts
   const whirlpoolKeys: PublicKey[] = []
   const positionKeys: PublicKey[] = []
   const configKeys: PublicKey[] = []
   const tokenKeys: PublicKey[] = []
   const stakePoolKeys: PublicKey[] = []
   const unwrappedMintKeys: PublicKey[] = []
+  const tickArrayKeys: PublicKey[] = []
   const t22MintsToScan = new Map<string, PublicKey>()
 
   for (const lst of launchedLsts) {
@@ -921,9 +1181,57 @@ export async function discoverProtocolAccounts(
     positionKeys.push(pair.position)
     configKeys.push(pair.whirlpoolsConfig)
     tokenKeys.push(pair.pairAssetAta, pair.pairTorosolAta)
+    if (pair.tickSpacing > 0) {
+      tickArrayKeys.push(
+        deriveTickArrayPdaLocal(pair.whirlpool, pair.tickLower, pair.tickSpacing),
+        deriveTickArrayPdaLocal(pair.whirlpool, pair.tickUpper, pair.tickSpacing),
+      )
+    }
   }
 
-  const [fetched, scannedWithheld] = await Promise.all([
+  // Optional keeper toroSOL ATA for disc 15 Dutch auction budgeting
+  const keeperAtaKeys: PublicKey[] = []
+  if (options?.keeper) {
+    const keeperToroAta = getAssociatedTokenAddressSync(TOROSOL_MINT, options.keeper, false, TOKEN_2022_PROGRAM_ID)
+    keeperAtaKeys.push(keeperToroAta)
+    tokenKeys.push(keeperToroAta)
+  }
+
+  // Dynamically scan each ManagedPair PDA's Token-2022 & SPL NFT accounts to discover ALL external
+  // Width-expansion Orca Position NFTs (zero hardcoded bridge pools!)
+  const scanPairGraphPositionCandidates = async (): Promise<
+    Array<{ pair: DecodedManagedPair; positionTokenAccount: PublicKey; positionPda: PublicKey }>
+  > => {
+    const discovered: Array<{ pair: DecodedManagedPair; positionTokenAccount: PublicKey; positionPda: PublicKey }> = []
+    await Promise.all(
+      managedPairs.map(async (pair) => {
+        const [t22Accs, splAccs] = await Promise.all([
+          connection
+            .getTokenAccountsByOwner(pair.address, { programId: TOKEN_2022_PROGRAM_ID }, 'confirmed')
+            .catch(() => ({ value: [] })),
+          connection
+            .getTokenAccountsByOwner(pair.address, { programId: TOKEN_PROGRAM_ID }, 'confirmed')
+            .catch(() => ({ value: [] })),
+        ])
+        for (const row of [...t22Accs.value, ...splAccs.value]) {
+          if (row.pubkey.equals(pair.positionTokenAccount)) continue
+          const data = toBuffer(row.account.data)
+          if (data.length < TOKEN_ACCOUNT_MIN_SIZE) continue
+          const amt = data.readBigUInt64LE(64)
+          if (amt !== 1n) continue
+          const posMint = readPubkey(data, 0)
+          const [positionPda] = PublicKey.findProgramAddressSync(
+            [Buffer.from('position'), posMint.toBuffer()],
+            ORCA_WHIRLPOOL_PROGRAM_ID,
+          )
+          discovered.push({ pair, positionTokenAccount: row.pubkey, positionPda })
+        }
+      }),
+    )
+    return discovered
+  }
+
+  const [fetched, scannedWithheld, rawGraphEdgeCandidates] = await Promise.all([
     batchGetMultipleAccounts(connection, [
       ...whirlpoolKeys,
       ...positionKeys,
@@ -931,6 +1239,7 @@ export async function discoverProtocolAccounts(
       ...tokenKeys,
       ...stakePoolKeys,
       ...unwrappedMintKeys,
+      ...tickArrayKeys,
     ]),
     Promise.all(
       Array.from(t22MintsToScan.values()).map(async (mint) => {
@@ -941,6 +1250,7 @@ export async function discoverProtocolAccounts(
         }
       }),
     ),
+    scanPairGraphPositionCandidates(),
   ])
 
   const whirlpools = new Map<string, DecodedOrcaWhirlpool>()
@@ -955,7 +1265,16 @@ export async function discoverProtocolAccounts(
   for (const pk of positionKeys) {
     const entry = fetched.get(pk.toBase58())
     if (entry && entry.owner.equals(ORCA_WHIRLPOOL_PROGRAM_ID) && entry.data.length >= ORCA_POSITION_MIN_SIZE) {
-      positions.set(pk.toBase58(), decodeOrcaPosition(pk, entry.data))
+      const pos = decodeOrcaPosition(pk, entry.data)
+      const wp = whirlpools.get(pos.whirlpool.toBase58())
+      if (wp && wp.tickSpacing > 0) {
+        const taLo = fetched.get(deriveTickArrayPdaLocal(wp.address, pos.tickLowerIndex, wp.tickSpacing).toBase58())?.data
+        const taHi = fetched.get(deriveTickArrayPdaLocal(wp.address, pos.tickUpperIndex, wp.tickSpacing).toBase58())?.data
+        const est = estimateOrcaPositionFees(wp, pos, taLo, taHi)
+        pos.estimatedFeeA = est.feeA
+        pos.estimatedFeeB = est.feeB
+      }
+      positions.set(pk.toBase58(), pos)
     }
   }
 
@@ -971,12 +1290,113 @@ export async function discoverProtocolAccounts(
     }
   }
 
+  // Enrich dynamically discovered external Graph Edge positions (2 batched RPC calls max)
+  const graphEdgePositionsByPair = new Map<string, DiscoveredGraphEdgePosition[]>()
+  if (rawGraphEdgeCandidates.length > 0) {
+    const edgePosInfos = await batchGetMultipleAccounts(
+      connection,
+      rawGraphEdgeCandidates.map((c) => c.positionPda),
+    )
+    const validEdgePositions: Array<{
+      pair: DecodedManagedPair
+      positionTokenAccount: PublicKey
+      position: DecodedOrcaPosition
+    }> = []
+    const edgeWpKeys: PublicKey[] = []
+    for (const c of rawGraphEdgeCandidates) {
+      const info = edgePosInfos.get(c.positionPda.toBase58())
+      if (!info || !info.owner.equals(ORCA_WHIRLPOOL_PROGRAM_ID) || info.data.length < ORCA_POSITION_MIN_SIZE) continue
+      try {
+        const pos = decodeOrcaPosition(c.positionPda, info.data)
+        if (pos.whirlpool.equals(c.pair.whirlpool)) continue
+        validEdgePositions.push({ pair: c.pair, positionTokenAccount: c.positionTokenAccount, position: pos })
+        edgeWpKeys.push(pos.whirlpool)
+      } catch {}
+    }
+
+    if (validEdgePositions.length > 0) {
+      const edgeWpInfos = await batchGetMultipleAccounts(connection, edgeWpKeys)
+      const extraMetaKeys: PublicKey[] = []
+      const decodedEdgeWps = new Map<string, DecodedOrcaWhirlpool>()
+      for (const item of validEdgePositions) {
+        const wpInfo = edgeWpInfos.get(item.position.whirlpool.toBase58())
+        if (!wpInfo || !wpInfo.owner.equals(ORCA_WHIRLPOOL_PROGRAM_ID) || wpInfo.data.length < ORCA_WHIRLPOOL_MIN_SIZE) {
+          continue
+        }
+        const wp = decodeOrcaWhirlpool(item.position.whirlpool, wpInfo.data)
+        decodedEdgeWps.set(wp.address.toBase58(), wp)
+        whirlpools.set(wp.address.toBase58(), wp)
+        extraMetaKeys.push(wp.whirlpoolsConfig, wp.tokenMintA, wp.tokenMintB)
+        if (wp.tickSpacing > 0) {
+          extraMetaKeys.push(
+            deriveTickArrayPdaLocal(wp.address, item.position.tickLowerIndex, wp.tickSpacing),
+            deriveTickArrayPdaLocal(wp.address, item.position.tickUpperIndex, wp.tickSpacing),
+          )
+        }
+      }
+      const extraMetaInfos = await batchGetMultipleAccounts(connection, extraMetaKeys)
+      for (const item of validEdgePositions) {
+        const wp = decodedEdgeWps.get(item.position.whirlpool.toBase58())
+        if (!wp) continue
+        const cfgEntry = extraMetaInfos.get(wp.whirlpoolsConfig.toBase58())
+        let wpCfg = whirlpoolsConfigs.get(wp.whirlpoolsConfig.toBase58())
+        if (
+          !wpCfg &&
+          cfgEntry &&
+          cfgEntry.owner.equals(ORCA_WHIRLPOOL_PROGRAM_ID) &&
+          cfgEntry.data.length >= ORCA_WHIRLPOOLS_CONFIG_MIN_SIZE
+        ) {
+          try {
+            wpCfg = decodeOrcaWhirlpoolsConfig(wp.whirlpoolsConfig, cfgEntry.data)
+            whirlpoolsConfigs.set(wp.whirlpoolsConfig.toBase58(), wpCfg)
+          } catch {}
+        }
+        const tokProgA = extraMetaInfos.get(wp.tokenMintA.toBase58())?.owner ?? TOKEN_2022_PROGRAM_ID
+        const tokProgB = extraMetaInfos.get(wp.tokenMintB.toBase58())?.owner ?? TOKEN_2022_PROGRAM_ID
+        if (wp.tickSpacing > 0) {
+          const taLo = extraMetaInfos.get(
+            deriveTickArrayPdaLocal(wp.address, item.position.tickLowerIndex, wp.tickSpacing).toBase58(),
+          )?.data
+          const taHi = extraMetaInfos.get(
+            deriveTickArrayPdaLocal(wp.address, item.position.tickUpperIndex, wp.tickSpacing).toBase58(),
+          )?.data
+          const est = estimateOrcaPositionFees(wp, item.position, taLo, taHi)
+          item.position.estimatedFeeA = est.feeA
+          item.position.estimatedFeeB = est.feeB
+        }
+        positions.set(item.position.address.toBase58(), item.position)
+        const pdaAtaA = getAssociatedTokenAddressSync(wp.tokenMintA, item.pair.address, true, tokProgA)
+        const pdaAtaB = getAssociatedTokenAddressSync(wp.tokenMintB, item.pair.address, true, tokProgB)
+        const pairKey = item.pair.address.toBase58()
+        const list = graphEdgePositionsByPair.get(pairKey) ?? []
+        list.push({
+          pairAddress: item.pair.address,
+          whirlpool: wp,
+          whirlpoolsConfig: wpCfg,
+          position: item.position,
+          positionTokenAccount: item.positionTokenAccount,
+          pdaAtaA,
+          pdaAtaB,
+          tokenProgramA: tokProgA,
+          tokenProgramB: tokProgB,
+        })
+        graphEdgePositionsByPair.set(pairKey, list)
+      }
+    }
+  }
+
   const tokenBalances = new Map<string, DecodedTokenBalance>()
   for (const pk of tokenKeys) {
     const entry = fetched.get(pk.toBase58())
     if (entry && entry.data.length >= TOKEN_ACCOUNT_MIN_SIZE) {
       tokenBalances.set(pk.toBase58(), decodeTokenAccountBalance(pk, entry.data))
     }
+  }
+
+  const keeperTokenBalances = new Map<string, bigint>()
+  for (const pk of keeperAtaKeys) {
+    const bal = tokenBalances.get(pk.toBase58())
+    if (bal) keeperTokenBalances.set(bal.mint.toBase58(), bal.amount)
   }
 
   const stakePoolOwners = new Map<string, PublicKey>()
@@ -1050,6 +1470,9 @@ export async function discoverProtocolAccounts(
     epoch: epochInfo.epoch,
     unixTimestamp,
     protocolConfig,
+    routerConfig,
+    routerFeeVaultLamports,
+    routerFeeVaultRentExemptLamports,
     launchedLsts,
     wrapVaults,
     managedPairs,
@@ -1057,9 +1480,11 @@ export async function discoverProtocolAccounts(
     whirlpoolsConfigs,
     tokenBalances,
     positions,
+    graphEdgePositionsByPair,
     withheldByMint,
     stakePoolOwners,
     stakePoolStates,
     mintSafety,
+    keeperTokenBalances,
   }
 }
