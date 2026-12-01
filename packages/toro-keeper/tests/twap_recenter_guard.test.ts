@@ -561,4 +561,107 @@ describe('TWAP Recenter Guard & Non-Fee-Auth Warmup (#1057/#1061 Bug #1)', () =>
     )
     expect(idleActions.some((a) => a.kind === 'crank_adaptive_fee')).toBe(false)
   })
+
+  test('OOR pair whose computed floor-anchored target range equals current [tickLower, tickUpper] emits ZERO recenter_to_floor / rebalance_range (#1074 Bug #5)', () => {
+    const keeper = Keypair.generate().publicKey
+    const toroUsdcMint = Keypair.generate().publicKey
+    const [wrapPda] = deriveWrapVaultPda(USDC_MINT, 3n)
+    const vault = decodeWrapVault(wrapPda, makeWrapVaultForUsdc(toroUsdcMint, 3n))
+    const [pairPda] = deriveManagedPairPda(toroUsdcMint)
+    const wpAddr = Keypair.generate().publicKey
+
+    // Exact live DnNSoB1K state post-recenter: spot tick=18738 OOR above [17696, 17960],
+    // floor tick=17828 with widths=128 -> target [17696, 17960] === current [17696, 17960]!
+    const sameRangeBuf = makeDnNSoB1KPairBuffer({
+      assetMint: toroUsdcMint,
+      wrapVaultPda: wrapPda,
+      whirlpool: wpAddr,
+      twapObs: [
+        { timestamp: 1_796_200_000n, slot: 476_200_000n, cumPriceX64: 0n },
+        { timestamp: 1_796_200_060n, slot: 476_200_150n, cumPriceX64: LIVE_SPOT_SP * 60n },
+        { timestamp: 1_796_200_130n, slot: 476_200_325n, cumPriceX64: LIVE_SPOT_SP * 130n },
+      ],
+      twapLastPriceX64: LIVE_SPOT_SP,
+      twapLastTimestamp: 1_796_200_130n,
+      twapLastSlot: 476_200_325n,
+      twapHead: 2,
+      twapCount: 3,
+      twapWindowSecs: 120n,
+      flags: 0,
+      tickLower: 17696,
+      tickUpper: 17960,
+    })
+    sameRangeBuf.writeInt32LE(128, 1424) // lower_width_ticks = 128
+    sameRangeBuf.writeInt32LE(128, 1428) // upper_width_ticks = 128
+    sameRangeBuf.writeInt32LE(17828, 1436) // last_floor_tick = 17828 -> alignFloor(17700)=17696, alignCeil(17956)=17960
+
+    const oorWp: DecodedOrcaWhirlpool = {
+      address: wpAddr,
+      whirlpoolsConfig: EMPIRE_DEFAULT_ORCA_CONFIG,
+      tickSpacing: 8,
+      feeRate: 3000,
+      protocolFeeRate: 2500,
+      liquidity: 1_000_000_000n,
+      sqrtPrice: LIVE_SPOT_SP,
+      tickCurrentIndex: 18738, // OOR vs [17696, 17960]
+      protocolFeeOwedA: 0n,
+      protocolFeeOwedB: 0n,
+      tokenMintA: TOROSOL_MINT,
+      tokenVaultA: Keypair.generate().publicKey,
+      tokenMintB: toroUsdcMint,
+      tokenVaultB: Keypair.generate().publicKey,
+    }
+
+    const baseState: DiscoveredProtocolState = {
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_275_000,
+      epoch: 1102,
+      unixTimestamp: 1_796_200_300n,
+      protocolConfig: null,
+      launchedLsts: [],
+      wrapVaults: [vault],
+      managedPairs: [decodeManagedPair(pairPda, sameRangeBuf)],
+      whirlpools: new Map([[wpAddr.toBase58(), oorWp]]),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map(),
+      withheldByMint: new Map(),
+    }
+
+    // Both default (deep drift -> recenter_to_floor) and near-OOR (rebalance_range) MUST skip when target === current!
+    const deepActions = planProfitableCranks(baseState, {
+      keeper,
+      allowWlMaintenanceCranks: true,
+      estimatedTxFeeLamports: 5_000n,
+      minProfitLamports: 10_000n,
+    })
+    expect(deepActions.some((a) => a.kind === 'recenter_to_floor')).toBe(false)
+    expect(deepActions.some((a) => a.kind === 'rebalance_range')).toBe(false)
+
+    const nearOorWp: DecodedOrcaWhirlpool = { ...oorWp, tickCurrentIndex: 17968 }
+    const nearActions = planProfitableCranks(
+      { ...baseState, whirlpools: new Map([[wpAddr.toBase58(), nearOorWp]]) },
+      {
+        keeper,
+        allowWlMaintenanceCranks: true,
+        estimatedTxFeeLamports: 5_000n,
+        minProfitLamports: 10_000n,
+      },
+    )
+    expect(nearActions.some((a) => a.kind === 'recenter_to_floor')).toBe(false)
+    expect(nearActions.some((a) => a.kind === 'rebalance_range')).toBe(false)
+
+    // Once lastFloorTick actually moves (e.g. 17828 -> 17900 => [17768, 18032] != [17696, 17960]), recenter fires!
+    const movedFloorBuf = Buffer.from(sameRangeBuf)
+    movedFloorBuf.writeInt32LE(17900, 1436)
+    const movedActions = planProfitableCranks(
+      { ...baseState, managedPairs: [decodeManagedPair(pairPda, movedFloorBuf)] },
+      {
+        keeper,
+        allowWlMaintenanceCranks: true,
+        estimatedTxFeeLamports: 5_000n,
+        minProfitLamports: 10_000n,
+      },
+    )
+    expect(movedActions.some((a) => a.kind === 'recenter_to_floor')).toBe(true)
+  })
 })

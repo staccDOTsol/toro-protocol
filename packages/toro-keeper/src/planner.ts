@@ -2051,61 +2051,65 @@ export function planProfitableCranks(
       const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
       if ((pair.keeperBountyPoolTorosol > 0n && prof.profitable) || (allowWlMaintenance && safety.whitelisted)) {
         const { newTickLower, newTickUpper } = computeFloorAnchoredRangeTicks(pair, wp.tickCurrentIndex)
-        const oldMid = Math.floor((pair.tickLower + pair.tickUpper) / 2)
-        const bandWidth = Math.max(pair.tickSpacing, pair.tickUpper - pair.tickLower)
-        const isDeepDrift = Math.abs(wp.tickCurrentIndex - oldMid) > Math.max(bandWidth * 2, pair.hysteresisTicks * 4)
-        const useRecenter = Boolean(
-          options.preferRecenterToFloor || (pos !== undefined && pos.liquidity === 0n) || isDeepDrift,
-        )
+        // Skip pure no-op recenter/rebalance when the computed floor-anchored target range is
+        // identical to the current on-chain position range (e.g. OOR spot above hard-bound floor).
+        if (newTickLower !== pair.tickLower || newTickUpper !== pair.tickUpper) {
+          const oldMid = Math.floor((pair.tickLower + pair.tickUpper) / 2)
+          const bandWidth = Math.max(pair.tickSpacing, pair.tickUpper - pair.tickLower)
+          const isDeepDrift = Math.abs(wp.tickCurrentIndex - oldMid) > Math.max(bandWidth * 2, pair.hysteresisTicks * 4)
+          const useRecenter = Boolean(
+            options.preferRecenterToFloor || (pos !== undefined && pos.liquidity === 0n) || isDeepDrift,
+          )
 
-        if (useRecenter) {
-          const newPosMintKp = Keypair.generate()
-          actions.push({
-            kind: 'recenter_to_floor',
-            targetAccount: pair.address,
-            description: `recenter_to_floor ManagedPair (tick=${wp.tickCurrentIndex} outside [${pair.tickLower},${pair.tickUpper}] -> [${newTickLower},${newTickUpper}])`,
-            instructions: [
-              buildRecenterToFloorIx({
-                funder: options.keeper,
-                newPositionMint: newPosMintKp.publicKey,
-                pair,
-                newTickLower,
-                newTickUpper,
-                metadataUpdateAuth: ORCA_NFT_UPDATE_AUTH,
-                wrappedEscrow: backingVault?.escrow,
-                wrappedUnderlyingMint: backingVault?.unwrappedMint,
-                programId: state.programId,
-              }),
-            ],
-            extraSigners: [newPosMintKp],
-            profitability: prof,
-            whitelisted: safety.whitelisted,
-            rootUnderlying: safety.rootUnderlying,
-            safetyReason: safety.reason,
-            isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
-          })
-        } else {
-          actions.push({
-            kind: 'rebalance_range',
-            targetAccount: pair.address,
-            description: `rebalance_range ManagedPair (tick=${wp.tickCurrentIndex} outside [${pair.tickLower},${pair.tickUpper}] -> [${newTickLower},${newTickUpper}])`,
-            instructions: [
-              buildRebalanceRangeIx({
-                funder: options.keeper,
-                pair,
-                newTickLower,
-                newTickUpper,
-                wrappedEscrow: backingVault?.escrow,
-                wrappedUnderlyingMint: backingVault?.unwrappedMint,
-                programId: state.programId,
-              }),
-            ],
-            profitability: prof,
-            whitelisted: safety.whitelisted,
-            rootUnderlying: safety.rootUnderlying,
-            safetyReason: safety.reason,
-            isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
-          })
+          if (useRecenter) {
+            const newPosMintKp = Keypair.generate()
+            actions.push({
+              kind: 'recenter_to_floor',
+              targetAccount: pair.address,
+              description: `recenter_to_floor ManagedPair (tick=${wp.tickCurrentIndex} outside [${pair.tickLower},${pair.tickUpper}] -> [${newTickLower},${newTickUpper}])`,
+              instructions: [
+                buildRecenterToFloorIx({
+                  funder: options.keeper,
+                  newPositionMint: newPosMintKp.publicKey,
+                  pair,
+                  newTickLower,
+                  newTickUpper,
+                  metadataUpdateAuth: ORCA_NFT_UPDATE_AUTH,
+                  wrappedEscrow: backingVault?.escrow,
+                  wrappedUnderlyingMint: backingVault?.unwrappedMint,
+                  programId: state.programId,
+                }),
+              ],
+              extraSigners: [newPosMintKp],
+              profitability: prof,
+              whitelisted: safety.whitelisted,
+              rootUnderlying: safety.rootUnderlying,
+              safetyReason: safety.reason,
+              isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
+            })
+          } else {
+            actions.push({
+              kind: 'rebalance_range',
+              targetAccount: pair.address,
+              description: `rebalance_range ManagedPair (tick=${wp.tickCurrentIndex} outside [${pair.tickLower},${pair.tickUpper}] -> [${newTickLower},${newTickUpper}])`,
+              instructions: [
+                buildRebalanceRangeIx({
+                  funder: options.keeper,
+                  pair,
+                  newTickLower,
+                  newTickUpper,
+                  wrappedEscrow: backingVault?.escrow,
+                  wrappedUnderlyingMint: backingVault?.unwrappedMint,
+                  programId: state.programId,
+                }),
+              ],
+              profitability: prof,
+              whitelisted: safety.whitelisted,
+              rootUnderlying: safety.rootUnderlying,
+              safetyReason: safety.reason,
+              isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
+            })
+          }
         }
       }
     }
