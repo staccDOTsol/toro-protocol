@@ -1,0 +1,2285 @@
+diff --git a/clients/rust-legacy/src/token.rs b/clients/rust-legacy/src/token.rs
+index d3fc4e5f2..5caf8e288 100644
+--- a/clients/rust-legacy/src/token.rs
++++ b/clients/rust-legacy/src/token.rs
+@@ -64,8 +64,8 @@ use {
+             },
+             cpi_guard, default_account_state, group_member_pointer, group_pointer,
+             interest_bearing_mint, memo_transfer, metadata_pointer, pausable, permissioned_burn,
+-            scaled_ui_amount, transfer_fee, transfer_hook, BaseStateWithExtensions, Extension,
+-            ExtensionType, StateWithExtensionsOwned,
++            scaled_ui_amount, slot_reference_fee, transfer_fee, transfer_hook,
++            BaseStateWithExtensions, Extension, ExtensionType, StateWithExtensionsOwned,
+         },
+         instruction,
+         state::{Account, AccountState, Mint, Multisig},
+@@ -210,6 +210,21 @@ pub enum ExtensionInitializationParams {
+     PermissionedBurnConfig {
+         authority: Address,
+     },
++    SlotReferenceFeeConfig {
++        authority: Option<Address>,
++        fee_destination: Address,
++        settler: Address,
++        floor_basis_points: u16,
++        cap_basis_points: u16,
++        free_references: u16,
++        slow_floor_basis_points: u16,
++        slow_cap_basis_points: u16,
++        slow_free_references: u16,
++        slow_window_slots: u64,
++        stake_withdrawer: Address,
++        stake_lockup_epoch: u64,
++        min_reference_amount: u64,
++    },
+     ConfidentialMintBurn {
+         supply_elgamal_pubkey: PodElGamalPubkey,
+         decryptable_supply: PodAeCiphertext,
+@@ -236,6 +251,7 @@ impl ExtensionInitializationParams {
+             Self::ScaledUiAmountConfig { .. } => ExtensionType::ScaledUiAmount,
+             Self::PausableConfig { .. } => ExtensionType::Pausable,
+             Self::PermissionedBurnConfig { .. } => ExtensionType::PermissionedBurn,
++            Self::SlotReferenceFeeConfig { .. } => ExtensionType::SlotReferenceFeeConfig,
+             Self::ConfidentialMintBurn { .. } => ExtensionType::ConfidentialMintBurn,
+         }
+     }
+@@ -361,6 +377,37 @@ impl ExtensionInitializationParams {
+             Self::PermissionedBurnConfig { authority } => {
+                 permissioned_burn::instruction::initialize(token_program_id, mint, &authority)
+             }
++            Self::SlotReferenceFeeConfig {
++                authority,
++                fee_destination,
++                settler,
++                floor_basis_points,
++                cap_basis_points,
++                free_references,
++                slow_floor_basis_points,
++                slow_cap_basis_points,
++                slow_free_references,
++                slow_window_slots,
++                stake_withdrawer,
++                stake_lockup_epoch,
++                min_reference_amount,
++            } => slot_reference_fee::instruction::initialize(
++                token_program_id,
++                mint,
++                authority.as_ref(),
++                &fee_destination,
++                &settler,
++                floor_basis_points,
++                cap_basis_points,
++                free_references,
++                slow_floor_basis_points,
++                slow_cap_basis_points,
++                slow_free_references,
++                slow_window_slots,
++                &stake_withdrawer,
++                stake_lockup_epoch,
++                min_reference_amount,
++            ),
+             Self::ConfidentialMintBurn {
+                 supply_elgamal_pubkey,
+                 decryptable_supply,
+diff --git a/clients/rust-legacy/tests/slot_reference_fee.rs b/clients/rust-legacy/tests/slot_reference_fee.rs
+new file mode 100644
+index 000000000..b4b3565bb
+--- /dev/null
++++ b/clients/rust-legacy/tests/slot_reference_fee.rs
+@@ -0,0 +1,772 @@
++mod program_test;
++use {
++    program_test::{TestContext, TokenContext},
++    solana_program_test::tokio,
++    solana_sdk::{
++        instruction::InstructionError, pubkey::Pubkey, signature::Signer, signer::keypair::Keypair,
++        transaction::TransactionError, transport::TransportError,
++    },
++    spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
++    spl_token_2022_interface::{
++        error::TokenError,
++        extension::{
++            slot_reference_fee::{
++                instruction as srf_instruction, SlotReferenceFeeAmount, SlotReferenceFeeConfig,
++            },
++            BaseStateWithExtensions,
++        },
++        id,
++        instruction::AuthorityType,
++    },
++    spl_token_client::{
++        client::ProgramBanksClientProcessTransaction,
++        token::{ExtensionInitializationParams, Token, TokenError as TokenClientError},
++    },
++};
++
++const FLOOR_BPS: u16 = 10;
++const CAP_BPS: u16 = 10_000;
++const FREE_REFS: u16 = 2;
++const SLOW_FLOOR_BPS: u16 = 2;
++const SLOW_CAP_BPS: u16 = 10_000;
++const SLOW_FREE_REFS: u16 = 16;
++const SLOW_WINDOW: u64 = 20_000; // a week of 400 ms slots is 1_512_000; shorter here so the test can warp past it
++const LOCKUP_EPOCH: u64 = 900;
++const MIN_REF: u64 = 1_000;
++const SUPPLY: u64 = 1_000_000_000;
++
++struct Fixture {
++    context: TestContext,
++    authority: Keypair,
++    /// withdraw authority the stake destination carries
++    stake_withdrawer: Keypair,
++    /// the stake account fees are staked into
++    fee_destination: Pubkey,
++    /// the settler's authority and its token account
++    settler: Keypair,
++    settler_account: Pubkey,
++    alice_account: Pubkey,
++    bob_account: Pubkey,
++}
++
++/// Bytes of an `Initialized` `StakeStateV2`: tag 1, then Meta with the given
++/// withdrawer and lockup epoch. Enough for the program's check.
++fn stake_account_data(withdrawer: &Pubkey, lockup_epoch: u64, custodian: &Pubkey) -> Vec<u8> {
++    let mut data = vec![0u8; 200];
++    data[0..4].copy_from_slice(&1u32.to_le_bytes());
++    data[12..44].copy_from_slice(withdrawer.as_ref()); // staker
++    data[44..76].copy_from_slice(withdrawer.as_ref()); // withdrawer
++    data[84..92].copy_from_slice(&lockup_epoch.to_le_bytes());
++    data[92..124].copy_from_slice(custodian.as_ref());
++    data
++}
++
++/// Put a stake-program-owned account with no lockup custodian on the ledger.
++async fn plant_stake_account(
++    context: &TestContext,
++    withdrawer: &Pubkey,
++    lockup_epoch: u64,
++) -> Pubkey {
++    plant_stake_account_with_custodian(context, withdrawer, lockup_epoch, &Pubkey::default()).await
++}
++
++/// Put a stake-program-owned account on the ledger.
++async fn plant_stake_account_with_custodian(
++    context: &TestContext,
++    withdrawer: &Pubkey,
++    lockup_epoch: u64,
++    custodian: &Pubkey,
++) -> Pubkey {
++    let key = Pubkey::new_unique();
++    let mut ctx = context.context.lock().await;
++    ctx.set_account(
++        &key,
++        &solana_sdk::account::Account {
++            lamports: 10_000_000_000,
++            data: stake_account_data(withdrawer, lockup_epoch, custodian),
++            owner: solana_sdk_ids::stake::id(),
++            executable: false,
++            rent_epoch: 0,
++        }
++        .into(),
++    );
++    key
++}
++
++/// Error of the only token instruction in a `process_ixs` transaction.
++fn custom(err: TokenError) -> TokenClientError {
++    custom_at(0, err)
++}
++
++/// Error of the token instruction at `index` in a transaction.
++fn custom_at(index: u8, err: TokenError) -> TokenClientError {
++    TokenClientError::Client(Box::new(TransportError::TransactionError(
++        TransactionError::InstructionError(index, InstructionError::Custom(err as u32)),
++    )))
++}
++
++async fn setup_with(
++    lockup_epoch: u64,
++    stake_lockup_epoch: u64,
++) -> Result<Fixture, TokenClientError> {
++    let mut context = TestContext::new().await;
++    let mint = Keypair::new();
++    let authority = Keypair::new();
++    let stake_withdrawer = Keypair::new();
++    let settler = Keypair::new();
++    // the fee destination is a stake account, so it exists before the mint does
++    let fee_destination =
++        plant_stake_account(&context, &stake_withdrawer.pubkey(), lockup_epoch).await;
++    let settler_account =
++        get_associated_token_address_with_program_id(&settler.pubkey(), &mint.pubkey(), &id());
++    context
++        .init_token_with_mint_keypair_and_freeze_authority(
++            mint,
++            vec![ExtensionInitializationParams::SlotReferenceFeeConfig {
++                authority: Some(authority.pubkey()),
++                fee_destination,
++                settler: settler.pubkey(),
++                floor_basis_points: FLOOR_BPS,
++                cap_basis_points: CAP_BPS,
++                free_references: FREE_REFS,
++                slow_floor_basis_points: SLOW_FLOOR_BPS,
++                slow_cap_basis_points: SLOW_CAP_BPS,
++                slow_free_references: SLOW_FREE_REFS,
++                slow_window_slots: SLOW_WINDOW,
++                stake_withdrawer: stake_withdrawer.pubkey(),
++                stake_lockup_epoch,
++                min_reference_amount: MIN_REF,
++            }],
++            None,
++        )
++        .await?;
++
++    let TokenContext {
++        token,
++        alice,
++        bob,
++        mint_authority,
++        ..
++    } = context.token_context.as_ref().unwrap();
++
++    token
++        .create_associated_token_account(&settler.pubkey())
++        .await
++        .unwrap();
++
++    let alice_keypair = Keypair::new();
++    token
++        .create_auxiliary_token_account(&alice_keypair, &alice.pubkey())
++        .await
++        .unwrap();
++    let bob_keypair = Keypair::new();
++    token
++        .create_auxiliary_token_account(&bob_keypair, &bob.pubkey())
++        .await
++        .unwrap();
++    token
++        .mint_to(
++            &alice_keypair.pubkey(),
++            &mint_authority.pubkey(),
++            SUPPLY,
++            &[mint_authority],
++        )
++        .await
++        .unwrap();
++
++    Ok(Fixture {
++        context,
++        authority,
++        stake_withdrawer,
++        fee_destination,
++        settler,
++        settler_account,
++        alice_account: alice_keypair.pubkey(),
++        bob_account: bob_keypair.pubkey(),
++    })
++}
++
++async fn setup() -> Fixture {
++    setup_with(LOCKUP_EPOCH, LOCKUP_EPOCH).await.unwrap()
++}
++
++fn token(f: &Fixture) -> &Token<ProgramBanksClientProcessTransaction> {
++    &f.context.token_context.as_ref().unwrap().token
++}
++
++async fn transfer(f: &Fixture, amount: u64) -> Result<(), TokenClientError> {
++    let ctx = f.context.token_context.as_ref().unwrap();
++    let ix = srf_instruction::transfer_checked_writable_mint(
++        &id(),
++        &f.alice_account,
++        ctx.token.get_address(),
++        &f.bob_account,
++        &ctx.alice.pubkey(),
++        &[],
++        amount,
++        ctx.decimals,
++    )
++    .unwrap();
++    ctx.token
++        .process_ixs(&[ix], &[&ctx.alice])
++        .await
++        .map(|_| ())
++}
++
++/// Another token account of the mint, owned by alice.
++async fn new_account(f: &Fixture) -> Pubkey {
++    let ctx = f.context.token_context.as_ref().unwrap();
++    let keypair = Keypair::new();
++    ctx.token
++        .create_auxiliary_token_account(&keypair, &ctx.alice.pubkey())
++        .await
++        .unwrap();
++    keypair.pubkey()
++}
++
++/// Transfer between two token accounts owned by alice.
++async fn send(f: &Fixture, from: &Pubkey, to: &Pubkey, amount: u64) {
++    let ctx = f.context.token_context.as_ref().unwrap();
++    let ix = srf_instruction::transfer_checked_writable_mint(
++        &id(),
++        from,
++        ctx.token.get_address(),
++        to,
++        &ctx.alice.pubkey(),
++        &[],
++        amount,
++        ctx.decimals,
++    )
++    .unwrap();
++    ctx.token.process_ixs(&[ix], &[&ctx.alice]).await.unwrap();
++}
++
++async fn counters(f: &Fixture, account: &Pubkey) -> SlotReferenceFeeAmount {
++    *token(f)
++        .get_account_info(account)
++        .await
++        .unwrap()
++        .get_extension::<SlotReferenceFeeAmount>()
++        .unwrap()
++}
++
++async fn withheld(f: &Fixture, account: &Pubkey) -> u64 {
++    let state = token(f).get_account_info(account).await.unwrap();
++    state
++        .get_extension::<SlotReferenceFeeAmount>()
++        .unwrap()
++        .withheld_amount
++        .into()
++}
++
++async fn balance(f: &Fixture, account: &Pubkey) -> u64 {
++    token(f)
++        .get_account_info(account)
++        .await
++        .unwrap()
++        .base
++        .amount
++}
++
++async fn config(f: &Fixture) -> SlotReferenceFeeConfig {
++    *token(f)
++        .get_mint_info()
++        .await
++        .unwrap()
++        .get_extension::<SlotReferenceFeeConfig>()
++        .unwrap()
++}
++
++async fn warp(f: &Fixture, slots: u64) {
++    let mut ctx = f.context.context.lock().await;
++    let current = ctx.banks_client.get_root_slot().await.unwrap();
++    ctx.warp_to_slot(current + slots).unwrap();
++}
++
++fn ceil_bps(amount: u64, bps: u64) -> u64 {
++    (amount * bps).div_ceil(10_000)
++}
++
++#[tokio::test]
++async fn success_initialize() {
++    let f = setup().await;
++    let c = config(&f).await;
++    assert_eq!(
++        Option::<Pubkey>::from(c.authority),
++        Some(f.authority.pubkey())
++    );
++    assert_eq!(c.fee_destination, f.fee_destination);
++    assert_eq!(c.settler, f.settler.pubkey());
++    assert_eq!(c.stake_withdrawer, f.stake_withdrawer.pubkey());
++    assert_eq!(u64::from(c.stake_lockup_epoch), LOCKUP_EPOCH);
++    assert_eq!(u64::from(c.min_reference_amount), MIN_REF);
++    assert_eq!(u16::from(c.floor_basis_points), FLOOR_BPS);
++    assert_eq!(u16::from(c.cap_basis_points), CAP_BPS);
++    assert_eq!(u16::from(c.free_references), FREE_REFS);
++    assert_eq!(u16::from(c.slow_floor_basis_points), SLOW_FLOOR_BPS);
++    assert_eq!(u16::from(c.slow_cap_basis_points), SLOW_CAP_BPS);
++    assert_eq!(u16::from(c.slow_free_references), SLOW_FREE_REFS);
++    assert_eq!(u64::from(c.slow_window_slots), SLOW_WINDOW);
++    assert_eq!(u64::from(c.count), 0);
++    assert_eq!(u64::from(c.withheld_amount), 0);
++    assert_eq!(withheld(&f, &f.bob_account).await, 0);
++}
++
++#[tokio::test]
++async fn fail_initialize_bad_schedule() {
++    let context = TestContext::new().await;
++    let withdrawer = Keypair::new();
++    let fee_destination = plant_stake_account(&context, &withdrawer.pubkey(), LOCKUP_EPOCH).await;
++    let mut context = context;
++    let err = context
++        .init_token_with_mint(vec![
++            ExtensionInitializationParams::SlotReferenceFeeConfig {
++                authority: None,
++                fee_destination,
++                settler: Pubkey::new_unique(),
++                floor_basis_points: 20,
++                cap_basis_points: 10,
++                free_references: 0,
++                slow_floor_basis_points: SLOW_FLOOR_BPS,
++                slow_cap_basis_points: SLOW_CAP_BPS,
++                slow_free_references: SLOW_FREE_REFS,
++                slow_window_slots: SLOW_WINDOW,
++                stake_withdrawer: withdrawer.pubkey(),
++                stake_lockup_epoch: LOCKUP_EPOCH,
++                min_reference_amount: MIN_REF,
++            },
++        ])
++        .await
++        .unwrap_err();
++    assert_eq!(
++        err,
++        custom_at(1, TokenError::SlotReferenceFeeExceedsMaximum)
++    );
++}
++
++#[tokio::test]
++async fn fail_initialize_destination_not_locked_long_enough() {
++    // the account is locked to epoch 100, the initializer demands 900
++    let err = setup_with(100, LOCKUP_EPOCH).await.err().unwrap();
++    assert_eq!(
++        err,
++        custom_at(1, TokenError::SlotReferenceFeeDestinationNotStake)
++    );
++}
++
++#[tokio::test]
++async fn fail_initialize_destination_not_a_stake_account() {
++    let mut context = TestContext::new().await;
++    let withdrawer = Keypair::new();
++    let err = context
++        .init_token_with_mint(vec![
++            ExtensionInitializationParams::SlotReferenceFeeConfig {
++                authority: None,
++                // a fresh system account is not a stake account
++                fee_destination: Pubkey::new_unique(),
++                settler: Pubkey::new_unique(),
++                floor_basis_points: FLOOR_BPS,
++                cap_basis_points: CAP_BPS,
++                free_references: FREE_REFS,
++                slow_floor_basis_points: SLOW_FLOOR_BPS,
++                slow_cap_basis_points: SLOW_CAP_BPS,
++                slow_free_references: SLOW_FREE_REFS,
++                slow_window_slots: SLOW_WINDOW,
++                stake_withdrawer: withdrawer.pubkey(),
++                stake_lockup_epoch: 0,
++                min_reference_amount: MIN_REF,
++            },
++        ])
++        .await
++        .unwrap_err();
++    assert_eq!(
++        err,
++        custom_at(1, TokenError::SlotReferenceFeeDestinationNotStake)
++    );
++}
++
++#[tokio::test]
++async fn escalates_within_a_slot_and_resets_on_the_next() {
++    let f = setup().await;
++    let a1 = 100_000_000;
++    let a2 = 100_000_001;
++    let a3 = 100_000_002;
++
++    // a swap is two transfers: alice's first two references in the slot are free
++    transfer(&f, a1).await.unwrap();
++    transfer(&f, a2).await.unwrap();
++    assert_eq!(withheld(&f, &f.bob_account).await, 0);
++    let c = config(&f).await;
++    assert_eq!(u64::from(c.count), 2);
++
++    // her third in the slot (a second swap): fast 10 bp * 9 = 90 bp
++    transfer(&f, a3).await.unwrap();
++    let fee3 = ceil_bps(a3, 90);
++    assert_eq!(withheld(&f, &f.bob_account).await, fee3);
++    assert_eq!(balance(&f, &f.bob_account).await, a1 + a2 + a3 - fee3);
++    assert_eq!(balance(&f, &f.alice_account).await, SUPPLY - a1 - a2 - a3);
++    let c = config(&f).await;
++    assert_eq!(u64::from(c.count), 3);
++
++    // a new slot starts the fast count over: free again, and four in the window is under sixteen
++    warp(&f, 1).await;
++    transfer(&f, a1).await.unwrap();
++    assert_eq!(withheld(&f, &f.bob_account).await, fee3);
++    let c = config(&f).await;
++    assert_eq!(u64::from(c.count), 1);
++
++    // harvest to the mint, then the permissionless withdrawal to the settler
++    let ix = srf_instruction::harvest_withheld_tokens_to_mint(
++        &id(),
++        token(&f).get_address(),
++        &[&f.bob_account],
++    )
++    .unwrap();
++    token(&f)
++        .process_ixs::<[&dyn Signer; 0]>(&[ix], &[])
++        .await
++        .unwrap();
++    assert_eq!(withheld(&f, &f.bob_account).await, 0);
++    let c = config(&f).await;
++    assert_eq!(u64::from(c.withheld_amount), fee3);
++
++    let ix = srf_instruction::withdraw_withheld_tokens_from_mint(
++        &id(),
++        token(&f).get_address(),
++        &f.settler_account,
++    )
++    .unwrap();
++    token(&f)
++        .process_ixs::<[&dyn Signer; 0]>(&[ix], &[])
++        .await
++        .unwrap();
++    assert_eq!(balance(&f, &f.settler_account).await, fee3);
++    let c = config(&f).await;
++    assert_eq!(u64::from(c.withheld_amount), 0);
++}
++
++#[tokio::test]
++async fn bystander_in_a_busy_slot_pays_nothing() {
++    let f = setup().await;
++    // carol and dave hold accounts of their own; carol is funded in an earlier slot
++    let carol = new_account(&f).await;
++    let dave = new_account(&f).await;
++    send(&f, &f.alice_account, &carol, 50_000_000).await;
++    warp(&f, 1).await;
++    // alice walks the mint four times in one slot: her 3rd and 4th pay
++    for i in 0..4u64 {
++        transfer(&f, 100_000_000 + i).await.unwrap();
++    }
++    let paid = withheld(&f, &f.bob_account).await;
++    assert_eq!(paid, ceil_bps(100_000_002, 90) + ceil_bps(100_000_003, 160));
++    // carol, in the same slot, sends once: global #5, her own #1: free
++    send(&f, &carol, &dave, 1_000_000).await;
++    assert_eq!(withheld(&f, &dave).await, 0, "the bystander paid nothing");
++    let c = config(&f).await;
++    assert_eq!(u64::from(c.count), 5);
++}
++
++#[tokio::test]
++async fn buyers_from_a_busy_vault_pay_on_their_own_count() {
++    let f = setup().await;
++    // alice's account stands in for a pool vault: every buy is a transfer out of it
++    let mut buyers = vec![];
++    for _ in 0..20 {
++        buyers.push(new_account(&f).await);
++    }
++    // three buyers in one slot: the vault is on its third reference, each buyer on their
++    // first, so nobody pays the fast fee
++    warp(&f, 1).await;
++    for (i, buyer) in buyers.iter().take(3).enumerate() {
++        send(&f, &f.alice_account, buyer, 10_000_000 + i as u64).await;
++        assert_eq!(withheld(&f, buyer).await, 0);
++    }
++    // seventeen more over the window: the vault goes past sixteen, no buyer does
++    for (i, buyer) in buyers.iter().skip(3).enumerate() {
++        warp(&f, 3).await;
++        send(&f, &f.alice_account, buyer, 10_000_000 + i as u64).await;
++        assert_eq!(
++            withheld(&f, buyer).await,
++            0,
++            "a buyer paid the vault's count"
++        );
++    }
++    assert_eq!(u64::from(counters(&f, &f.alice_account).await.count), 20);
++    assert_eq!(u64::from(counters(&f, &buyers[19]).await.count), 1);
++    // one account that keeps coming back to the vault is priced on its own count
++    let a = 1_000_000;
++    for i in 0..15u64 {
++        warp(&f, 3).await;
++        send(&f, &f.alice_account, &buyers[0], a + i).await;
++    }
++    assert_eq!(withheld(&f, &buyers[0]).await, 0);
++    warp(&f, 3).await;
++    send(&f, &f.alice_account, &buyers[0], a).await;
++    assert_eq!(withheld(&f, &buyers[0]).await, ceil_bps(a, 578));
++}
++
++#[tokio::test]
++async fn dust_cannot_raise_the_receiver_count() {
++    let f = setup().await;
++    let carol = new_account(&f).await;
++    // twenty dust transfers into bob: none of them counts on bob's account
++    for i in 1..=20u64 {
++        warp(&f, 3).await;
++        transfer(&f, MIN_REF - i).await.unwrap();
++    }
++    let bob = counters(&f, &f.bob_account).await;
++    assert_eq!(u64::from(bob.count), 0);
++    assert_eq!(u64::from(bob.slot_count), 0);
++    // bob's own first real transfer is his first reference, and free
++    let ctx = f.context.token_context.as_ref().unwrap();
++    let ix = srf_instruction::transfer_checked_writable_mint(
++        &id(),
++        &f.bob_account,
++        ctx.token.get_address(),
++        &carol,
++        &ctx.bob.pubkey(),
++        &[],
++        5_000,
++        ctx.decimals,
++    )
++    .unwrap();
++    ctx.token.process_ixs(&[ix], &[&ctx.bob]).await.unwrap();
++    assert_eq!(withheld(&f, &carol).await, 0);
++    assert_eq!(u64::from(counters(&f, &f.bob_account).await.count), 1);
++}
++
++#[tokio::test]
++async fn fail_initialize_destination_with_a_lockup_custodian() {
++    // a custodian can lift the lockup, so a destination that has one is refused
++    let mut context = TestContext::new().await;
++    let withdrawer = Keypair::new();
++    let fee_destination = plant_stake_account_with_custodian(
++        &context,
++        &withdrawer.pubkey(),
++        LOCKUP_EPOCH,
++        &Pubkey::new_unique(),
++    )
++    .await;
++    let err = context
++        .init_token_with_mint(vec![
++            ExtensionInitializationParams::SlotReferenceFeeConfig {
++                authority: None,
++                fee_destination,
++                settler: Pubkey::new_unique(),
++                floor_basis_points: FLOOR_BPS,
++                cap_basis_points: CAP_BPS,
++                free_references: FREE_REFS,
++                slow_floor_basis_points: SLOW_FLOOR_BPS,
++                slow_cap_basis_points: SLOW_CAP_BPS,
++                slow_free_references: SLOW_FREE_REFS,
++                slow_window_slots: SLOW_WINDOW,
++                stake_withdrawer: withdrawer.pubkey(),
++                stake_lockup_epoch: LOCKUP_EPOCH,
++                min_reference_amount: MIN_REF,
++            },
++        ])
++        .await
++        .unwrap_err();
++    assert_eq!(
++        err,
++        custom_at(1, TokenError::SlotReferenceFeeDestinationNotStake)
++    );
++}
++
++#[tokio::test]
++async fn slow_ratchet_follows_the_account_across_slots() {
++    let f = setup().await;
++    let a = 10_000_000; // eighteen of these fit in the supply
++                        // sixteen touches over the week, each in its own slot, are free
++    for i in 0..16u64 {
++        transfer(&f, a + i).await.unwrap();
++        warp(&f, 3).await;
++    }
++    assert_eq!(withheld(&f, &f.bob_account).await, 0);
++    // the seventeenth pays 2 bp * 17² = 578 bp
++    transfer(&f, a).await.unwrap();
++    assert_eq!(withheld(&f, &f.bob_account).await, ceil_bps(a, 578));
++    // the next window: alice starts over
++    warp(&f, SLOW_WINDOW).await;
++    let before = withheld(&f, &f.bob_account).await;
++    transfer(&f, a).await.unwrap();
++    assert_eq!(withheld(&f, &f.bob_account).await, before);
++}
++
++#[tokio::test]
++async fn dust_cannot_raise_the_slot_count() {
++    let f = setup().await;
++    // distinct amounts so the five are five transactions, not one deduplicated one
++    for i in 1..=5u64 {
++        transfer(&f, MIN_REF - i).await.unwrap();
++    }
++    let c = config(&f).await;
++    assert_eq!(u64::from(c.count), 0, "dust never moved the mint's counter");
++    // a real transfer afterwards: global #1, alice's own #1 in the slot, 6th in her window: free
++    transfer(&f, 100_000_000).await.unwrap();
++    assert_eq!(withheld(&f, &f.bob_account).await, 0);
++    let c = config(&f).await;
++    assert_eq!(u64::from(c.count), 1);
++}
++
++#[tokio::test]
++async fn cap_binds_after_enough_references() {
++    let f = setup().await;
++    // 32nd reference at floor 10 bp is 10,240 bp, capped to 100%
++    for i in 0..31u64 {
++        transfer(&f, 1_000 + i).await.unwrap();
++    }
++    let before = withheld(&f, &f.bob_account).await;
++    let bob_before = balance(&f, &f.bob_account).await;
++    transfer(&f, 5_000).await.unwrap();
++    assert_eq!(withheld(&f, &f.bob_account).await - before, 5_000);
++    assert_eq!(balance(&f, &f.bob_account).await, bob_before);
++}
++
++#[tokio::test]
++async fn fail_mint_not_writable() {
++    let f = setup().await;
++    let ctx = f.context.token_context.as_ref().unwrap();
++    // the ordinary client transfer marks the mint read-only
++    let err = ctx
++        .token
++        .transfer(
++            &f.alice_account,
++            &f.bob_account,
++            &ctx.alice.pubkey(),
++            1_000,
++            &[&ctx.alice],
++        )
++        .await
++        .unwrap_err();
++    assert_eq!(err, custom(TokenError::SlotReferenceFeeMintNotWritable));
++}
++
++#[tokio::test]
++async fn fail_withdraw_anywhere_but_the_settler() {
++    let f = setup().await;
++    let ctx = f.context.token_context.as_ref().unwrap();
++    transfer(&f, 100_000_000).await.unwrap();
++    transfer(&f, 100_000_001).await.unwrap();
++    let harvest = srf_instruction::harvest_withheld_tokens_to_mint(
++        &id(),
++        ctx.token.get_address(),
++        &[&f.bob_account],
++    )
++    .unwrap();
++    ctx.token
++        .process_ixs::<[&dyn Signer; 0]>(&[harvest], &[])
++        .await
++        .unwrap();
++
++    // a token account owned by alice is not the settler's
++    let ix = srf_instruction::withdraw_withheld_tokens_from_mint(
++        &id(),
++        ctx.token.get_address(),
++        &f.alice_account,
++    )
++    .unwrap();
++    let err = ctx
++        .token
++        .process_ixs::<[&dyn Signer; 0]>(&[ix], &[])
++        .await
++        .unwrap_err();
++    assert_eq!(err, custom(TokenError::SlotReferenceFeeInvalidSettler));
++}
++
++#[tokio::test]
++async fn fail_close_with_withheld() {
++    let f = setup().await;
++    let ctx = f.context.token_context.as_ref().unwrap();
++    transfer(&f, 100_000_000).await.unwrap();
++    transfer(&f, 100_000_001).await.unwrap();
++    transfer(&f, 100_000_002).await.unwrap(); // alice's third in the slot pays
++                                              // move bob's balance back so only the withheld fees remain
++    let bob_balance = balance(&f, &f.bob_account).await;
++    let ix = srf_instruction::transfer_checked_writable_mint(
++        &id(),
++        &f.bob_account,
++        ctx.token.get_address(),
++        &f.alice_account,
++        &ctx.bob.pubkey(),
++        &[],
++        bob_balance,
++        ctx.decimals,
++    )
++    .unwrap();
++    ctx.token.process_ixs(&[ix], &[&ctx.bob]).await.unwrap();
++    assert_eq!(balance(&f, &f.bob_account).await, 0);
++    assert!(withheld(&f, &f.bob_account).await > 0);
++
++    let err = ctx
++        .token
++        .close_account(
++            &f.bob_account,
++            &ctx.bob.pubkey(),
++            &ctx.bob.pubkey(),
++            &[&ctx.bob],
++        )
++        .await
++        .unwrap_err();
++    assert_eq!(err, custom(TokenError::AccountHasWithheldSlotReferenceFees));
++}
++
++#[tokio::test]
++async fn set_destination_and_authority() {
++    let f = setup().await;
++    let ctx = f.context.token_context.as_ref().unwrap();
++    let mint = ctx.token.get_address();
++
++    // the wrong signer cannot set
++    let ix =
++        srf_instruction::set(&id(), mint, &ctx.alice.pubkey(), &[], &f.fee_destination).unwrap();
++    let err = ctx
++        .token
++        .process_ixs(&[ix], &[&ctx.alice])
++        .await
++        .unwrap_err();
++    assert_eq!(err, custom(TokenError::OwnerMismatch));
++
++    // the authority cannot move the destination to a stake account with a shorter lockup
++    let short = plant_stake_account(&f.context, &f.stake_withdrawer.pubkey(), 1).await;
++    let ix = srf_instruction::set(&id(), mint, &f.authority.pubkey(), &[], &short).unwrap();
++    let err = ctx
++        .token
++        .process_ixs(&[ix], &[&f.authority])
++        .await
++        .unwrap_err();
++    assert_eq!(err, custom(TokenError::SlotReferenceFeeDestinationNotStake));
++
++    // the authority can, to a qualifying one, and the schedule does not move
++    let longer =
++        plant_stake_account(&f.context, &f.stake_withdrawer.pubkey(), LOCKUP_EPOCH + 1).await;
++    let ix = srf_instruction::set(&id(), mint, &f.authority.pubkey(), &[], &longer).unwrap();
++    ctx.token.process_ixs(&[ix], &[&f.authority]).await.unwrap();
++    let c = config(&f).await;
++    assert_eq!(c.fee_destination, longer);
++    assert_eq!(u16::from(c.floor_basis_points), FLOOR_BPS);
++    assert_eq!(u16::from(c.cap_basis_points), CAP_BPS);
++    assert_eq!(u16::from(c.free_references), FREE_REFS);
++    assert_eq!(c.settler, f.settler.pubkey());
++
++    // revoke the authority; the destination is now fixed too
++    ctx.token
++        .set_authority(
++            mint,
++            &f.authority.pubkey(),
++            None,
++            AuthorityType::SlotReferenceFee,
++            &[&f.authority],
++        )
++        .await
++        .unwrap();
++    let c = config(&f).await;
++    assert_eq!(Option::<Pubkey>::from(c.authority), None);
++    let ix = srf_instruction::set(&id(), mint, &f.authority.pubkey(), &[], &longer).unwrap();
++    let err = ctx
++        .token
++        .process_ixs(&[ix], &[&f.authority])
++        .await
++        .unwrap_err();
++    assert_eq!(err, custom(TokenError::NoAuthorityExists));
++}
+diff --git a/interface/src/error.rs b/interface/src/error.rs
+index 3b0a5b781..297285b96 100644
+--- a/interface/src/error.rs
++++ b/interface/src/error.rs
+@@ -268,6 +268,23 @@ pub enum TokenError {
+     /// Pending supply is not zero
+     #[error("Key rotation attempted while pending balance is not zero")]
+     PendingBalanceNonZero,
++
++    // 70
++    /// The mint carries a slot reference fee and must be writable in transfers
++    #[error("Mint with a slot reference fee must be writable in transfers")]
++    SlotReferenceFeeMintNotWritable,
++    /// An account can only be closed if its withheld slot reference fees are zero
++    #[error("An account can only be closed if its withheld slot reference fees are zero")]
++    AccountHasWithheldSlotReferenceFees,
++    /// Slot reference fee schedule exceeds the maximum
++    #[error("Slot reference fee schedule exceeds the maximum")]
++    SlotReferenceFeeExceedsMaximum,
++    /// Withheld slot reference fees may only go to the settler's token account
++    #[error("Withheld slot reference fees may only go to a token account owned by the settler")]
++    SlotReferenceFeeInvalidSettler,
++    /// Slot reference fee destination is not a stake account
++    #[error("Slot reference fee destination must be a stake account with the required withdraw authority and lockup")]
++    SlotReferenceFeeDestinationNotStake,
+ }
+ impl From<TokenError> for ProgramError {
+     fn from(e: TokenError) -> Self {
+@@ -465,6 +482,21 @@ impl ToStr for TokenError {
+             TokenError::PendingBalanceNonZero => {
+                 "Key rotation attempted while pending balance is not zero"
+             }
++            TokenError::SlotReferenceFeeMintNotWritable => {
++                "Mint with a slot reference fee must be writable in transfers"
++            }
++            TokenError::AccountHasWithheldSlotReferenceFees => {
++                "An account can only be closed if its withheld slot reference fees are zero"
++            }
++            TokenError::SlotReferenceFeeExceedsMaximum => {
++                "Slot reference fee schedule exceeds the maximum"
++            }
++            TokenError::SlotReferenceFeeInvalidSettler => {
++                "Withheld slot reference fees may only go to a token account owned by the settler"
++            }
++            TokenError::SlotReferenceFeeDestinationNotStake => {
++                "Slot reference fee destination must be a stake account with the required withdraw authority and lockup"
++            }
+         }
+     }
+ }
+diff --git a/interface/src/extension/mod.rs b/interface/src/extension/mod.rs
+index e2297188d..c033a57ce 100644
+--- a/interface/src/extension/mod.rs
++++ b/interface/src/extension/mod.rs
+@@ -26,6 +26,7 @@ use {
+             permanent_delegate::PermanentDelegate,
+             permissioned_burn::PermissionedBurnConfig,
+             scaled_ui_amount::ScaledUiAmountConfig,
++            slot_reference_fee::{SlotReferenceFeeAmount, SlotReferenceFeeConfig},
+             transfer_fee::{TransferFeeAmount, TransferFeeConfig},
+             transfer_hook::{TransferHook, TransferHookAccount},
+         },
+@@ -82,6 +83,8 @@ pub mod permanent_delegate;
+ pub mod permissioned_burn;
+ /// Scaled UI Amount extension
+ pub mod scaled_ui_amount;
++/// Slot reference fee extension
++pub mod slot_reference_fee;
+ /// Token-group extension
+ pub mod token_group;
+ /// Token-metadata extension
+@@ -791,6 +794,9 @@ pub trait BaseStateWithExtensionsMut<S: BaseState>: BaseStateWithExtensions<S> {
+             ExtensionType::PausableAccount => {
+                 self.init_extension::<PausableAccount>(true).map(|_| ())
+             }
++            ExtensionType::SlotReferenceFeeAmount => self
++                .init_extension::<SlotReferenceFeeAmount>(true)
++                .map(|_| ()),
+             #[cfg(test)]
+             ExtensionType::AccountPaddingTest => {
+                 self.init_extension::<AccountPaddingTest>(true).map(|_| ())
+@@ -1139,6 +1145,10 @@ pub enum ExtensionType {
+     PausableAccount,
+     /// Tokens burning requires approval from authority.
+     PermissionedBurn,
++    /// Per-slot reference counter and escalating fee schedule
++    SlotReferenceFeeConfig,
++    /// Includes withheld slot reference fees
++    SlotReferenceFeeAmount,
+ 
+     /// Test variable-length mint extension
+     #[cfg(test)]
+@@ -1221,6 +1231,8 @@ impl ExtensionType {
+             ExtensionType::Pausable => size_of::<PausableConfig>(),
+             ExtensionType::PausableAccount => size_of::<PausableAccount>(),
+             ExtensionType::PermissionedBurn => size_of::<PermissionedBurnConfig>(),
++            ExtensionType::SlotReferenceFeeConfig => size_of::<SlotReferenceFeeConfig>(),
++            ExtensionType::SlotReferenceFeeAmount => size_of::<SlotReferenceFeeAmount>(),
+             #[cfg(test)]
+             ExtensionType::AccountPaddingTest => size_of::<AccountPaddingTest>(),
+             #[cfg(test)]
+@@ -1272,7 +1284,8 @@ impl ExtensionType {
+             | ExtensionType::TokenGroupMember
+             | ExtensionType::ScaledUiAmount
+             | ExtensionType::Pausable
+-            | ExtensionType::PermissionedBurn => AccountType::Mint,
++            | ExtensionType::PermissionedBurn
++            | ExtensionType::SlotReferenceFeeConfig => AccountType::Mint,
+             ExtensionType::ImmutableOwner
+             | ExtensionType::TransferFeeAmount
+             | ExtensionType::ConfidentialTransferAccount
+@@ -1281,7 +1294,8 @@ impl ExtensionType {
+             | ExtensionType::TransferHookAccount
+             | ExtensionType::CpiGuard
+             | ExtensionType::ConfidentialTransferFeeAmount
+-            | ExtensionType::PausableAccount => AccountType::Account,
++            | ExtensionType::PausableAccount
++            | ExtensionType::SlotReferenceFeeAmount => AccountType::Account,
+             #[cfg(test)]
+             ExtensionType::VariableLenMintTest => AccountType::Mint,
+             #[cfg(test)]
+@@ -1302,6 +1316,7 @@ impl ExtensionType {
+             ],
+             ExtensionType::TransferHook => &[ExtensionType::TransferHookAccount],
+             ExtensionType::Pausable => &[ExtensionType::PausableAccount],
++            ExtensionType::SlotReferenceFeeConfig => &[ExtensionType::SlotReferenceFeeAmount],
+             #[cfg(test)]
+             ExtensionType::MintPaddingTest => &[ExtensionType::AccountPaddingTest],
+             _ => &[],
+@@ -1333,6 +1348,7 @@ impl ExtensionType {
+         let mut interest_bearing = false;
+         let mut scaled_ui_amount = false;
+         let mut non_transferable = false;
++        let mut slot_reference_fee = false;
+ 
+         for extension_type in mint_extension_types {
+             match extension_type {
+@@ -1345,6 +1361,7 @@ impl ExtensionType {
+                 ExtensionType::InterestBearingConfig => interest_bearing = true,
+                 ExtensionType::ScaledUiAmount => scaled_ui_amount = true,
+                 ExtensionType::NonTransferable => non_transferable = true,
++                ExtensionType::SlotReferenceFeeConfig => slot_reference_fee = true,
+                 _ => (),
+             }
+         }
+@@ -1366,6 +1383,11 @@ impl ExtensionType {
+             return Err(TokenError::InvalidExtensionCombination);
+         }
+ 
++        // the slot reference fee needs to see amounts; confidential transfers hide them
++        if slot_reference_fee && confidential_transfer_mint {
++            return Err(TokenError::InvalidExtensionCombination);
++        }
++
+         if non_transferable && confidential_transfer_mint && !confidential_mint_burn {
+             return Err(TokenError::InvalidExtensionCombination);
+         }
+diff --git a/interface/src/extension/slot_reference_fee/instruction.rs b/interface/src/extension/slot_reference_fee/instruction.rs
+new file mode 100644
+index 000000000..e76e99f23
+--- /dev/null
++++ b/interface/src/extension/slot_reference_fee/instruction.rs
+@@ -0,0 +1,255 @@
++#[cfg(feature = "serde")]
++use serde::{Deserialize, Serialize};
++use {
++    crate::{
++        check_program_account,
++        instruction::{encode_instruction, transfer_checked, TokenInstruction},
++    },
++    alloc::vec,
++    bytemuck::{Pod, Zeroable},
++    num_enum::{IntoPrimitive, TryFromPrimitive},
++    solana_address::Address,
++    solana_instruction::{AccountMeta, Instruction},
++    solana_nullable::MaybeNull,
++    solana_program_error::ProgramError,
++    solana_zero_copy::unaligned::{U16, U64},
++};
++
++/// Slot reference fee extension instructions
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
++#[derive(Clone, Copy, Debug, PartialEq, IntoPrimitive, TryFromPrimitive)]
++#[repr(u8)]
++pub enum SlotReferenceFeeInstruction {
++    /// Initialize the slot reference fee on a new mint.
++    ///
++    /// Fails if the mint has already been initialized, so must be called before
++    /// `InitializeMint`.
++    ///
++    /// Accounts expected by this instruction:
++    ///
++    ///   0. `[writable]` The mint to initialize.
++    ///   1. `[]` The fee destination: an account owned by the stake program.
++    ///
++    /// Data expected by this instruction:
++    ///   `crate::extension::slot_reference_fee::instruction::InitializeInstructionData`
++    Initialize,
++    /// Move the fee destination to another stake account carrying the same
++    /// withdraw authority and at least the lockup fixed at initialization. Only
++    /// supported while the mint's slot reference fee authority is set. The
++    /// schedule cannot be changed.
++    ///
++    /// Accounts expected by this instruction:
++    ///
++    ///   * Single authority
++    ///   0. `[writable]` The mint.
++    ///   1. `[]` The new fee destination: an account owned by the stake program.
++    ///   2. `[signer]` The mint's slot reference fee authority.
++    ///
++    ///   * Multisignature authority
++    ///   0. `[writable]` The mint.
++    ///   1. `[]` The new fee destination: an account owned by the stake program.
++    ///   2. `[]` The mint's multisignature authority.
++    ///   3. `..3+M` `[signer]` M signer accounts.
++    ///
++    Set,
++    /// Permissionless instruction to move all withheld slot reference fees from
++    /// token accounts to the mint. Succeeds for frozen accounts. Accounts
++    /// without the `SlotReferenceFeeAmount` extension are skipped.
++    ///
++    /// Accounts expected by this instruction:
++    ///
++    ///   0. `[writable]` The mint.
++    ///   1. `..1+N` `[writable]` The token accounts to harvest from.
++    HarvestWithheldTokensToMint,
++    /// Permissionless instruction to move the fees harvested to the mint to the
++    /// settler's token account. The settler (a program of the issuer's choosing,
++    /// fixed at initialization) sells them for SOL and stakes all of it, the
++    /// issuer's share into the mint's `fee_destination`. Nothing is burned, and
++    /// the token program never pays anything to a wallet.
++    ///
++    /// Accounts expected by this instruction:
++    ///
++    ///   0. `[writable]` The mint.
++    ///   1. `[writable]` A token account of this mint owned by the configured
++    ///      `settler`.
++    WithdrawWithheldTokensFromMint,
++}
++
++/// Data expected by `SlotReferenceFeeInstruction::Initialize`
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
++#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
++#[repr(C)]
++pub struct InitializeInstructionData {
++    /// Optional authority that may move the fee destination
++    pub authority: MaybeNull<Address>,
++    /// Fast ratchet: fee for the n-th reference in a slot is `floor * n * n` basis points
++    pub floor_basis_points: U16,
++    /// Fast ratchet cap in basis points
++    pub cap_basis_points: U16,
++    /// Fast ratchet: references per slot with no fee
++    pub free_references: U16,
++    /// Slow ratchet: fee for an actor's m-th reference in a window is `slow_floor * m * m`
++    pub slow_floor_basis_points: U16,
++    /// Slow ratchet cap in basis points
++    pub slow_cap_basis_points: U16,
++    /// Slow ratchet: references per window per actor with no fee
++    pub slow_free_references: U16,
++    /// Slow ratchet window, in slots
++    pub slow_window_slots: U64,
++    /// Authority of the token account that withdrawals of withheld fees go to
++    pub settler: Address,
++    /// Withdraw authority the fee destination must carry
++    pub stake_withdrawer: Address,
++    /// Earliest lockup epoch the fee destination may carry
++    pub stake_lockup_epoch: U64,
++    /// Transfers below this many tokens do not count on the fast ratchet
++    pub min_reference_amount: U64,
++}
++
++/// Create an `Initialize` instruction
++#[allow(clippy::too_many_arguments)]
++pub fn initialize(
++    token_program_id: &Address,
++    mint: &Address,
++    authority: Option<&Address>,
++    fee_destination: &Address,
++    settler: &Address,
++    floor_basis_points: u16,
++    cap_basis_points: u16,
++    free_references: u16,
++    slow_floor_basis_points: u16,
++    slow_cap_basis_points: u16,
++    slow_free_references: u16,
++    slow_window_slots: u64,
++    stake_withdrawer: &Address,
++    stake_lockup_epoch: u64,
++    min_reference_amount: u64,
++) -> Result<Instruction, ProgramError> {
++    check_program_account(token_program_id)?;
++    let accounts = vec![
++        AccountMeta::new(*mint, false),
++        AccountMeta::new_readonly(*fee_destination, false),
++    ];
++    Ok(encode_instruction(
++        token_program_id,
++        accounts,
++        TokenInstruction::SlotReferenceFeeExtension,
++        SlotReferenceFeeInstruction::Initialize,
++        &InitializeInstructionData {
++            authority: authority
++                .copied()
++                .try_into()
++                .map_err(|_| ProgramError::InvalidArgument)?,
++            floor_basis_points: floor_basis_points.into(),
++            cap_basis_points: cap_basis_points.into(),
++            free_references: free_references.into(),
++            slow_floor_basis_points: slow_floor_basis_points.into(),
++            slow_cap_basis_points: slow_cap_basis_points.into(),
++            slow_free_references: slow_free_references.into(),
++            slow_window_slots: slow_window_slots.into(),
++            settler: *settler,
++            stake_withdrawer: *stake_withdrawer,
++            stake_lockup_epoch: stake_lockup_epoch.into(),
++            min_reference_amount: min_reference_amount.into(),
++        },
++    ))
++}
++
++/// Create a `Set` instruction
++pub fn set(
++    token_program_id: &Address,
++    mint: &Address,
++    authority: &Address,
++    signers: &[&Address],
++    fee_destination: &Address,
++) -> Result<Instruction, ProgramError> {
++    check_program_account(token_program_id)?;
++    let mut accounts = vec![
++        AccountMeta::new(*mint, false),
++        AccountMeta::new_readonly(*fee_destination, false),
++        AccountMeta::new_readonly(*authority, signers.is_empty()),
++    ];
++    for signer_pubkey in signers.iter() {
++        accounts.push(AccountMeta::new_readonly(**signer_pubkey, true));
++    }
++    Ok(encode_instruction(
++        token_program_id,
++        accounts,
++        TokenInstruction::SlotReferenceFeeExtension,
++        SlotReferenceFeeInstruction::Set,
++        &(),
++    ))
++}
++
++/// Create a `HarvestWithheldTokensToMint` instruction
++pub fn harvest_withheld_tokens_to_mint(
++    token_program_id: &Address,
++    mint: &Address,
++    sources: &[&Address],
++) -> Result<Instruction, ProgramError> {
++    check_program_account(token_program_id)?;
++    let mut accounts = vec![AccountMeta::new(*mint, false)];
++    for source in sources.iter() {
++        accounts.push(AccountMeta::new(**source, false));
++    }
++    Ok(encode_instruction(
++        token_program_id,
++        accounts,
++        TokenInstruction::SlotReferenceFeeExtension,
++        SlotReferenceFeeInstruction::HarvestWithheldTokensToMint,
++        &(),
++    ))
++}
++
++/// Create a `WithdrawWithheldTokensFromMint` instruction
++pub fn withdraw_withheld_tokens_from_mint(
++    token_program_id: &Address,
++    mint: &Address,
++    settler_token_account: &Address,
++) -> Result<Instruction, ProgramError> {
++    check_program_account(token_program_id)?;
++    let accounts = vec![
++        AccountMeta::new(*mint, false),
++        AccountMeta::new(*settler_token_account, false),
++    ];
++    Ok(encode_instruction(
++        token_program_id,
++        accounts,
++        TokenInstruction::SlotReferenceFeeExtension,
++        SlotReferenceFeeInstruction::WithdrawWithheldTokensFromMint,
++        &(),
++    ))
++}
++
++/// Create a `TransferChecked` instruction with the mint marked writable, which a
++/// mint carrying this extension requires.
++#[allow(clippy::too_many_arguments)]
++pub fn transfer_checked_writable_mint(
++    token_program_id: &Address,
++    source: &Address,
++    mint: &Address,
++    destination: &Address,
++    authority: &Address,
++    signers: &[&Address],
++    amount: u64,
++    decimals: u8,
++) -> Result<Instruction, ProgramError> {
++    let mut instruction = transfer_checked(
++        token_program_id,
++        source,
++        mint,
++        destination,
++        authority,
++        signers,
++        amount,
++        decimals,
++    )?;
++    for meta in instruction.accounts.iter_mut() {
++        if meta.pubkey == *mint {
++            meta.is_writable = true;
++        }
++    }
++    Ok(instruction)
++}
+diff --git a/interface/src/extension/slot_reference_fee/mod.rs b/interface/src/extension/slot_reference_fee/mod.rs
+new file mode 100644
+index 000000000..2afbde831
+--- /dev/null
++++ b/interface/src/extension/slot_reference_fee/mod.rs
+@@ -0,0 +1,432 @@
++//! Slot reference fee extension: two reference counters with an escalating
++//! in-kind fee, settled into stake.
++//!
++//! Fast ratchet: the n-th `TransferChecked` of the mint inside one slot,
++//! whoever made it, pays `floor_basis_points * n * n` basis points of the
++//! transferred amount (capped at `cap_basis_points`), with the first
++//! `free_references` in a slot free. Slow ratchet: the m-th reference by the same
++//! actor inside a window of `slow_window_slots` pays
++//! `slow_floor_basis_points * m * m`, with the first `slow_free_references`
++//! free. A transfer pays the larger. The fast counter lives in the mint, so the
++//! mint must be passed as writable to every transfer.
++//!
++//! The actor is whichever side of the transfer has been seen less. A transfer
++//! counts on both token accounts whose balance it changes, the source and the
++//! destination, and is priced on the lower of their two counts. A pool vault
++//! that serves a thousand buyers carries a high count, and each buyer is priced
++//! on their own; an account that keeps trading against the vault is priced on
++//! its own too.
++//!
++//! Fees are withheld on the destination account exactly like the transfer fee
++//! extension, harvested to the mint permissionlessly, and withdrawn
++//! permissionlessly to one place: a token account owned by the `settler`. The
++//! settler sells them for SOL and stakes all of it; nothing is burned. The
++//! issuer's share goes into `fee_destination`, which must be a stake account
++//! carrying the withdraw authority and the lockup that whoever initialized the
++//! mint required, with no custodian who could lift that lockup. The token
++//! program never pays a wallet.
++//!
++//! What this prices is repetition of references to the same mint: pool spam,
++//! price ladders quoted by initializing pools, add and remove of liquidity in
++//! one slot or by one account minutes apart, and bundles that split those legs
++//! across transactions or wallets. A single transfer or a single swap is almost
++//! always free.
++
++use {
++    crate::{
++        error::TokenError,
++        extension::{Extension, ExtensionType},
++    },
++    bytemuck::{Pod, Zeroable},
++    core::{cmp, convert::TryInto},
++    solana_address::Address,
++    solana_nullable::MaybeNull,
++    solana_program_error::ProgramResult,
++    solana_zero_copy::unaligned::{U16, U64},
++};
++#[cfg(feature = "serde")]
++use {
++    serde::{Deserialize, Serialize},
++    serde_with::{As, DisplayFromStr},
++};
++
++/// Instructions for the extension
++pub mod instruction;
++
++/// Fees are in basis points; nothing may exceed 100%.
++pub const MAX_FEE_BASIS_POINTS: u16 = 10_000;
++const ONE_IN_BASIS_POINTS: u128 = MAX_FEE_BASIS_POINTS as u128;
++
++/// Owner every `fee_destination` must have: the stake program. Fees end up as
++/// stake, never in a wallet.
++pub fn stake_program_id() -> Address {
++    solana_sdk_ids::stake::id()
++}
++
++/// What the program reads off a stake account. `StakeStateV2` is a bincode enum:
++/// tag `u32` at 0 (1 = Initialized, 2 = Stake), then `Meta` at 4:
++/// rent_exempt_reserve u64, authorized.staker, authorized.withdrawer,
++/// lockup.unix_timestamp i64, lockup.epoch u64, lockup.custodian.
++pub struct StakeMeta {
++    /// May withdraw once the lockup has passed
++    pub withdrawer: Address,
++    /// Lockup: no withdrawal before this epoch
++    pub lockup_epoch: u64,
++    /// May lift the lockup
++    pub custodian: Address,
++}
++
++impl StakeMeta {
++    /// Bytes an initialized stake account carries before the delegation
++    pub const MIN_LEN: usize = 4 + 8 + 32 + 32 + 8 + 8 + 32;
++
++    /// Parse an initialized or delegated stake account; `None` for anything else.
++    pub fn parse(data: &[u8]) -> Option<Self> {
++        if data.len() < Self::MIN_LEN {
++            return None;
++        }
++        let tag = u32::from_le_bytes(data[0..4].try_into().ok()?);
++        if tag != 1 && tag != 2 {
++            return None;
++        }
++        let key = |o: usize| -> Option<Address> {
++            Some(Address::new_from_array(data[o..o + 32].try_into().ok()?))
++        };
++        Some(Self {
++            withdrawer: key(44)?,
++            lockup_epoch: u64::from_le_bytes(data[84..92].try_into().ok()?),
++            custodian: key(92)?,
++        })
++    }
++}
++
++/// Slot reference fee extension data for mints.
++///
++/// Two ratchets, and a transfer pays the larger:
++///
++/// - fast, global, per slot: the n-th transfer of this mint in a slot, whoever
++///   made it, pays `floor * n * n` basis points after `free_references` free ones;
++/// - slow, per actor, per window of `slow_window_slots`: the actor's m-th
++///   reference in a window pays `slow_floor * m * m` basis points after
++///   `slow_free_references` free ones. A transfer counts on its source and on its
++///   destination, and the actor's ordinal is the lower of the two.
++///
++/// The schedule is fixed at initialization. Fees are withheld in kind, harvested
++/// to the mint, and withdrawn only to the `settler`'s token account. The settler
++/// sells them for SOL and stakes all of it; the issuer's share goes into
++/// `fee_destination`, a stake account carrying the withdraw authority and the
++/// lockup whoever initialized the mint required.
++#[repr(C)]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
++pub struct SlotReferenceFeeConfig {
++    /// Optional authority to move the fee destination to another qualifying
++    /// stake account. It cannot change the schedule. `None` fixes the
++    /// destination too.
++    #[cfg_attr(feature = "serde", serde(with = "As::<Option<DisplayFromStr>>"))]
++    pub authority: MaybeNull<Address>,
++    /// Stake account the issuer's share of every settlement goes into.
++    #[cfg_attr(feature = "serde", serde(with = "As::<DisplayFromStr>"))]
++    pub fee_destination: Address,
++    /// Fast ratchet: fee for the n-th reference in a slot is `floor * n * n` bp.
++    pub floor_basis_points: U16,
++    /// Fast ratchet cap, in basis points (at most 10,000).
++    pub cap_basis_points: U16,
++    /// Fast ratchet: references per slot that carry no fee.
++    pub free_references: U16,
++    /// Slow ratchet: an account's m-th reference in a window pays `slow_floor * m * m` bp.
++    pub slow_floor_basis_points: U16,
++    /// Slow ratchet cap, in basis points.
++    pub slow_cap_basis_points: U16,
++    /// Slow ratchet: references per window per account that carry no fee.
++    pub slow_free_references: U16,
++    /// Slow ratchet window, in slots.
++    pub slow_window_slots: U64,
++    /// Owner of the only token account withdrawals of withheld fees may go to.
++    #[cfg_attr(feature = "serde", serde(with = "As::<DisplayFromStr>"))]
++    pub settler: Address,
++    /// Withdraw authority `fee_destination` must carry, set by whoever initialized.
++    #[cfg_attr(feature = "serde", serde(with = "As::<DisplayFromStr>"))]
++    pub stake_withdrawer: Address,
++    /// Earliest lockup epoch `fee_destination` may carry, set by whoever initialized.
++    pub stake_lockup_epoch: U64,
++    /// Transfers below this many tokens do not count on the fast ratchet and do not
++    /// count on the account that receives them: dust cannot raise anyone else's
++    /// ordinal. They still count on the sender's own slow ratchet.
++    pub min_reference_amount: U64,
++    /// Slot the fast counter belongs to. Reset whenever the clock moves past it.
++    pub slot: U64,
++    /// References to this mint in `slot` so far.
++    pub count: U64,
++    /// Withheld fees harvested to the mint and not yet withdrawn.
++    pub withheld_amount: U64,
++}
++
++impl SlotReferenceFeeConfig {
++    /// Ceiling division, as in the transfer fee extension
++    fn ceil_div(numerator: u128, denominator: u128) -> Option<u128> {
++        numerator
++            .checked_add(denominator)?
++            .checked_sub(1)?
++            .checked_div(denominator)
++    }
++
++    fn schedule(floor: u16, cap: u16, free: u16, n: u64) -> u16 {
++        if n <= u64::from(free) {
++            return 0;
++        }
++        let raw = (floor as u128)
++            .saturating_mul(n as u128)
++            .saturating_mul(n as u128);
++        cmp::min(raw, cmp::min(cap as u128, ONE_IN_BASIS_POINTS)) as u16
++    }
++
++    /// Fast ratchet: fee for the n-th reference to the mint in a slot.
++    pub fn fee_basis_points(&self, n: u64) -> u16 {
++        Self::schedule(
++            u16::from(self.floor_basis_points),
++            u16::from(self.cap_basis_points),
++            u16::from(self.free_references),
++            n,
++        )
++    }
++
++    /// Slow ratchet: fee for an account's m-th reference in a window.
++    pub fn slow_fee_basis_points(&self, m: u64) -> u16 {
++        Self::schedule(
++            u16::from(self.slow_floor_basis_points),
++            u16::from(self.slow_cap_basis_points),
++            u16::from(self.slow_free_references),
++            m,
++        )
++    }
++
++    /// Fee in tokens on `pre_fee_amount` at `basis_points`, rounded up.
++    pub fn calculate_fee_at(&self, pre_fee_amount: u64, basis_points: u16) -> Option<u64> {
++        let basis_points = basis_points as u128;
++        if basis_points == 0 || pre_fee_amount == 0 {
++            return Some(0);
++        }
++        let numerator = (pre_fee_amount as u128).checked_mul(basis_points)?;
++        let fee = Self::ceil_div(numerator, ONE_IN_BASIS_POINTS)?;
++        fee.try_into().ok()
++    }
++
++    /// Whether `amount` is big enough to count on the fast ratchet.
++    pub fn counts_globally(&self, amount: u64) -> bool {
++        amount >= u64::from(self.min_reference_amount)
++    }
++
++    /// Count a reference to the mint in `current_slot` and return its ordinal.
++    pub fn reference(&mut self, current_slot: u64) -> u64 {
++        if u64::from(self.slot) != current_slot {
++            self.slot = current_slot.into();
++            self.count = 0u64.into();
++        }
++        let n = u64::from(self.count).saturating_add(1);
++        self.count = n.into();
++        n
++    }
++}
++
++impl Extension for SlotReferenceFeeConfig {
++    const TYPE: ExtensionType = ExtensionType::SlotReferenceFeeConfig;
++}
++
++/// Slot reference fee extension data for token accounts. Required on every
++/// token account of a mint that carries `SlotReferenceFeeConfig`.
++#[repr(C)]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
++pub struct SlotReferenceFeeAmount {
++    /// Amount withheld during transfers, to be harvested to the mint
++    pub withheld_amount: U64,
++    /// Slow ratchet: the window this account last referenced the mint in
++    pub window: U64,
++    /// Slow ratchet: references by this account in that window
++    pub count: U64,
++    /// Fast gate: the slot this account last referenced the mint in
++    pub slot: U64,
++    /// Fast gate: references by this account in that slot
++    pub slot_count: U64,
++}
++
++/// The fast ratchet bites only an actor already on its third reference in the slot (its
++/// second swap: a swap is two transfers). A bystander's single swap never pays it.
++pub const FAST_OWN_MIN: u64 = 3;
++
++impl SlotReferenceFeeAmount {
++    /// The ordinal a reference by this account in `current_slot` would have,
++    /// without counting it.
++    pub fn next_in_slot(&self, current_slot: u64) -> u64 {
++        if u64::from(self.slot) != current_slot {
++            1
++        } else {
++            u64::from(self.slot_count).saturating_add(1)
++        }
++    }
++
++    /// Count a reference by this account in `current_slot` and return its ordinal in the slot.
++    pub fn reference_in_slot(&mut self, current_slot: u64) -> u64 {
++        let c = self.next_in_slot(current_slot);
++        self.slot = current_slot.into();
++        self.slot_count = c.into();
++        c
++    }
++
++    /// The ordinal a reference by this account would have in the window
++    /// `current_slot` falls in, without counting it.
++    pub fn next_in_window(&self, current_slot: u64, window_slots: u64) -> u64 {
++        let window = current_slot / cmp::max(window_slots, 1);
++        if u64::from(self.window) != window {
++            1
++        } else {
++            u64::from(self.count).saturating_add(1)
++        }
++    }
++
++    /// Count a reference by this account in the window `current_slot` falls in
++    /// and return its ordinal within the window.
++    pub fn reference(&mut self, current_slot: u64, window_slots: u64) -> u64 {
++        let m = self.next_in_window(current_slot, window_slots);
++        self.window = (current_slot / cmp::max(window_slots, 1)).into();
++        self.count = m.into();
++        m
++    }
++
++    /// Check if the extension is in a closable state
++    pub fn closable(&self) -> ProgramResult {
++        if self.withheld_amount == 0.into() {
++            Ok(())
++        } else {
++            Err(TokenError::AccountHasWithheldSlotReferenceFees.into())
++        }
++    }
++}
++
++impl Extension for SlotReferenceFeeAmount {
++    const TYPE: ExtensionType = ExtensionType::SlotReferenceFeeAmount;
++}
++
++#[cfg(test)]
++mod test {
++    use super::*;
++
++    fn config(floor: u16, cap: u16, free: u16) -> SlotReferenceFeeConfig {
++        SlotReferenceFeeConfig {
++            authority: None.try_into().unwrap(),
++            fee_destination: Address::new_unique(),
++            floor_basis_points: floor.into(),
++            cap_basis_points: cap.into(),
++            free_references: free.into(),
++            slow_floor_basis_points: 2.into(),
++            slow_cap_basis_points: 1_000.into(),
++            slow_free_references: 1.into(),
++            slow_window_slots: 1_280.into(),
++            settler: Address::new_unique(),
++            stake_withdrawer: Address::new_unique(),
++            stake_lockup_epoch: 0.into(),
++            min_reference_amount: 1_000.into(),
++            slot: 0.into(),
++            count: 0.into(),
++            withheld_amount: 0.into(),
++        }
++    }
++
++    #[test]
++    fn schedule_is_quadratic_with_free_first_and_cap() {
++        let c = config(10, 10_000, 1);
++        assert_eq!(c.fee_basis_points(1), 0);
++        assert_eq!(c.fee_basis_points(2), 40);
++        assert_eq!(c.fee_basis_points(3), 90);
++        assert_eq!(c.fee_basis_points(5), 250);
++        assert_eq!(c.fee_basis_points(10), 1_000);
++        assert_eq!(c.fee_basis_points(31), 9_610);
++        assert_eq!(c.fee_basis_points(32), 10_000);
++        assert_eq!(c.fee_basis_points(1_000_000), 10_000);
++    }
++
++    #[test]
++    fn cap_below_max_holds() {
++        let c = config(10, 500, 0);
++        assert_eq!(c.fee_basis_points(1), 10);
++        assert_eq!(c.fee_basis_points(7), 490);
++        assert_eq!(c.fee_basis_points(8), 500);
++    }
++
++    #[test]
++    fn fee_rounds_up_and_zero_cases() {
++        let c = config(10, 10_000, 1);
++        let fee = |amount: u64, n: u64| c.calculate_fee_at(amount, c.fee_basis_points(n));
++        assert_eq!(fee(1_000_000, 1), Some(0));
++        assert_eq!(fee(0, 2), Some(0));
++        assert_eq!(fee(1_000_000, 2), Some(4_000));
++        assert_eq!(fee(1, 2), Some(1)); // 0.4% of 1, rounded up
++        assert_eq!(fee(1_000_000, 32), Some(1_000_000));
++        assert_eq!(fee(u64::MAX, 32), Some(u64::MAX));
++    }
++
++    #[test]
++    fn counter_resets_on_new_slot() {
++        let mut c = config(10, 10_000, 1);
++        assert_eq!(c.reference(100), 1);
++        assert_eq!(c.reference(100), 2);
++        assert_eq!(c.reference(100), 3);
++        assert_eq!(c.reference(101), 1);
++        assert_eq!(u64::from(c.slot), 101);
++        assert_eq!(c.reference(101), 2);
++    }
++
++    #[test]
++    fn slow_ratchet_and_the_larger_wins() {
++        let c = config(10, 10_000, 2);
++        assert_eq!(c.slow_fee_basis_points(1), 0);
++        assert_eq!(c.slow_fee_basis_points(2), 8);
++        assert_eq!(c.slow_fee_basis_points(3), 18);
++        assert_eq!(c.slow_fee_basis_points(23), 1_000);
++        // third in the slot: fast 90 bp beats slow 18 bp
++        assert_eq!(
++            cmp::max(c.fee_basis_points(3), c.slow_fee_basis_points(3)),
++            90
++        );
++        let mut a = SlotReferenceFeeAmount::default();
++        assert_eq!(a.next_in_window(100, 1_280), 1);
++        assert_eq!(a.reference(100, 1_280), 1);
++        assert_eq!(a.next_in_window(1_000, 1_280), 2);
++        assert_eq!(a.reference(1_000, 1_280), 2);
++        assert_eq!(a.reference(1_280, 1_280), 1);
++        assert_eq!(u64::from(a.window), 1);
++        assert_eq!(a.reference_in_slot(7), 1);
++        assert_eq!(a.next_in_slot(7), 2);
++        assert_eq!(a.reference_in_slot(7), 2);
++        assert_eq!(a.next_in_slot(8), 1);
++        assert_eq!(a.reference_in_slot(8), 1);
++    }
++
++    #[test]
++    fn dust_does_not_count_globally() {
++        let c = config(10, 10_000, 2);
++        assert!(!c.counts_globally(999));
++        assert!(c.counts_globally(1_000));
++    }
++
++    #[test]
++    fn stake_meta_parses_the_bincode_layout() {
++        let mut data = [0u8; 200];
++        data[0..4].copy_from_slice(&1u32.to_le_bytes());
++        let withdrawer = Address::new_unique();
++        data[44..76].copy_from_slice(withdrawer.as_ref());
++        data[84..92].copy_from_slice(&900u64.to_le_bytes());
++        let m = StakeMeta::parse(&data).unwrap();
++        assert_eq!(m.withdrawer, withdrawer);
++        assert_eq!(m.lockup_epoch, 900);
++        data[0..4].copy_from_slice(&0u32.to_le_bytes());
++        assert!(
++            StakeMeta::parse(&data).is_none(),
++            "uninitialized is not a destination"
++        );
++        assert!(StakeMeta::parse(&data[..50]).is_none());
++    }
++}
+diff --git a/interface/src/instruction.rs b/interface/src/instruction.rs
+index 0c80e6d86..43692874b 100644
+--- a/interface/src/instruction.rs
++++ b/interface/src/instruction.rs
+@@ -761,6 +761,13 @@ pub enum TokenInstruction<'a> {
+     },
+     /// Instruction prefix for instructions to the permissioned burn extension
+     PermissionedBurnExtension,
++    /// The common instruction prefix for slot reference fee extension
++    /// instructions.
++    ///
++    /// See `extension::slot_reference_fee::instruction::SlotReferenceFeeInstruction`
++    /// for further details about the extended instructions that share this
++    /// instruction prefix
++    SlotReferenceFeeExtension,
+     // 255
+     /// Executes a batch of instructions. The instructions to be executed are
+     /// specified in sequence on the instruction data. Each instruction
+@@ -979,6 +986,9 @@ impl<'a> TokenInstruction<'a> {
+             &Self::PermissionedBurnExtension => {
+                 buf.push(46);
+             }
++            &Self::SlotReferenceFeeExtension => {
++                buf.push(47);
++            }
+             Self::Batch { data } => {
+                 buf.push(255);
+                 buf.extend_from_slice(data);
+@@ -1145,6 +1155,7 @@ impl<'a> TokenInstruction<'a> {
+                 (Self::UnwrapLamports { amount }, rest)
+             }
+             46 => (Self::PermissionedBurnExtension, rest),
++            47 => (Self::SlotReferenceFeeExtension, rest),
+             255 => (
+                 Self::Batch {
+                     data: rest.to_vec(),
+@@ -1275,6 +1286,8 @@ pub enum AuthorityType {
+     Pause,
+     /// Authority to perform a permissioned token burn
+     PermissionedBurn,
++    /// Authority to update the slot reference fee schedule and destination
++    SlotReferenceFee,
+ }
+ 
+ impl AuthorityType {
+@@ -1298,6 +1311,7 @@ impl AuthorityType {
+             AuthorityType::ScaledUiAmount => 15,
+             AuthorityType::Pause => 16,
+             AuthorityType::PermissionedBurn => 17,
++            AuthorityType::SlotReferenceFee => 18,
+         }
+     }
+ 
+@@ -1322,6 +1336,7 @@ impl AuthorityType {
+             15 => Ok(AuthorityType::ScaledUiAmount),
+             16 => Ok(AuthorityType::Pause),
+             17 => Ok(AuthorityType::PermissionedBurn),
++            18 => Ok(AuthorityType::SlotReferenceFee),
+             _ => Err(TokenError::InvalidInstruction.into()),
+         }
+     }
+diff --git a/program/src/extension/mod.rs b/program/src/extension/mod.rs
+index aadb95847..10a2abc1b 100644
+--- a/program/src/extension/mod.rs
++++ b/program/src/extension/mod.rs
+@@ -34,6 +34,8 @@ pub mod permissioned_burn;
+ pub mod reallocate;
+ /// Scaled UI Amount extension
+ pub mod scaled_ui_amount;
++/// Slot reference fee extension
++pub mod slot_reference_fee;
+ /// Token-group extension
+ pub mod token_group;
+ /// Token-metadata extension
+diff --git a/program/src/extension/slot_reference_fee/instruction.rs b/program/src/extension/slot_reference_fee/instruction.rs
+new file mode 100644
+index 000000000..9d67d079b
+--- /dev/null
++++ b/program/src/extension/slot_reference_fee/instruction.rs
+@@ -0,0 +1 @@
++pub use spl_token_2022_interface::extension::slot_reference_fee::instruction::*;
+diff --git a/program/src/extension/slot_reference_fee/mod.rs b/program/src/extension/slot_reference_fee/mod.rs
+new file mode 100644
+index 000000000..523644aa4
+--- /dev/null
++++ b/program/src/extension/slot_reference_fee/mod.rs
+@@ -0,0 +1,9 @@
++/// Slot reference fee extension instructions
++pub mod instruction;
++
++/// Slot reference fee extension processor
++pub mod processor;
++
++pub use spl_token_2022_interface::extension::slot_reference_fee::{
++    SlotReferenceFeeAmount, SlotReferenceFeeConfig, MAX_FEE_BASIS_POINTS,
++};
+diff --git a/program/src/extension/slot_reference_fee/processor.rs b/program/src/extension/slot_reference_fee/processor.rs
+new file mode 100644
+index 000000000..14c00c1bb
+--- /dev/null
++++ b/program/src/extension/slot_reference_fee/processor.rs
+@@ -0,0 +1,320 @@
++use {
++    crate::processor::Processor,
++    solana_account_info::{next_account_info, AccountInfo},
++    solana_address::Address,
++    solana_clock::Clock,
++    solana_msg::msg,
++    solana_program_error::{ProgramError, ProgramResult},
++    solana_sysvar::Sysvar,
++    spl_token_2022_interface::{
++        check_program_account,
++        error::TokenError,
++        extension::{
++            slot_reference_fee::{
++                instruction::{InitializeInstructionData, SlotReferenceFeeInstruction},
++                stake_program_id, SlotReferenceFeeAmount, SlotReferenceFeeConfig, StakeMeta,
++                FAST_OWN_MIN, MAX_FEE_BASIS_POINTS,
++            },
++            BaseStateWithExtensionsMut, PodStateWithExtensionsMut,
++        },
++        instruction::{decode_instruction_data, decode_instruction_type},
++        pod::{PodAccount, PodMint},
++    },
++};
++
++fn check_schedule(floor: u16, cap: u16) -> ProgramResult {
++    if cap > MAX_FEE_BASIS_POINTS || floor > cap {
++        return Err(TokenError::SlotReferenceFeeExceedsMaximum.into());
++    }
++    Ok(())
++}
++
++/// A fee destination has to be a stake account: owned by the stake program, initialized,
++/// carrying the withdraw authority the initializer named and a lockup at least as long as
++/// the initializer asked for, with no custodian who could lift that lockup early.
++fn check_stake_destination(
++    destination_info: &AccountInfo,
++    withdrawer: &Address,
++    min_lockup_epoch: u64,
++) -> ProgramResult {
++    if *destination_info.owner != stake_program_id() {
++        return Err(TokenError::SlotReferenceFeeDestinationNotStake.into());
++    }
++    let data = destination_info.try_borrow_data()?;
++    let meta = StakeMeta::parse(&data).ok_or(TokenError::SlotReferenceFeeDestinationNotStake)?;
++    if meta.withdrawer != *withdrawer
++        || meta.lockup_epoch < min_lockup_epoch
++        || (min_lockup_epoch > 0 && meta.custodian != Address::default())
++    {
++        return Err(TokenError::SlotReferenceFeeDestinationNotStake.into());
++    }
++    Ok(())
++}
++
++fn process_initialize(accounts: &[AccountInfo], data: &InitializeInstructionData) -> ProgramResult {
++    let account_info_iter = &mut accounts.iter();
++    let mint_account_info = next_account_info(account_info_iter)?;
++    let destination_info = next_account_info(account_info_iter)?;
++    check_program_account(mint_account_info.owner)?;
++
++    check_schedule(
++        u16::from(data.floor_basis_points),
++        u16::from(data.cap_basis_points),
++    )?;
++    check_schedule(
++        u16::from(data.slow_floor_basis_points),
++        u16::from(data.slow_cap_basis_points),
++    )?;
++    if data.settler == Address::default() {
++        return Err(TokenError::SlotReferenceFeeInvalidSettler.into());
++    }
++    check_stake_destination(
++        destination_info,
++        &data.stake_withdrawer,
++        u64::from(data.stake_lockup_epoch),
++    )?;
++
++    let mut mint_data = mint_account_info.data.borrow_mut();
++    let mut mint = PodStateWithExtensionsMut::<PodMint>::unpack_uninitialized(&mut mint_data)?;
++    let extension = mint.init_extension::<SlotReferenceFeeConfig>(true)?;
++    extension.authority = data.authority;
++    extension.fee_destination = *destination_info.key;
++    extension.floor_basis_points = data.floor_basis_points;
++    extension.cap_basis_points = data.cap_basis_points;
++    extension.free_references = data.free_references;
++    extension.slow_floor_basis_points = data.slow_floor_basis_points;
++    extension.slow_cap_basis_points = data.slow_cap_basis_points;
++    extension.slow_free_references = data.slow_free_references;
++    extension.slow_window_slots = data.slow_window_slots;
++    extension.settler = data.settler;
++    extension.stake_withdrawer = data.stake_withdrawer;
++    extension.stake_lockup_epoch = data.stake_lockup_epoch;
++    extension.min_reference_amount = data.min_reference_amount;
++    Ok(())
++}
++
++fn process_set(program_id: &Address, accounts: &[AccountInfo]) -> ProgramResult {
++    let account_info_iter = &mut accounts.iter();
++    let mint_account_info = next_account_info(account_info_iter)?;
++    let destination_info = next_account_info(account_info_iter)?;
++    let authority_info = next_account_info(account_info_iter)?;
++    let authority_info_data_len = authority_info.data_len();
++    check_program_account(mint_account_info.owner)?;
++
++    let mut mint_data = mint_account_info.data.borrow_mut();
++    let mut mint = PodStateWithExtensionsMut::<PodMint>::unpack(&mut mint_data)?;
++    let extension = mint.get_extension_mut::<SlotReferenceFeeConfig>()?;
++    let maybe_authority: Option<Address> = extension.authority.into();
++    let authority = maybe_authority.ok_or(TokenError::NoAuthorityExists)?;
++    Processor::validate_owner(
++        program_id,
++        &authority,
++        authority_info,
++        authority_info_data_len,
++        account_info_iter.as_slice(),
++    )?;
++    // the authority may move the destination, but only to another stake account with the
++    // same withdrawer and at least the lockup the initializer set
++    check_stake_destination(
++        destination_info,
++        &extension.stake_withdrawer,
++        u64::from(extension.stake_lockup_epoch),
++    )?;
++    extension.fee_destination = *destination_info.key;
++    Ok(())
++}
++
++fn harvest_from_account<'b>(
++    mint_key: &'b Address,
++    token_account_info: &'b AccountInfo<'_>,
++) -> Result<u64, TokenError> {
++    let mut token_account_data = token_account_info.data.borrow_mut();
++    let mut token_account =
++        PodStateWithExtensionsMut::<PodAccount>::unpack(&mut token_account_data)
++            .map_err(|_| TokenError::InvalidState)?;
++    if token_account.base.mint != *mint_key {
++        return Err(TokenError::MintMismatch);
++    }
++    check_program_account(token_account_info.owner).map_err(|_| TokenError::InvalidState)?;
++    let extension = token_account
++        .get_extension_mut::<SlotReferenceFeeAmount>()
++        .map_err(|_| TokenError::InvalidState)?;
++    let withheld = u64::from(extension.withheld_amount);
++    extension.withheld_amount = 0.into();
++    Ok(withheld)
++}
++
++fn process_harvest_withheld_tokens_to_mint(accounts: &[AccountInfo]) -> ProgramResult {
++    let account_info_iter = &mut accounts.iter();
++    let mint_account_info = next_account_info(account_info_iter)?;
++    let token_account_infos = account_info_iter.as_slice();
++    check_program_account(mint_account_info.owner)?;
++
++    let mut mint_data = mint_account_info.data.borrow_mut();
++    let mut mint = PodStateWithExtensionsMut::<PodMint>::unpack(&mut mint_data)?;
++    let extension = mint.get_extension_mut::<SlotReferenceFeeConfig>()?;
++
++    for token_account_info in token_account_infos {
++        match harvest_from_account(mint_account_info.key, token_account_info) {
++            Ok(amount) => {
++                extension.withheld_amount = u64::from(extension.withheld_amount)
++                    .checked_add(amount)
++                    .ok_or(TokenError::Overflow)?
++                    .into();
++            }
++            Err(e) => {
++                msg!("Error harvesting from {}: {}", token_account_info.key, e);
++            }
++        }
++    }
++    Ok(())
++}
++
++fn credit(
++    mint_key: &Address,
++    account_info: &AccountInfo,
++    amount: u64,
++    expected_owner: Option<&Address>,
++) -> ProgramResult {
++    check_program_account(account_info.owner)?;
++    let mut data = account_info.data.borrow_mut();
++    let account = PodStateWithExtensionsMut::<PodAccount>::unpack(&mut data)?;
++    if account.base.mint != *mint_key {
++        return Err(TokenError::MintMismatch.into());
++    }
++    if let Some(owner) = expected_owner {
++        if account.base.owner != *owner {
++            return Err(TokenError::SlotReferenceFeeInvalidSettler.into());
++        }
++    }
++    if account.base.is_frozen() {
++        return Err(TokenError::AccountFrozen.into());
++    }
++    account.base.amount = u64::from(account.base.amount)
++        .checked_add(amount)
++        .ok_or(TokenError::Overflow)?
++        .into();
++    Ok(())
++}
++
++fn process_withdraw_withheld_tokens_from_mint(accounts: &[AccountInfo]) -> ProgramResult {
++    let account_info_iter = &mut accounts.iter();
++    let mint_account_info = next_account_info(account_info_iter)?;
++    let settler_account_info = next_account_info(account_info_iter)?;
++    check_program_account(mint_account_info.owner)?;
++
++    let (withheld, settler) = {
++        let mut mint_data = mint_account_info.data.borrow_mut();
++        let mut mint = PodStateWithExtensionsMut::<PodMint>::unpack(&mut mint_data)?;
++        let extension = mint.get_extension_mut::<SlotReferenceFeeConfig>()?;
++        let withheld = u64::from(extension.withheld_amount);
++        extension.withheld_amount = 0.into();
++        (withheld, extension.settler)
++    };
++
++    // only the settler's own token account may receive; it sells for SOL and stakes
++    // all of it, the issuer's share into `fee_destination`
++    credit(
++        mint_account_info.key,
++        settler_account_info,
++        withheld,
++        Some(&settler),
++    )?;
++    Ok(())
++}
++
++/// Called from the transfer path: if the mint carries the extension, register
++/// this transfer as a reference in the current slot and return the fee, in
++/// tokens, on `pre_fee_amount`. The mint must be writable.
++///
++/// The transfer counts on both accounts whose balance it changes and is priced
++/// on the lower of their two ordinals, so a vault that serves many buyers does
++/// not lend them its count.
++pub(crate) fn reference_and_fee(
++    mint_info: &AccountInfo,
++    source_account: &mut PodStateWithExtensionsMut<PodAccount>,
++    destination_account: &mut PodStateWithExtensionsMut<PodAccount>,
++    pre_fee_amount: u64,
++) -> Result<u64, ProgramError> {
++    let mut mint_data = mint_info.try_borrow_mut_data()?;
++    let mut mint = PodStateWithExtensionsMut::<PodMint>::unpack(&mut mint_data)?;
++    let Ok(extension) = mint.get_extension_mut::<SlotReferenceFeeConfig>() else {
++        return Ok(0);
++    };
++    if !mint_info.is_writable {
++        return Err(TokenError::SlotReferenceFeeMintNotWritable.into());
++    }
++    let slot = Clock::get()?.slot;
++    let window = u64::from(extension.slow_window_slots);
++    let source = source_account
++        .get_extension_mut::<SlotReferenceFeeAmount>()
++        .map_err(|_| TokenError::InvalidState)?;
++    let destination = destination_account
++        .get_extension_mut::<SlotReferenceFeeAmount>()
++        .map_err(|_| TokenError::InvalidState)?;
++
++    // Dust does not move the mint's counter and does not count on the account that
++    // receives it, so nobody can raise anyone else's ordinal for the price of dust.
++    let (n, own, m) = if extension.counts_globally(pre_fee_amount) {
++        (
++            extension.reference(slot),
++            core::cmp::min(
++                source.reference_in_slot(slot),
++                destination.reference_in_slot(slot),
++            ),
++            core::cmp::min(
++                source.reference(slot, window),
++                destination.reference(slot, window),
++            ),
++        )
++    } else {
++        (
++            0,
++            0,
++            core::cmp::min(
++                source.reference(slot, window),
++                destination.next_in_window(slot, window),
++            ),
++        )
++    };
++    // fast ratchet: the mint's n-th reference this slot, whoever made it, charged only
++    // to an actor already on its third own reference in the slot
++    let fast = if own >= FAST_OWN_MIN {
++        extension.fee_basis_points(n)
++    } else {
++        0
++    };
++    // slow ratchet: the actor's m-th reference in the current window
++    let bps = core::cmp::max(fast, extension.slow_fee_basis_points(m));
++    extension
++        .calculate_fee_at(pre_fee_amount, bps)
++        .ok_or_else(|| TokenError::Overflow.into())
++}
++
++pub(crate) fn process_instruction(
++    program_id: &Address,
++    accounts: &[AccountInfo],
++    input: &[u8],
++) -> ProgramResult {
++    check_program_account(program_id)?;
++
++    match decode_instruction_type(input)? {
++        SlotReferenceFeeInstruction::Initialize => {
++            msg!("SlotReferenceFeeInstruction::Initialize");
++            let data = decode_instruction_data::<InitializeInstructionData>(input)?;
++            process_initialize(accounts, data)
++        }
++        SlotReferenceFeeInstruction::Set => {
++            msg!("SlotReferenceFeeInstruction::Set");
++            process_set(program_id, accounts)
++        }
++        SlotReferenceFeeInstruction::HarvestWithheldTokensToMint => {
++            msg!("SlotReferenceFeeInstruction::HarvestWithheldTokensToMint");
++            process_harvest_withheld_tokens_to_mint(accounts)
++        }
++        SlotReferenceFeeInstruction::WithdrawWithheldTokensFromMint => {
++            msg!("SlotReferenceFeeInstruction::WithdrawWithheldTokensFromMint");
++            process_withdraw_withheld_tokens_from_mint(accounts)
++        }
++    }
++}
+diff --git a/program/src/pod_instruction.rs b/program/src/pod_instruction.rs
+index f7fa0bc6f..f4b40b87f 100644
+--- a/program/src/pod_instruction.rs
++++ b/program/src/pod_instruction.rs
+@@ -116,6 +116,7 @@ pub(crate) enum PodTokenInstruction {
+     // 45
+     UnwrapLamports,
+     PermissionedBurnExtension,
++    SlotReferenceFeeExtension,
+     // 255
+     Batch = 255,
+ }
+diff --git a/program/src/processor.rs b/program/src/processor.rs
+index ac5192a1a..568c91f26 100644
+--- a/program/src/processor.rs
++++ b/program/src/processor.rs
+@@ -8,7 +8,7 @@ use {
+             default_account_state, group_member_pointer, group_pointer, interest_bearing_mint,
+             memo_transfer::{self, check_previous_sibling_instruction_is_memo},
+             metadata_pointer, pausable, permissioned_burn, reallocate, scaled_ui_amount,
+-            token_group, token_metadata, transfer_fee, transfer_hook,
++            slot_reference_fee, token_group, token_metadata, transfer_fee, transfer_hook,
+         },
+         pod_instruction::{
+             decode_instruction_data_with_coption_pubkey, decode_instruction_data_with_coption_u64,
+@@ -55,6 +55,7 @@ use {
+             permanent_delegate::{get_permanent_delegate, PermanentDelegate},
+             permissioned_burn::PermissionedBurnConfig,
+             scaled_ui_amount::ScaledUiAmountConfig,
++            slot_reference_fee::{SlotReferenceFeeAmount, SlotReferenceFeeConfig},
+             transfer_fee::{TransferFeeAmount, TransferFeeConfig},
+             transfer_hook::{TransferHook, TransferHookAccount},
+             BaseStateWithExtensions, BaseStateWithExtensionsMut, ExtensionType,
+@@ -431,6 +432,15 @@ impl Processor {
+                     return Err(TokenError::MintRequiredForTransfer.into());
+                 }
+ 
++                // Slot reference fee extension exists on the account, but no mint
++                // was provided to count the reference, abort
++                if source_account
++                    .get_extension::<SlotReferenceFeeAmount>()
++                    .is_ok()
++                {
++                    return Err(TokenError::MintRequiredForTransfer.into());
++                }
++
+                 // Pausable extension exists on the account, but no mint
+                 // was provided to see if it's paused, abort
+                 if source_account.get_extension::<PausableAccount>().is_ok() {
+@@ -537,12 +547,29 @@ impl Processor {
+             confidential_transfer_state.non_confidential_transfer_allowed()?
+         }
+ 
++        // Register this transfer as a reference to the mint in the current slot
++        // and take the escalating slot reference fee on what is left after the
++        // transfer fee. No-op for mints without the extension.
++        let slot_reference_fee = if let Some((mint_info, _)) = expected_mint_info {
++            slot_reference_fee::processor::reference_and_fee(
++                mint_info,
++                &mut source_account,
++                &mut destination_account,
++                amount
++                    .checked_sub(calculated_fee)
++                    .ok_or(TokenError::Overflow)?,
++            )?
++        } else {
++            0
++        };
++
+         source_account.base.amount = source_amount
+             .checked_sub(amount)
+             .ok_or(TokenError::Overflow)?
+             .into();
+         let credited_amount = amount
+             .checked_sub(calculated_fee)
++            .and_then(|amount| amount.checked_sub(slot_reference_fee))
+             .ok_or(TokenError::Overflow)?;
+         destination_account.base.amount = u64::from(destination_account.base.amount)
+             .checked_add(credited_amount)
+@@ -561,6 +588,19 @@ impl Processor {
+                 return Err(TokenError::InvalidState.into());
+             }
+         }
++        if slot_reference_fee > 0 {
++            if let Ok(extension) = destination_account.get_extension_mut::<SlotReferenceFeeAmount>()
++            {
++                let new_withheld_amount = u64::from(extension.withheld_amount)
++                    .checked_add(slot_reference_fee)
++                    .ok_or(TokenError::Overflow)?;
++                extension.withheld_amount = new_withheld_amount.into();
++            } else {
++                // Same reasoning as above: a mint with the extension requires the
++                // account extension on every token account.
++                return Err(TokenError::InvalidState.into());
++            }
++        }
+ 
+         if source_account.base.is_native() {
+             let source_starting_lamports = source_account_info.lamports();
+@@ -1013,6 +1053,19 @@ impl Processor {
+                     )?;
+                     extension.authority = new_authority.try_into()?;
+                 }
++                AuthorityType::SlotReferenceFee => {
++                    let extension = mint.get_extension_mut::<SlotReferenceFeeConfig>()?;
++                    let maybe_authority: Option<Address> = extension.authority.into();
++                    let authority = maybe_authority.ok_or(TokenError::AuthorityTypeNotSupported)?;
++                    Self::validate_owner(
++                        program_id,
++                        &authority,
++                        authority_info,
++                        authority_info_data_len,
++                        account_info_iter.as_slice(),
++                    )?;
++                    extension.authority = new_authority.try_into()?;
++                }
+                 _ => {
+                     return Err(TokenError::AuthorityTypeNotSupported.into());
+                 }
+@@ -1360,6 +1413,12 @@ impl Processor {
+             if let Ok(transfer_fee_state) = source_account.get_extension::<TransferFeeAmount>() {
+                 transfer_fee_state.closable()?
+             }
++
++            if let Ok(slot_reference_fee_state) =
++                source_account.get_extension::<SlotReferenceFeeAmount>()
++            {
++                slot_reference_fee_state.closable()?
++            }
+         } else if let Ok(mint) = PodStateWithExtensions::<PodMint>::unpack(&source_account_data) {
+             let extension = mint.get_extension::<MintCloseAuthority>()?;
+             let maybe_authority: Option<Address> = extension.close_authority.into();
+@@ -2111,6 +2170,13 @@ impl Processor {
+                 PodTokenInstruction::TransferFeeExtension => {
+                     transfer_fee::processor::process_instruction(program_id, accounts, &input[1..])
+                 }
++                PodTokenInstruction::SlotReferenceFeeExtension => {
++                    slot_reference_fee::processor::process_instruction(
++                        program_id,
++                        accounts,
++                        &input[1..],
++                    )
++                }
+                 PodTokenInstruction::ConfidentialTransferExtension => {
+                     confidential_transfer::processor::process_instruction(
+                         program_id,

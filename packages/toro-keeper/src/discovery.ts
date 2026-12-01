@@ -1,0 +1,785 @@
+import bs58 from 'bs58'
+import { Connection, PublicKey } from '@solana/web3.js'
+import {
+  ACCOUNT_DISCRIM,
+  DEFAULT_MAX_ORACLE_AGE_SECS,
+  MAX_PYTH_CONF_BPS,
+  MAX_PYTH_FUTURE_SKEW_SECS,
+  ORCA_WHIRLPOOLS_CONFIG_DISC,
+  ORCA_WHIRLPOOL_PROGRAM_ID,
+  PYTH_PRICE_UPDATE_V2_DISC,
+  PYTH_RECEIVER_PROGRAM_ID,
+  TOROSOL_MINT,
+  TORO_PROTOCOL_PROGRAM_ID,
+} from './constants.js'
+
+// =============================================================================
+// Exact Verified On-Chain Account Byte Sizes (Bit-Exact with toro-protocol)
+// =============================================================================
+
+export const PROTOCOL_CONFIG_HEADER_MIN_SIZE = 200
+export const PROTOCOL_CONFIG_SIZE = 1_440
+export const LAUNCHED_LST_HEADER_MIN_SIZE = 432
+export const LAUNCHED_LST_SIZE = 1_616
+export const WRAP_VAULT_SIZE = 1_744
+export const MANAGED_PAIR_SIZE = 1_984
+export const PYTH_PRICE_UPDATE_V2_MIN_SIZE = 101
+export const ORCA_WHIRLPOOL_MIN_SIZE = 245
+export const ORCA_WHIRLPOOLS_CONFIG_MIN_SIZE = 106
+export const TOKEN_ACCOUNT_MIN_SIZE = 72
+
+// =============================================================================
+// Decoded Zero-Copy Account Types
+// =============================================================================
+
+export interface DecodedProtocolConfig {
+  address: PublicKey
+  torosolMint: PublicKey
+  torosolStakePool: PublicKey
+  torosolStakePoolProgram: PublicKey
+  authority: PublicKey
+  launchFeeLamports: bigint
+  totalTorosolBurned: bigint
+  totalSolBurnedToSink: bigint
+  totalLaunches: bigint
+  totalWraps: bigint
+  totalManagedPairs: bigint
+  protocolFeeBps: number
+  crankTipBps: number
+  burnShareBps: number
+  addLiqShareBps: number
+  routerFeeBps: number
+  aggroPreset: number
+  bump: number
+  sinkBump: number
+}
+
+export interface DecodedLaunchedLst {
+  address: PublicKey
+  mint: PublicKey
+  stakePool: PublicKey
+  stakePoolProgram: PublicKey
+  withdrawAuthority: PublicKey
+  reserveStake: PublicKey
+  validatorList: PublicKey
+  managerFeeAccount: PublicKey
+  pairedQuoteMint: PublicKey
+  managedPairPda: PublicKey
+  creator: PublicKey
+  totalHarvested: bigint
+  totalBurned: bigint
+  totalLiqRouted: bigint
+  totalTorosolBurned: bigint
+  totalCreatorFees: bigint
+  totalCrankTips: bigint
+  launchSlot: bigint
+  minHarvestThreshold: bigint
+  lastHarvestTs: bigint
+  lastEpochCranked: bigint
+  minCrankCooldownSecs: number
+  transferFeeBps: number
+  creatorHarvestBps: number
+  burnShareBps: number
+  addLiqShareBps: number
+  maxSpotTwapDevBps: number
+  aggroPreset: number
+  decimals: number
+  bump: number
+  hasManagedPair: boolean
+  transferHookEnabled: boolean
+}
+
+export interface DecodedWrapVault {
+  address: PublicKey
+  unwrappedMint: PublicKey
+  unwrappedTokenProgram: PublicKey
+  wrappedMint: PublicKey
+  escrow: PublicKey
+  feeVault: PublicKey
+  protocolFeeTreasury: PublicKey
+  creator: PublicKey
+  creatorFeeAccount: PublicKey
+  managedPair: PublicKey
+  vaultId: bigint
+  maxFee: bigint
+  minInitialWrap: bigint
+  minHarvestThreshold: bigint
+  totalWrappedBurned: bigint
+  totalTorosolBurned: bigint
+  totalProtocolFeesUnwrapped: bigint
+  totalReferralWrapped: bigint
+  totalCreatorHarvested: bigint
+  totalSlotRefFees: bigint
+  totalUnwrapFeesRetained: bigint
+  totalKeeperTipsPaid: bigint
+  auctionStartTs: bigint
+  auctionDurationSecs: bigint
+  auctionStartPriceTorosol: bigint
+  auctionMinTorosolBid: bigint
+  protocolFeeBps: number
+  crankTipBps: number
+  creatorHarvestBps: number
+  burnShareBps: number
+  aggroPreset: number
+  enableTransferHook: boolean
+  unwrappedDecimals: number
+  bump: number
+  wrappedMintBump: number
+  escrowBump: number
+  feeVaultBump: number
+  treasuryBump: number
+  /** Recursive PR #694 Shield Stacking depth (1 = base/LST wrap, 2+ = wrap-of-a-wrap) */
+  wrapDepth: number
+}
+
+export interface DecodedManagedPair {
+  address: PublicKey
+  twapLastTimestamp: bigint
+  twapLastSlot: bigint
+  whirlpoolFeeCurrentBps: number
+  whirlpoolFeeMode: number
+  burnSplitCurrentBps: number
+  minRebalanceSlots: bigint
+  lastRebalanceSlot: bigint
+  rebalanceCount: bigint
+  crankCount: bigint
+  totalAssetBurned: bigint
+  totalTorosolBurned: bigint
+  totalLiqAddedAsset: bigint
+  totalLiqAddedTorosol: bigint
+  pendingAddLiqAsset: bigint
+  pendingAddLiqTorosol: bigint
+  pendingProtocolSinkAsset: bigint
+  pendingSlotRefAsset: bigint
+  pendingSlotRefTorosol: bigint
+  totalCreatorHarvestedAsset: bigint
+  totalCreatorHarvestedTorosol: bigint
+  minHarvestThreshold: bigint
+  minCrankCooldownSecs: bigint
+  lastRebalanceTs: bigint
+  keeperBountyPoolAsset: bigint
+  keeperBountyPoolTorosol: bigint
+  depthAllocatedTotal: bigint
+  widthAllocatedTotal: bigint
+  minExpandSurplus: bigint
+  tickLower: number
+  tickUpper: number
+  lowerWidthTicks: number
+  upperWidthTicks: number
+  hysteresisTicks: number
+  lastFloorTick: number
+  tickSpacingI32: number
+  flags: number
+  tickSpacing: number
+  creatorHarvestBps: number
+  crankTipBps: number
+  protocolFeeBpsFloor: number
+  maxSpotTwapDevBps: number
+  inventoryImbalanceBps: number
+  keeperBountyBps: number
+  bridgeEdgesCount: number
+  assetMint: PublicKey
+  torosolMint: PublicKey
+  backingAccount: PublicKey
+  backingProgram: PublicKey
+  whirlpool: PublicKey
+  whirlpoolsConfig: PublicKey
+  tokenVaultA: PublicKey
+  tokenVaultB: PublicKey
+  position: PublicKey
+  positionMint: PublicKey
+  positionTokenAccount: PublicKey
+  pairAssetAta: PublicKey
+  pairTorosolAta: PublicKey
+  creator: PublicKey
+  creatorFeeAssetAta: PublicKey
+  creatorFeeTorosolAta: PublicKey
+  pairKind: number
+  torosolIsA: boolean
+  assetDecimals: number
+  bump: number
+  solBridgeBump: number
+  graphExpandEnabled: boolean
+}
+
+export interface ParsedPythPriceUpdateV2 {
+  address: PublicKey
+  writeAuthority: PublicKey
+  verificationLevel: number
+  feedId: Uint8Array
+  price: bigint
+  conf: bigint
+  expo: number
+  publishTime: bigint
+}
+
+export interface PythVerificationResult {
+  valid: boolean
+  reason?: string
+  ageSecs: bigint
+  confBps: bigint
+}
+
+export interface DecodedOrcaWhirlpool {
+  address: PublicKey
+  whirlpoolsConfig: PublicKey
+  tickSpacing: number
+  feeRate: number
+  protocolFeeRate: number
+  liquidity: bigint
+  sqrtPrice: bigint
+  tickCurrentIndex: number
+  protocolFeeOwedA: bigint
+  protocolFeeOwedB: bigint
+  tokenMintA: PublicKey
+  tokenVaultA: PublicKey
+  tokenMintB: PublicKey
+  tokenVaultB: PublicKey
+}
+
+export interface DecodedOrcaWhirlpoolsConfig {
+  address: PublicKey
+  feeAuthority: PublicKey
+  collectProtocolFeesAuthority: PublicKey
+  rewardEmissionsSuperAuthority: PublicKey
+  defaultProtocolFeeRate: number
+}
+
+export interface DecodedTokenBalance {
+  address: PublicKey
+  mint: PublicKey
+  owner: PublicKey
+  amount: bigint
+}
+
+export interface DiscoveredProtocolState {
+  programId: PublicKey
+  slot: number
+  epoch: number
+  unixTimestamp: bigint
+  protocolConfig: DecodedProtocolConfig | null
+  launchedLsts: DecodedLaunchedLst[]
+  wrapVaults: DecodedWrapVault[]
+  managedPairs: DecodedManagedPair[]
+  whirlpools: Map<string, DecodedOrcaWhirlpool>
+  whirlpoolsConfigs: Map<string, DecodedOrcaWhirlpoolsConfig>
+  tokenBalances: Map<string, DecodedTokenBalance>
+}
+
+// =============================================================================
+// Low-Level Little-Endian Buffer Helpers
+// =============================================================================
+
+function toBuffer(data: Uint8Array | Buffer): Buffer {
+  return Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+}
+
+export function hasDiscriminator(data: Uint8Array, expected: Uint8Array): boolean {
+  if (data.length < expected.length) return false
+  for (let i = 0; i < expected.length; i += 1) {
+    if (data[i] !== expected[i]) return false
+  }
+  return true
+}
+
+function readPubkey(buf: Buffer, offset: number): PublicKey {
+  return new PublicKey(buf.subarray(offset, offset + 32))
+}
+
+function readU128LE(buf: Buffer, offset: number): bigint {
+  const lo = buf.readBigUInt64LE(offset)
+  const hi = buf.readBigUInt64LE(offset + 8)
+  return lo | (hi << 64n)
+}
+
+// =============================================================================
+// Zero-Copy Account Decoders (Verified Offset-by-Offset Against Rust Source)
+// =============================================================================
+
+export function decodeProtocolConfig(address: PublicKey, raw: Uint8Array): DecodedProtocolConfig {
+  const buf = toBuffer(raw)
+  if (buf.length < PROTOCOL_CONFIG_HEADER_MIN_SIZE || !hasDiscriminator(buf, ACCOUNT_DISCRIM.ProtocolConfig)) {
+    throw new Error(`Invalid ProtocolConfig account ${address.toBase58()} (len=${buf.length})`)
+  }
+  return {
+    address,
+    torosolMint: readPubkey(buf, 8),
+    torosolStakePool: readPubkey(buf, 40),
+    torosolStakePoolProgram: readPubkey(buf, 72),
+    authority: readPubkey(buf, 104),
+    launchFeeLamports: buf.readBigUInt64LE(136),
+    totalTorosolBurned: buf.readBigUInt64LE(144),
+    totalSolBurnedToSink: buf.readBigUInt64LE(152),
+    totalLaunches: buf.readBigUInt64LE(160),
+    totalWraps: buf.readBigUInt64LE(168),
+    totalManagedPairs: buf.readBigUInt64LE(176),
+    protocolFeeBps: buf.readUInt16LE(184),
+    crankTipBps: buf.readUInt16LE(186),
+    burnShareBps: buf.readUInt16LE(188),
+    addLiqShareBps: buf.readUInt16LE(190),
+    routerFeeBps: buf.readUInt16LE(192),
+    aggroPreset: buf.readUInt8(194),
+    bump: buf.readUInt8(195),
+    sinkBump: buf.readUInt8(196),
+  }
+}
+
+export function decodeLaunchedLst(address: PublicKey, raw: Uint8Array): DecodedLaunchedLst {
+  const buf = toBuffer(raw)
+  if (buf.length < LAUNCHED_LST_HEADER_MIN_SIZE || !hasDiscriminator(buf, ACCOUNT_DISCRIM.LaunchedLst)) {
+    throw new Error(`Invalid LaunchedLst account ${address.toBase58()} (len=${buf.length})`)
+  }
+  return {
+    address,
+    mint: readPubkey(buf, 8),
+    stakePool: readPubkey(buf, 40),
+    stakePoolProgram: readPubkey(buf, 72),
+    withdrawAuthority: readPubkey(buf, 104),
+    reserveStake: readPubkey(buf, 136),
+    validatorList: readPubkey(buf, 168),
+    managerFeeAccount: readPubkey(buf, 200),
+    pairedQuoteMint: readPubkey(buf, 232),
+    managedPairPda: readPubkey(buf, 264),
+    creator: readPubkey(buf, 296),
+    totalHarvested: buf.readBigUInt64LE(328),
+    totalBurned: buf.readBigUInt64LE(336),
+    totalLiqRouted: buf.readBigUInt64LE(344),
+    totalTorosolBurned: buf.readBigUInt64LE(352),
+    totalCreatorFees: buf.readBigUInt64LE(360),
+    totalCrankTips: buf.readBigUInt64LE(368),
+    launchSlot: buf.readBigUInt64LE(376),
+    minHarvestThreshold: buf.readBigUInt64LE(384),
+    lastHarvestTs: buf.readBigInt64LE(392),
+    lastEpochCranked: buf.readBigUInt64LE(400),
+    minCrankCooldownSecs: buf.readUInt32LE(408),
+    transferFeeBps: buf.readUInt16LE(412),
+    creatorHarvestBps: buf.readUInt16LE(414),
+    burnShareBps: buf.readUInt16LE(416),
+    addLiqShareBps: buf.readUInt16LE(418),
+    maxSpotTwapDevBps: buf.readUInt16LE(420),
+    aggroPreset: buf.readUInt8(422),
+    decimals: buf.readUInt8(423),
+    bump: buf.readUInt8(424),
+    hasManagedPair: buf.readUInt8(425) !== 0,
+    transferHookEnabled: buf.readUInt8(426) !== 0,
+  }
+}
+
+export function decodeWrapVault(address: PublicKey, raw: Uint8Array): DecodedWrapVault {
+  const buf = toBuffer(raw)
+  if (buf.length < WRAP_VAULT_SIZE || !hasDiscriminator(buf, ACCOUNT_DISCRIM.WrapVault)) {
+    throw new Error(`Invalid WrapVault account ${address.toBase58()} (len=${buf.length})`)
+  }
+  return {
+    address,
+    unwrappedMint: readPubkey(buf, 8),
+    unwrappedTokenProgram: readPubkey(buf, 40),
+    wrappedMint: readPubkey(buf, 72),
+    escrow: readPubkey(buf, 104),
+    feeVault: readPubkey(buf, 136),
+    protocolFeeTreasury: readPubkey(buf, 168),
+    creator: readPubkey(buf, 200),
+    creatorFeeAccount: readPubkey(buf, 232),
+    managedPair: readPubkey(buf, 264),
+    vaultId: buf.readBigUInt64LE(296),
+    maxFee: buf.readBigUInt64LE(304),
+    minInitialWrap: buf.readBigUInt64LE(312),
+    minHarvestThreshold: buf.readBigUInt64LE(320),
+    totalWrappedBurned: buf.readBigUInt64LE(328),
+    totalTorosolBurned: buf.readBigUInt64LE(336),
+    totalProtocolFeesUnwrapped: buf.readBigUInt64LE(344),
+    totalReferralWrapped: buf.readBigUInt64LE(352),
+    totalCreatorHarvested: buf.readBigUInt64LE(360),
+    totalSlotRefFees: buf.readBigUInt64LE(368),
+    totalUnwrapFeesRetained: buf.readBigUInt64LE(376),
+    totalKeeperTipsPaid: buf.readBigUInt64LE(384),
+    auctionStartTs: buf.readBigInt64LE(392),
+    auctionDurationSecs: buf.readBigUInt64LE(400),
+    auctionStartPriceTorosol: buf.readBigUInt64LE(408),
+    auctionMinTorosolBid: buf.readBigUInt64LE(416),
+    protocolFeeBps: buf.readUInt16LE(1720),
+    crankTipBps: buf.readUInt16LE(1722),
+    creatorHarvestBps: buf.readUInt16LE(1724),
+    burnShareBps: buf.readUInt16LE(1726),
+    aggroPreset: buf.readUInt8(1728),
+    enableTransferHook: buf.readUInt8(1729) !== 0,
+    unwrappedDecimals: buf.readUInt8(1730),
+    bump: buf.readUInt8(1731),
+    wrappedMintBump: buf.readUInt8(1732),
+    escrowBump: buf.readUInt8(1733),
+    feeVaultBump: buf.readUInt8(1734),
+    treasuryBump: buf.readUInt8(1735),
+    wrapDepth: buf.readUInt8(1736),
+  }
+}
+
+export function decodeManagedPair(address: PublicKey, raw: Uint8Array): DecodedManagedPair {
+  const buf = toBuffer(raw)
+  if (buf.length < MANAGED_PAIR_SIZE || !hasDiscriminator(buf, ACCOUNT_DISCRIM.ManagedPair)) {
+    throw new Error(`Invalid ManagedPair account ${address.toBase58()} (len=${buf.length})`)
+  }
+  return {
+    address,
+    // PairTwapRing occupies 8..1072 (obs: 8..1032, last_price_x64: 1032..1048, last_timestamp: 1048..1056, last_slot: 1056..1064)
+    twapLastTimestamp: buf.readBigInt64LE(1048),
+    twapLastSlot: buf.readBigUInt64LE(1056),
+    // PairFeeLever whirlpool_fee_lever occupies 1072..1096 (twap_window_secs: 1072..1080, current_bps: 1080..1082, mode: 1094)
+    whirlpoolFeeCurrentBps: buf.readUInt16LE(1080),
+    whirlpoolFeeMode: buf.readUInt8(1094),
+    // PairFeeLever burn_split_lever occupies 1096..1120 (current_bps: 1104..1106)
+    burnSplitCurrentBps: buf.readUInt16LE(1104),
+    // 27 * u64/i64 starting at offset 1200
+    minRebalanceSlots: buf.readBigUInt64LE(1200),
+    lastRebalanceSlot: buf.readBigUInt64LE(1208),
+    rebalanceCount: buf.readBigUInt64LE(1216),
+    crankCount: buf.readBigUInt64LE(1224),
+    totalAssetBurned: buf.readBigUInt64LE(1232),
+    totalTorosolBurned: buf.readBigUInt64LE(1240),
+    totalLiqAddedAsset: buf.readBigUInt64LE(1248),
+    totalLiqAddedTorosol: buf.readBigUInt64LE(1256),
+    pendingAddLiqAsset: buf.readBigUInt64LE(1264),
+    pendingAddLiqTorosol: buf.readBigUInt64LE(1272),
+    pendingProtocolSinkAsset: buf.readBigUInt64LE(1280),
+    pendingSlotRefAsset: buf.readBigUInt64LE(1288),
+    pendingSlotRefTorosol: buf.readBigUInt64LE(1296),
+    totalCreatorHarvestedAsset: buf.readBigUInt64LE(1304),
+    totalCreatorHarvestedTorosol: buf.readBigUInt64LE(1312),
+    minHarvestThreshold: buf.readBigUInt64LE(1352),
+    minCrankCooldownSecs: buf.readBigInt64LE(1360),
+    lastRebalanceTs: buf.readBigInt64LE(1368),
+    keeperBountyPoolAsset: buf.readBigUInt64LE(1376),
+    keeperBountyPoolTorosol: buf.readBigUInt64LE(1384),
+    depthAllocatedTotal: buf.readBigUInt64LE(1392),
+    widthAllocatedTotal: buf.readBigUInt64LE(1400),
+    minExpandSurplus: buf.readBigUInt64LE(1408),
+    // 8 * i32/u32 at 1416..1448
+    tickLower: buf.readInt32LE(1416),
+    tickUpper: buf.readInt32LE(1420),
+    lowerWidthTicks: buf.readInt32LE(1424),
+    upperWidthTicks: buf.readInt32LE(1428),
+    hysteresisTicks: buf.readInt32LE(1432),
+    lastFloorTick: buf.readInt32LE(1436),
+    tickSpacingI32: buf.readInt32LE(1440),
+    flags: buf.readUInt32LE(1444),
+    // 8 * u16 at 1448..1464
+    tickSpacing: buf.readUInt16LE(1448),
+    creatorHarvestBps: buf.readUInt16LE(1450),
+    crankTipBps: buf.readUInt16LE(1452),
+    protocolFeeBpsFloor: buf.readUInt16LE(1454),
+    maxSpotTwapDevBps: buf.readUInt16LE(1456),
+    inventoryImbalanceBps: buf.readUInt16LE(1458),
+    keeperBountyBps: buf.readUInt16LE(1460),
+    bridgeEdgesCount: buf.readUInt16LE(1462),
+    // 16 * 32B addresses at 1464..1976
+    assetMint: readPubkey(buf, 1464),
+    torosolMint: readPubkey(buf, 1496),
+    backingAccount: readPubkey(buf, 1528),
+    backingProgram: readPubkey(buf, 1560),
+    whirlpool: readPubkey(buf, 1592),
+    whirlpoolsConfig: readPubkey(buf, 1624),
+    tokenVaultA: readPubkey(buf, 1656),
+    tokenVaultB: readPubkey(buf, 1688),
+    position: readPubkey(buf, 1720),
+    positionMint: readPubkey(buf, 1752),
+    positionTokenAccount: readPubkey(buf, 1784),
+    pairAssetAta: readPubkey(buf, 1816),
+    pairTorosolAta: readPubkey(buf, 1848),
+    creator: readPubkey(buf, 1880),
+    creatorFeeAssetAta: readPubkey(buf, 1912),
+    creatorFeeTorosolAta: readPubkey(buf, 1944),
+    // 8 * u8 at 1976..1984
+    pairKind: buf.readUInt8(1976),
+    torosolIsA: buf.readUInt8(1977) !== 0,
+    assetDecimals: buf.readUInt8(1978),
+    bump: buf.readUInt8(1979),
+    solBridgeBump: buf.readUInt8(1980),
+    graphExpandEnabled: buf.readUInt8(1981) !== 0,
+  }
+}
+
+// =============================================================================
+// Pyth PriceUpdateV2 Decoder & Freshness/Confidence Validator (Tier 2 Fallback)
+// =============================================================================
+
+export function parsePythPriceUpdateV2(
+  address: PublicKey,
+  raw: Uint8Array,
+  owner?: PublicKey,
+): ParsedPythPriceUpdateV2 {
+  if (owner && !owner.equals(PYTH_RECEIVER_PROGRAM_ID)) {
+    throw new Error(
+      `Pyth PriceUpdateV2 ${address.toBase58()} has invalid owner ${owner.toBase58()} (expected ${PYTH_RECEIVER_PROGRAM_ID.toBase58()})`,
+    )
+  }
+  const buf = toBuffer(raw)
+  if (buf.length < PYTH_PRICE_UPDATE_V2_MIN_SIZE || !hasDiscriminator(buf, PYTH_PRICE_UPDATE_V2_DISC)) {
+    throw new Error(`Invalid Pyth PriceUpdateV2 account ${address.toBase58()} (len=${buf.length})`)
+  }
+  return {
+    address,
+    writeAuthority: readPubkey(buf, 8),
+    verificationLevel: buf.readUInt8(40),
+    feedId: Uint8Array.from(buf.subarray(41, 73)),
+    price: buf.readBigInt64LE(73),
+    conf: buf.readBigUInt64LE(81),
+    expo: buf.readInt32LE(89),
+    publishTime: buf.readBigInt64LE(93),
+  }
+}
+
+export function verifyPythPriceFreshAndTight(
+  parsed: ParsedPythPriceUpdateV2,
+  nowUnixSecs: bigint,
+  maxOracleAgeSecs = BigInt(DEFAULT_MAX_ORACLE_AGE_SECS),
+  maxConfBps = BigInt(MAX_PYTH_CONF_BPS),
+): PythVerificationResult {
+  if (parsed.verificationLevel !== 1) {
+    return { valid: false, reason: 'verification_level_not_full', ageSecs: 0n, confBps: 0n }
+  }
+  if (parsed.price <= 0n) {
+    return { valid: false, reason: 'non_positive_price', ageSecs: 0n, confBps: 0n }
+  }
+  if (parsed.publishTime > nowUnixSecs + BigInt(MAX_PYTH_FUTURE_SKEW_SECS)) {
+    return { valid: false, reason: 'future_publish_time_skew', ageSecs: 0n, confBps: 0n }
+  }
+  const ageSecs = nowUnixSecs >= parsed.publishTime ? nowUnixSecs - parsed.publishTime : 0n
+  if (ageSecs > maxOracleAgeSecs) {
+    return { valid: false, reason: `stale_oracle_age_${ageSecs}s`, ageSecs, confBps: 0n }
+  }
+  const confBps = (parsed.conf * 10_000n) / parsed.price
+  if (confBps > maxConfBps) {
+    return { valid: false, reason: `wide_confidence_${confBps}bps`, ageSecs, confBps }
+  }
+  return { valid: true, ageSecs, confBps }
+}
+
+// =============================================================================
+// Orca Whirlpool & SPL/Token-2022 Decoders
+// =============================================================================
+
+export function decodeOrcaWhirlpool(address: PublicKey, raw: Uint8Array): DecodedOrcaWhirlpool {
+  const buf = toBuffer(raw)
+  if (buf.length < ORCA_WHIRLPOOL_MIN_SIZE) {
+    throw new Error(`Invalid Orca Whirlpool account ${address.toBase58()} (len=${buf.length})`)
+  }
+  return {
+    address,
+    whirlpoolsConfig: readPubkey(buf, 8),
+    tickSpacing: buf.readUInt16LE(41),
+    feeRate: buf.readUInt16LE(45),
+    protocolFeeRate: buf.readUInt16LE(47),
+    liquidity: readU128LE(buf, 49),
+    sqrtPrice: readU128LE(buf, 65),
+    tickCurrentIndex: buf.readInt32LE(81),
+    protocolFeeOwedA: buf.readBigUInt64LE(85),
+    protocolFeeOwedB: buf.readBigUInt64LE(93),
+    tokenMintA: readPubkey(buf, 101),
+    tokenVaultA: readPubkey(buf, 133),
+    tokenMintB: readPubkey(buf, 181),
+    tokenVaultB: readPubkey(buf, 213),
+  }
+}
+
+export function decodeOrcaWhirlpoolsConfig(address: PublicKey, raw: Uint8Array): DecodedOrcaWhirlpoolsConfig {
+  const buf = toBuffer(raw)
+  if (buf.length < ORCA_WHIRLPOOLS_CONFIG_MIN_SIZE || !hasDiscriminator(buf, ORCA_WHIRLPOOLS_CONFIG_DISC)) {
+    throw new Error(`Invalid Orca WhirlpoolsConfig account ${address.toBase58()} (len=${buf.length})`)
+  }
+  return {
+    address,
+    feeAuthority: readPubkey(buf, 8),
+    collectProtocolFeesAuthority: readPubkey(buf, 40),
+    rewardEmissionsSuperAuthority: readPubkey(buf, 72),
+    defaultProtocolFeeRate: buf.readUInt16LE(104),
+  }
+}
+
+export function decodeTokenAccountBalance(address: PublicKey, raw: Uint8Array): DecodedTokenBalance {
+  const buf = toBuffer(raw)
+  if (buf.length < TOKEN_ACCOUNT_MIN_SIZE) {
+    throw new Error(`Invalid SPL/T22 TokenAccount ${address.toBase58()} (len=${buf.length})`)
+  }
+  return {
+    address,
+    mint: readPubkey(buf, 0),
+    owner: readPubkey(buf, 32),
+    amount: buf.readBigUInt64LE(64),
+  }
+}
+
+// =============================================================================
+// Ecosystem Member Index (Tier 0 Priority Lookup)
+// =============================================================================
+
+export function buildMemberMintMap(state: Pick<DiscoveredProtocolState, 'launchedLsts' | 'wrapVaults' | 'managedPairs'>): Map<string, PublicKey> {
+  const map = new Map<string, PublicKey>()
+  map.set(TOROSOL_MINT.toBase58(), TOROSOL_MINT)
+  for (const lst of state.launchedLsts) {
+    map.set(lst.mint.toBase58(), lst.address)
+  }
+  for (const vault of state.wrapVaults) {
+    map.set(vault.wrappedMint.toBase58(), vault.address)
+  }
+  for (const pair of state.managedPairs) {
+    if (!map.has(pair.assetMint.toBase58())) {
+      map.set(pair.assetMint.toBase58(), pair.address)
+    }
+  }
+  return map
+}
+
+// =============================================================================
+// Live RPC Program Auto-Discovery (`getProgramAccounts` + Batched Enrichment)
+// =============================================================================
+
+async function fetchAccountsByDisc(
+  connection: Connection,
+  programId: PublicKey,
+  disc: Uint8Array,
+): Promise<Array<{ pubkey: PublicKey; data: Buffer }>> {
+  const accounts = await connection.getProgramAccounts(programId, {
+    commitment: 'confirmed',
+    filters: [{ memcmp: { offset: 0, bytes: bs58.encode(disc) } }],
+  })
+  return accounts.map((a) => ({ pubkey: a.pubkey, data: toBuffer(a.account.data) }))
+}
+
+async function batchGetMultipleAccounts(
+  connection: Connection,
+  pubkeys: PublicKey[],
+): Promise<Map<string, { owner: PublicKey; data: Buffer }>> {
+  const unique: PublicKey[] = []
+  const seen = new Set<string>()
+  for (const pk of pubkeys) {
+    const key = pk.toBase58()
+    if (!seen.has(key) && key !== PublicKey.default.toBase58()) {
+      seen.add(key)
+      unique.push(pk)
+    }
+  }
+  const result = new Map<string, { owner: PublicKey; data: Buffer }>()
+  const CHUNK_SIZE = 100
+  for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+    const slice = unique.slice(i, i + CHUNK_SIZE)
+    const infos = await connection.getMultipleAccountsInfo(slice, 'confirmed')
+    for (let j = 0; j < slice.length; j += 1) {
+      const pk = slice[j]
+      const info = infos[j]
+      if (pk && info && info.data.length > 0) {
+        result.set(pk.toBase58(), { owner: info.owner, data: toBuffer(info.data) })
+      }
+    }
+  }
+  return result
+}
+
+export async function discoverProtocolAccounts(
+  connection: Connection,
+  programId = TORO_PROTOCOL_PROGRAM_ID,
+): Promise<DiscoveredProtocolState> {
+  const [epochInfo, configRaw, lstsRaw, wrapsRaw, pairsRaw] = await Promise.all([
+    connection.getEpochInfo('confirmed'),
+    fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.ProtocolConfig),
+    fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.LaunchedLst),
+    fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.WrapVault),
+    fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.ManagedPair),
+  ])
+
+  let unixTimestamp = BigInt(Math.floor(Date.now() / 1000))
+  try {
+    const bt = await connection.getBlockTime(epochInfo.absoluteSlot)
+    if (typeof bt === 'number' && bt > 0) {
+      unixTimestamp = BigInt(bt)
+    }
+  } catch {
+    // Fallback to local wall-clock seconds if RPC blockTime is unavailable for the tip slot.
+  }
+
+  const firstConfig = configRaw[0]
+  const protocolConfig = firstConfig ? decodeProtocolConfig(firstConfig.pubkey, firstConfig.data) : null
+
+  const launchedLsts: DecodedLaunchedLst[] = []
+  for (const row of lstsRaw) {
+    try {
+      launchedLsts.push(decodeLaunchedLst(row.pubkey, row.data))
+    } catch {
+      // Skip malformed account gracefully
+    }
+  }
+
+  const wrapVaults: DecodedWrapVault[] = []
+  for (const row of wrapsRaw) {
+    try {
+      wrapVaults.push(decodeWrapVault(row.pubkey, row.data))
+    } catch {
+      // Skip malformed account gracefully
+    }
+  }
+
+  const managedPairs: DecodedManagedPair[] = []
+  for (const row of pairsRaw) {
+    try {
+      managedPairs.push(decodeManagedPair(row.pubkey, row.data))
+    } catch {
+      // Skip malformed account gracefully
+    }
+  }
+
+  // Enrich Whirlpools, WhirlpoolsConfigs, and fee/treasury token accounts in one batched RPC sweep
+  const whirlpoolKeys: PublicKey[] = []
+  const configKeys: PublicKey[] = []
+  const tokenKeys: PublicKey[] = []
+
+  for (const vault of wrapVaults) {
+    tokenKeys.push(vault.escrow, vault.feeVault, vault.protocolFeeTreasury)
+  }
+  for (const pair of managedPairs) {
+    whirlpoolKeys.push(pair.whirlpool)
+    configKeys.push(pair.whirlpoolsConfig)
+    tokenKeys.push(pair.pairAssetAta, pair.pairTorosolAta)
+  }
+
+  const fetched = await batchGetMultipleAccounts(connection, [...whirlpoolKeys, ...configKeys, ...tokenKeys])
+
+  const whirlpools = new Map<string, DecodedOrcaWhirlpool>()
+  for (const pk of whirlpoolKeys) {
+    const entry = fetched.get(pk.toBase58())
+    if (entry && entry.owner.equals(ORCA_WHIRLPOOL_PROGRAM_ID) && entry.data.length >= ORCA_WHIRLPOOL_MIN_SIZE) {
+      whirlpools.set(pk.toBase58(), decodeOrcaWhirlpool(pk, entry.data))
+    }
+  }
+
+  const whirlpoolsConfigs = new Map<string, DecodedOrcaWhirlpoolsConfig>()
+  for (const pk of configKeys) {
+    const entry = fetched.get(pk.toBase58())
+    if (
+      entry &&
+      entry.owner.equals(ORCA_WHIRLPOOL_PROGRAM_ID) &&
+      entry.data.length >= ORCA_WHIRLPOOLS_CONFIG_MIN_SIZE
+    ) {
+      whirlpoolsConfigs.set(pk.toBase58(), decodeOrcaWhirlpoolsConfig(pk, entry.data))
+    }
+  }
+
+  const tokenBalances = new Map<string, DecodedTokenBalance>()
+  for (const pk of tokenKeys) {
+    const entry = fetched.get(pk.toBase58())
+    if (entry && entry.data.length >= TOKEN_ACCOUNT_MIN_SIZE) {
+      tokenBalances.set(pk.toBase58(), decodeTokenAccountBalance(pk, entry.data))
+    }
+  }
+
+  return {
+    programId,
+    slot: epochInfo.absoluteSlot,
+    epoch: epochInfo.epoch,
+    unixTimestamp,
+    protocolConfig,
+    launchedLsts,
+    wrapVaults,
+    managedPairs,
+    whirlpools,
+    whirlpoolsConfigs,
+    tokenBalances,
+  }
+}

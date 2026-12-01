@@ -1,0 +1,654 @@
+{
+  "schemaVersion": "1.0.0",
+  "generatedAt": "2026-12-01T04:17:13.527Z",
+  "mode": "MAINNET_LIVE",
+  "programId": "toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG",
+  "deploy": {
+    "programId": "toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG",
+    "programData": "4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw",
+    "upgradeAuthority": "331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth",
+    "deployedSlot": 476023942,
+    "binaryBytes": 729864,
+    "binarySha256": "e35d6f41fb9850c1b87ef00a2f77d9acf191d2c40198bf0a73b808de7fba175d",
+    "rentSol": 3.70858796,
+    "deploySignature": "3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR",
+    "deploySolscanUrl": "https://solscan.io/tx/3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR"
+  },
+  "payer": "12Nqk2jyA3XNe3rPxAaLFixytmohnMrBfCsdwrCfWNm2",
+  "budget": {
+    "solDeployFloor": 0.1,
+    "maxTotalE2eSpendSol": 0.45,
+    "startBalanceSol": 0.582938041,
+    "endBalanceSol": 0.330684184,
+    "netSpentSol": 0.252253857
+  },
+  "addresses": {
+    "protocolConfig": "5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf",
+    "torosolSinkPda": "9XhctfiePAEN3MHb8anA2AjJgAyLdsAhuyEb24Y4rvLg",
+    "torosolSinkAta": "J8VpPxFCnkUovNabnvDuoLjhwAVsyzqWsjoXxSfTTj9g",
+    "routerConfig": "3fQJyGME4AJrfTCYUh1s6zP4mNGmfio7KW5hLM61UoC6",
+    "routerFeeVault": "6eTqurpt9jPT2yVYJzx4nWL55QepvCDxtUFqkmLdNuNf",
+    "referenceWhirlpool": "3m5V1UfeYiFUiMRQxvdZQv6kktUcSCHzbMa4HsVSt2Up",
+    "usdcMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "toroUsdcVault": "54gbPDBLWzNP3bjFVfc43cMp4QNUeFVucUkwADDPZsDL",
+    "toroUsdcMint": "FYyD1er1MQAquZBfncbVbUcoQyrcucyMLrpMTQnUwwG4",
+    "toroUsdcEscrow": "68GF6dQP2hnf2KLPvAZTjKmebbvGSiJBrwhSjjcZLpRH",
+    "toro2UsdcVault": "7pK3m1kMLgzGgyNvXAqKvdyWmk497ELJv8QujJptCPqt",
+    "toro2UsdcMint": "3Sa4PBbWekqtzRZ4ks8zXAyjtgR2fANCFY8nFwWkzKde",
+    "toro2UsdcEscrow": "9xr4TdDa4imHxZEgvere2ptc4Cwyr8XKL18VwySmR7WL",
+    "launchedLstMint": "ARpP8tFULRYiqoMmdAi4yMycVEuqgBnMkUbj8qBmE1av",
+    "launchedLstPda": "CVMAcNmYUkDAJG6Zo2n2imxiXkurhWhUvVbWmZcjkzYS",
+    "launchedLstStakePool": "75h5aG9VPdsVrE9jjUF79zVJJgvQMdLmyHP76RUFGyrh",
+    "managedPairPda": "DnNSoB1KQrrue2rZdjDgc8eYxBU7KnE1o4AQDZPZ3LNr",
+    "coreWhirlpool": "AowCFrJnuwXFCqXrukTpnrAwUsN8TjKcLLWdDg5ENrW6",
+    "corePosition": "5YdJwnEycMxLXW7PGnv5Wy16SK2ZBxpgP9uaUhoDLQY6",
+    "widthWhirlpool": "BDVSAJqju1thg2KtCn3ei3QLpjqFoyKeTTo24XzzKwh8",
+    "widthPosition": "Bpp6iG2PA5yrecPZrJxFFVivYGTJ8XALrcNpPt1m5qxg"
+  },
+  "proofs": {
+    "toroUsdcNavBefore": 1,
+    "toroUsdcNavAfter": 1.0104517377967324,
+    "toroUsdcWrapDepth": 1,
+    "toro2UsdcNavBefore": 1,
+    "toro2UsdcNavAfter": 1.0179234250755131,
+    "toro2UsdcWrapDepth": 2,
+    "stackedUsdcFloorMultiplier": 1.028562493811554,
+    "launchedLstNavBefore": 1,
+    "launchedLstNavAfter": 1.0151916915902433,
+    "torosolFunEventsIndexed": 25,
+    "torosolFunAssetsCount": 1,
+    "keeperDiscovered": {
+      "hasConfig": true,
+      "launchedLsts": 1,
+      "wrapVaults": 2,
+      "managedPairs": 1,
+      "plannedActions": 0
+    }
+  },
+  "receipts": [
+    {
+      "stepId": "1a_init_protocol_config",
+      "stepNumber": 1,
+      "title": "init_protocol_config (MostAggro, 0.005 SOL launch fee) + sink toroSOL ATA",
+      "discrims": [
+        0
+      ],
+      "status": "confirmed",
+      "wireBytes": 477,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 30017,
+      "events": [
+        {
+          "eventName": "ProtocolInitialized",
+          "discriminatorHex": "ad7aa8fe09764c84",
+          "payloadBytes": 47
+        }
+      ],
+      "signature": "2KRp2DR6NhNwysJYjVGrnVCs3amrXq3kNQWHdTbCLNK2dqpnDEVJhaeBEytJ9a5nssaCPfaEfkEwXZKHuBGvuKd8",
+      "solscanUrl": "https://solscan.io/tx/2KRp2DR6NhNwysJYjVGrnVCs3amrXq3kNQWHdTbCLNK2dqpnDEVJhaeBEytJ9a5nssaCPfaEfkEwXZKHuBGvuKd8"
+    },
+    {
+      "stepId": "2a_init_router_and_actor_ref",
+      "stepNumber": 2,
+      "title": "init_router_config (Flagship SOL/toroSOL oracle) + ActorRefCounter + toroSOL referral",
+      "discrims": [
+        42,
+        8,
+        33
+      ],
+      "status": "confirmed",
+      "wireBytes": 513,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 23239,
+      "events": [],
+      "signature": "5ihKJcHy3u44BLMxpxikXZmpin9QXwj134SEqriuACUter8FLJSQnsg1m5NN7APGr73b8FkRFQbiwhQ8qqayBU7w",
+      "solscanUrl": "https://solscan.io/tx/5ihKJcHy3u44BLMxpxikXZmpin9QXwj134SEqriuACUter8FLJSQnsg1m5NN7APGr73b8FkRFQbiwhQ8qqayBU7w"
+    },
+    {
+      "stepId": "3a_router_wsol_to_torosol",
+      "stepNumber": 3,
+      "title": "Router PR #4 lst_mint_from_wsol (0.055 SOL -> live toroSOL + sink tail)",
+      "discrims": [
+        34
+      ],
+      "status": "confirmed",
+      "wireBytes": 1054,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 150198,
+      "events": [
+        {
+          "eventName": "ToroSolBurnedToSink",
+          "discriminatorHex": "31a4ad34beec28e0",
+          "payloadBytes": 57
+        },
+        {
+          "eventName": "RouterSinkBurnEvent",
+          "discriminatorHex": "7e5efa5311d514de",
+          "payloadBytes": 24
+        },
+        {
+          "eventName": "RouterSwapEvent",
+          "discriminatorHex": "5b1f4921b2021f4f",
+          "payloadBytes": 131
+        }
+      ],
+      "signature": "4PmW4gNBS86BKbW2SqWS3Z7Tfu9AseetBso9xyfZ3uztv9YZdDhGsc6eABei3vVdnjRposqUCoCfXc2A7ue4z5w7",
+      "solscanUrl": "https://solscan.io/tx/4PmW4gNBS86BKbW2SqWS3Z7Tfu9AseetBso9xyfZ3uztv9YZdDhGsc6eABei3vVdnjRposqUCoCfXc2A7ue4z5w7"
+    },
+    {
+      "stepId": "3b_router_torosol_to_wsol",
+      "stepNumber": 3,
+      "title": "Router PR #4 lst_redeem_to_wsol (0.001 toroSOL -> wSOL + sink skim & rent check)",
+      "discrims": [
+        35
+      ],
+      "status": "confirmed",
+      "wireBytes": 976,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 86400,
+      "events": [
+        {
+          "eventName": "RouterSwapEvent",
+          "discriminatorHex": "5b1f4921b2021f4f",
+          "payloadBytes": 131
+        }
+      ],
+      "signature": "549gnkcKYHEtP7AL3sZspZ2ZH1EjWsdLX4SaH9PHfmUNvo74j5MaCtDrTSVgX3KXpPzGKKZTz1h7LH5dQM65pu7j",
+      "solscanUrl": "https://solscan.io/tx/549gnkcKYHEtP7AL3sZspZ2ZH1EjWsdLX4SaH9PHfmUNvo74j5MaCtDrTSVgX3KXpPzGKKZTz1h7LH5dQM65pu7j"
+    },
+    {
+      "stepId": "3c_direct_burnt_torosol_sinks",
+      "stepNumber": 3,
+      "title": "burn_to_torosol_sink (0.002 SOL) + burn_torosol_sink (200,000 atoms)",
+      "discrims": [
+        3,
+        4
+      ],
+      "status": "confirmed",
+      "wireBytes": 658,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 42374,
+      "events": [
+        {
+          "eventName": "ToroSolBurnedToSink",
+          "discriminatorHex": "31a4ad34beec28e0",
+          "payloadBytes": 57
+        },
+        {
+          "eventName": "ToroSolBurnedToSink",
+          "discriminatorHex": "31a4ad34beec28e0",
+          "payloadBytes": 57
+        }
+      ],
+      "signature": "tBGKWjzWjut25soVoJiYJrvYNaDzYQp6RFZ6Rung17VhrFD98XNoV668Z5oKuHQepU6KRrGJKMxVA1WvBDYz2aS",
+      "solscanUrl": "https://solscan.io/tx/tBGKWjzWjut25soVoJiYJrvYNaDzYQp6RFZ6Rung17VhrFD98XNoV668Z5oKuHQepU6KRrGJKMxVA1WvBDYz2aS"
+    },
+    {
+      "stepId": "4a_acquire_usdc_jupiter",
+      "stepNumber": 4,
+      "title": "Acquire ~$3.30 real mainnet USDC via Jupiter (0.045 SOL -> USDC)",
+      "discrims": [],
+      "status": "confirmed",
+      "wireBytes": 836,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 67080,
+      "events": [
+        {
+          "eventName": "UnknownEvent_40c6cde8260871e2",
+          "discriminatorHex": "40c6cde8260871e2",
+          "payloadBytes": 112
+        }
+      ],
+      "signature": "3phW3yU2PjogUawbcDyEFY9foW6QM8Yd5eKZfjvgdPtxeBk4sZP7p94KYcnTuMtZW7AStazTp6JfvRScsXJ13qbk",
+      "solscanUrl": "https://solscan.io/tx/3phW3yU2PjogUawbcDyEFY9foW6QM8Yd5eKZfjvgdPtxeBk4sZP7p94KYcnTuMtZW7AStazTp6JfvRScsXJ13qbk"
+    },
+    {
+      "stepId": "4b_create_torousdc_depth1",
+      "stepNumber": 4,
+      "title": "create_wrapped_mint Layer 1: real USDC -> toroUSDC (depth=1, burnt-toroSOL launch fee)",
+      "discrims": [
+        10,
+        19
+      ],
+      "status": "confirmed",
+      "wireBytes": 850,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 66703,
+      "events": [
+        {
+          "eventName": "ToroSolBurnedToSink",
+          "discriminatorHex": "31a4ad34beec28e0",
+          "payloadBytes": 57
+        },
+        {
+          "eventName": "WrappedMintCreated",
+          "discriminatorHex": "77a63f91bd7d814f",
+          "payloadBytes": 190
+        }
+      ],
+      "signature": "EauHdRnjsPA4kSRJRyXYsYVm9SsGHonrtnd9Mndg4a5ncPuQ5uoTwXYiT4e7ku9xFhWMmAwfZnKmBRxAXnihHyc",
+      "solscanUrl": "https://solscan.io/tx/EauHdRnjsPA4kSRJRyXYsYVm9SsGHonrtnd9Mndg4a5ncPuQ5uoTwXYiT4e7ku9xFhWMmAwfZnKmBRxAXnihHyc"
+    },
+    {
+      "stepId": "4c_wrap_usdc_and_accrue_t22_fee",
+      "stepNumber": 4,
+      "title": "wrap 2.50 USDC -> toroUSDC (PR #1508 ActorRef) + T22 transfer accruing withheld fees",
+      "discrims": [
+        11
+      ],
+      "status": "confirmed",
+      "wireBytes": 591,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 25104,
+      "events": [
+        {
+          "eventName": "TokensWrapped",
+          "discriminatorHex": "19312690877d668b",
+          "payloadBytes": 176
+        }
+      ],
+      "signature": "35rjBxBbFYaXyFUdyo2vDGq65VPX4wm8WaTLt8VzGMgMhcfxmzAX1uTL4KfULNKw7bv9VLHeZMu9c8hL99rtauSQ",
+      "solscanUrl": "https://solscan.io/tx/35rjBxBbFYaXyFUdyo2vDGq65VPX4wm8WaTLt8VzGMgMhcfxmzAX1uTL4KfULNKw7bv9VLHeZMu9c8hL99rtauSQ"
+    },
+    {
+      "stepId": "4d_crank_and_unwrap_torousdc",
+      "stepNumber": 4,
+      "title": "T22 fee round-trip -> wrap_crank_harvest_and_burn toroUSDC (NAV > 1.0 USDC) + unwrap (disc 13, 12)",
+      "discrims": [
+        13,
+        12
+      ],
+      "status": "confirmed",
+      "wireBytes": 917,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 67648,
+      "events": [
+        {
+          "eventName": "WrappedFeesHarvestedAndBurned",
+          "discriminatorHex": "2473e5741b2917dd",
+          "payloadBytes": 160
+        },
+        {
+          "eventName": "TokensUnwrapped",
+          "discriminatorHex": "0b6653478db3c369",
+          "payloadBytes": 146
+        }
+      ],
+      "signature": "5Vz6JuH2qw57QRVDdWzSKCq2ifLfYjZnrKAwqSx8HpVyAYkXtAedr8ACP4GWMgAhsgCq2tdd6yUsCsEeouBjV6A9",
+      "solscanUrl": "https://solscan.io/tx/5Vz6JuH2qw57QRVDdWzSKCq2ifLfYjZnrKAwqSx8HpVyAYkXtAedr8ACP4GWMgAhsgCq2tdd6yUsCsEeouBjV6A9"
+    },
+    {
+      "stepId": "4e_create_toro2usdc_depth2",
+      "stepNumber": 4,
+      "title": "create_wrapped_mint Layer 2 Recursive Shield Stack: toroUSDC -> toro2USDC (wrap_depth=2)",
+      "discrims": [
+        10,
+        19
+      ],
+      "status": "confirmed",
+      "wireBytes": 851,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 74301,
+      "events": [
+        {
+          "eventName": "ToroSolBurnedToSink",
+          "discriminatorHex": "31a4ad34beec28e0",
+          "payloadBytes": 57
+        },
+        {
+          "eventName": "WrappedMintCreated",
+          "discriminatorHex": "77a63f91bd7d814f",
+          "payloadBytes": 190
+        }
+      ],
+      "signature": "4v9uAGteGng9NLQGTw4XznpUMjhZnjCh6Pyr5Qnco2WEnwbUchDUEE1wkMs3GsS661JQhRvbhFqsb3CWFW8AsY8Q",
+      "solscanUrl": "https://solscan.io/tx/4v9uAGteGng9NLQGTw4XznpUMjhZnjCh6Pyr5Qnco2WEnwbUchDUEE1wkMs3GsS661JQhRvbhFqsb3CWFW8AsY8Q"
+    },
+    {
+      "stepId": "4f_wrap_toro2usdc_and_accrue_fee",
+      "stepNumber": 4,
+      "title": "wrap toroUSDC -> toro2USDC (T22 actual_in delta!) + T22 transfer accruing fees",
+      "discrims": [
+        11
+      ],
+      "status": "confirmed",
+      "wireBytes": 559,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 25683,
+      "events": [
+        {
+          "eventName": "TokensWrapped",
+          "discriminatorHex": "19312690877d668b",
+          "payloadBytes": 176
+        }
+      ],
+      "signature": "2deHCexXL5ubmgwcVFD9XFbEgSmmp8jF5DJ8EReEPgXGXfjTBcXXRca1KQzdxegekhgXxaAcR9qUveebUuGQ1KF5",
+      "solscanUrl": "https://solscan.io/tx/2deHCexXL5ubmgwcVFD9XFbEgSmmp8jF5DJ8EReEPgXGXfjTBcXXRca1KQzdxegekhgXxaAcR9qUveebUuGQ1KF5"
+    },
+    {
+      "stepId": "4g_crank_and_unwrap_toro2usdc",
+      "stepNumber": 4,
+      "title": "T22 fee round-trip -> wrap_crank_harvest_and_burn + unwrap toro2USDC (stacked floor > 1.0 USDC)",
+      "discrims": [
+        13,
+        12
+      ],
+      "status": "confirmed",
+      "wireBytes": 885,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 70645,
+      "events": [
+        {
+          "eventName": "WrappedFeesHarvestedAndBurned",
+          "discriminatorHex": "2473e5741b2917dd",
+          "payloadBytes": 160
+        },
+        {
+          "eventName": "TokensUnwrapped",
+          "discriminatorHex": "0b6653478db3c369",
+          "payloadBytes": 146
+        }
+      ],
+      "signature": "5qwZH2sAyJrXxmBogjXQx6qRHAdd7TypmWsnAB2STyZnbufAMd7U4iypDaUth6y5x7ofRzEUVuQHAbBbcADFRdqs",
+      "solscanUrl": "https://solscan.io/tx/5qwZH2sAyJrXxmBogjXQx6qRHAdd7TypmWsnAB2STyZnbufAMd7U4iypDaUth6y5x7ofRzEUVuQHAbBbcADFRdqs"
+    },
+    {
+      "stepId": "5a_create_sp12_stakepool_t22_lst",
+      "stepNumber": 5,
+      "title": "Create real SP12tWFx StakePool + T22 TransferFee LST mint (both fee auths -> LaunchedLst PDA)",
+      "discrims": [],
+      "status": "confirmed",
+      "wireBytes": 1391,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 52735,
+      "events": [],
+      "signature": "59W7CwGCt1o6UpKUSySTTP3RTWSiSza2GGw6cCktbasMRxjh5JeHkbJxJQ9WkoiMgBQHwVUFLQkhKvM1krYCp1NU",
+      "solscanUrl": "https://solscan.io/tx/59W7CwGCt1o6UpKUSySTTP3RTWSiSza2GGw6cCktbasMRxjh5JeHkbJxJQ9WkoiMgBQHwVUFLQkhKvM1krYCp1NU"
+    },
+    {
+      "stepId": "5b_register_lst_and_init_pdas",
+      "stepNumber": 5,
+      "title": "register_or_launch_lst (disc 1, burnt-toroSOL fee) + ActorRef + fee/pair ATAs + referral",
+      "discrims": [
+        1,
+        8,
+        33
+      ],
+      "status": "confirmed",
+      "wireBytes": 1025,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 87221,
+      "events": [
+        {
+          "eventName": "ToroSolBurnedToSink",
+          "discriminatorHex": "31a4ad34beec28e0",
+          "payloadBytes": 57
+        },
+        {
+          "eventName": "LstLaunched",
+          "discriminatorHex": "c75bc2dae1b3e3d7",
+          "payloadBytes": 214
+        }
+      ],
+      "signature": "26CnhuBrcLQxhh6Kkwfnjj4EkZnYpTbSkyUw7TzK6qrspfk9UKx64jm3wjoLQ7WRVJ1uwTuFbZmGWpWtcS3QFS9U",
+      "solscanUrl": "https://solscan.io/tx/26CnhuBrcLQxhh6Kkwfnjj4EkZnYpTbSkyUw7TzK6qrspfk9UKx64jm3wjoLQ7WRVJ1uwTuFbZmGWpWtcS3QFS9U"
+    },
+    {
+      "stepId": "5c_deposit_sol_with_referral_and_transfer",
+      "stepNumber": 5,
+      "title": "deposit_sol_with_referral (0.008 SOL -> new LST, disc 9) + distinct T22 transfer accruing fees",
+      "discrims": [
+        9
+      ],
+      "status": "confirmed",
+      "wireBytes": 1068,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 30510,
+      "events": [],
+      "signature": "4deWMpjUjtDxijafqbsbiZ1AF8v1HZdFMArYiHAcXoumToR1vcH7srpZBCufFpar9rEzKYChVpqhySW5jfJQqZoG",
+      "solscanUrl": "https://solscan.io/tx/4deWMpjUjtDxijafqbsbiZ1AF8v1HZdFMArYiHAcXoumToR1vcH7srpZBCufFpar9rEzKYChVpqhySW5jfJQqZoG"
+    },
+    {
+      "stepId": "5d_crank_lst_harvest_and_lever",
+      "stepNumber": 5,
+      "title": "crank_harvest_and_burn (disc 2, 60/40 + burnt-toroSOL) + crank_lst_fee_lever (disc 5)",
+      "discrims": [
+        2,
+        5
+      ],
+      "status": "confirmed",
+      "wireBytes": 1043,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 139287,
+      "events": [
+        {
+          "eventName": "ToroSolBurnedToSink",
+          "discriminatorHex": "31a4ad34beec28e0",
+          "payloadBytes": 57
+        },
+        {
+          "eventName": "LstCrankHarvested",
+          "discriminatorHex": "67e7ad80e6082358",
+          "payloadBytes": 136
+        },
+        {
+          "eventName": "FeeLeverCranked",
+          "discriminatorHex": "351dde39d9d38f3f",
+          "payloadBytes": 48
+        }
+      ],
+      "signature": "4MtvQ9McwtTcYJGMPxPCPpnUPkic85G3UrxUDPsV51GwGmwgK3kriH5gzmSvuJv4hCr39jFRfT3cn8Ccfsuq9wF1",
+      "solscanUrl": "https://solscan.io/tx/4MtvQ9McwtTcYJGMPxPCPpnUPkic85G3UrxUDPsV51GwGmwgK3kriH5gzmSvuJv4hCr39jFRfT3cn8Ccfsuq9wF1"
+    },
+    {
+      "stepId": "5e_router_swap_newlst_to_torosol",
+      "stepNumber": 5,
+      "title": "OKX PR #4 swap_lst_to_lst (disc 36: atomic newLST -> toroSOL + burnt-toroSOL sink)",
+      "discrims": [
+        36
+      ],
+      "status": "confirmed",
+      "wireBytes": 1078,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 101457,
+      "events": [
+        {
+          "eventName": "RouterSwapEvent",
+          "discriminatorHex": "5b1f4921b2021f4f",
+          "payloadBytes": 131
+        }
+      ],
+      "signature": "4D96gX2eYgbMyPs9Hd1XZojBcLzCEYzkaptv625o2mm591ehADjoDer43JwVveXsJVFpitXBBuQvZwe4pk3hv3x2",
+      "solscanUrl": "https://solscan.io/tx/4D96gX2eYgbMyPs9Hd1XZojBcLzCEYzkaptv625o2mm591ehADjoDer43JwVveXsJVFpitXBBuQvZwe4pk3hv3x2"
+    },
+    {
+      "stepId": "6a_init_torousdc_torosol_whirlpool",
+      "stepNumber": 6,
+      "title": "Initialize 0-custody toroUSDC / toroSOL Orca Whirlpool (30bp) + Dynamic Tick Arrays",
+      "discrims": [],
+      "status": "confirmed",
+      "wireBytes": 865,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 80623,
+      "events": [],
+      "signature": "2oWJ9KiG1ymsBkrzasR1Mu1wjSBFJpRSvmF3XUXk6KW3GZwvQNWDZcBjx7JqybALJVYpoYtLNjkHfQwQw31JoKyD",
+      "solscanUrl": "https://solscan.io/tx/2oWJ9KiG1ymsBkrzasR1Mu1wjSBFJpRSvmF3XUXk6KW3GZwvQNWDZcBjx7JqybALJVYpoYtLNjkHfQwQw31JoKyD"
+    },
+    {
+      "stepId": "6b_deposit_lp_transfer_nft_and_bootstrap_pair",
+      "stepNumber": 6,
+      "title": "Open Position NFT -> seed toroUSDC/toroSOL LP -> lock NFT in ManagedPair PDA -> bootstrap (disc 20)",
+      "discrims": [
+        20
+      ],
+      "status": "confirmed",
+      "wireBytes": 1307,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 189662,
+      "events": [
+        {
+          "eventName": "ManagedPairBootstrapped",
+          "discriminatorHex": "fc787974ab0650c4",
+          "payloadBytes": 110
+        }
+      ],
+      "signature": "4wC5ctGMzxmydsM5KxZmviv9pkrAvgxdXUior8cSRgE9ox7p9qhuPnc19LSfbAL8GSiU59ZhQQ8fHhoRrTYAgXWq",
+      "solscanUrl": "https://solscan.io/tx/4wC5ctGMzxmydsM5KxZmviv9pkrAvgxdXUior8cSRgE9ox7p9qhuPnc19LSfbAL8GSiU59ZhQQ8fHhoRrTYAgXWq"
+    },
+    {
+      "stepId": "6c_swap_managed_pair_dual_pr1508",
+      "stepNumber": 6,
+      "title": "swap_managed_pair x2 same-slot (disc 27: generates 2-sided LP fees + triggers PR #1508!)",
+      "discrims": [
+        27,
+        27
+      ],
+      "status": "confirmed",
+      "wireBytes": 1016,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 249778,
+      "events": [
+        {
+          "eventName": "ManagedSwapExecuted",
+          "discriminatorHex": "bb0a7630838c4b64",
+          "payloadBytes": 91
+        },
+        {
+          "eventName": "ManagedSwapExecuted",
+          "discriminatorHex": "bb0a7630838c4b64",
+          "payloadBytes": 91
+        }
+      ],
+      "signature": "2QCwbmnD7mi6mkvSGJoEU5wmxstcf5bYsYB3UcAJNrTGBvD4otXoEeKNna6i6ozkdPETrFHC4fVLf8J97ugySg8t",
+      "solscanUrl": "https://solscan.io/tx/2QCwbmnD7mi6mkvSGJoEU5wmxstcf5bYsYB3UcAJNrTGBvD4otXoEeKNna6i6ozkdPETrFHC4fVLf8J97ugySg8t"
+    },
+    {
+      "stepId": "6d_crank_60_40_and_adaptive_fee",
+      "stepNumber": 6,
+      "title": "crank_60_40 (disc 21, 60% burn / 40% LP surplus) + crank_adaptive_fee (disc 24)",
+      "discrims": [
+        21,
+        24
+      ],
+      "status": "confirmed",
+      "wireBytes": 1005,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 828747,
+      "events": [
+        {
+          "eventName": "ToroSolBurnedToSink",
+          "discriminatorHex": "31a4ad34beec28e0",
+          "payloadBytes": 57
+        },
+        {
+          "eventName": "Crank6040Executed",
+          "discriminatorHex": "c9b034c7327d9178",
+          "payloadBytes": 82
+        },
+        {
+          "eventName": "AdaptiveFeeCranked",
+          "discriminatorHex": "e2c81d1f5d2fa3c9",
+          "payloadBytes": 53
+        }
+      ],
+      "signature": "4DJjpT1zsP48TPh6ShdwNEe1x4bRk4KKMQJsGt9b5sMjviAo5zCKyyaHiQR8Drn3fFD7PDcJCDZD5xgnWuea1qMH",
+      "solscanUrl": "https://solscan.io/tx/4DJjpT1zsP48TPh6ShdwNEe1x4bRk4KKMQJsGt9b5sMjviAo5zCKyyaHiQR8Drn3fFD7PDcJCDZD5xgnWuea1qMH"
+    },
+    {
+      "stepId": "6e_handle_graph_width_tier0_setup",
+      "stepNumber": 6,
+      "title": "Setup Tier-0 toro2USDC/toroSOL pool (liquidity > 0 per #785) + 0-custody PDA Position NFT",
+      "discrims": [],
+      "status": "confirmed",
+      "wireBytes": 1421,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 233237,
+      "events": [],
+      "signature": "5fcm7kFSkTnaa6Qo3S6QgXkVMHszZD5yyxM4L3mMNzeExRQyNe6nxPahC4BftjtTNhzTApu6YR72MCdfjAEJ7kH2",
+      "solscanUrl": "https://solscan.io/tx/5fcm7kFSkTnaa6Qo3S6QgXkVMHszZD5yyxM4L3mMNzeExRQyNe6nxPahC4BftjtTNhzTApu6YR72MCdfjAEJ7kH2"
+    },
+    {
+      "stepId": "6f_accrue_surplus_for_handle_graph",
+      "stepNumber": 6,
+      "title": "swap_managed_pair x2 (PR #1508 toroSOL fees) + crank_60_40 funding handle_graph surplus",
+      "discrims": [
+        27,
+        27,
+        21
+      ],
+      "status": "confirmed",
+      "wireBytes": 1114,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 441334,
+      "events": [
+        {
+          "eventName": "ManagedSwapExecuted",
+          "discriminatorHex": "bb0a7630838c4b64",
+          "payloadBytes": 91
+        },
+        {
+          "eventName": "ManagedSwapExecuted",
+          "discriminatorHex": "bb0a7630838c4b64",
+          "payloadBytes": 91
+        },
+        {
+          "eventName": "ToroSolBurnedToSink",
+          "discriminatorHex": "31a4ad34beec28e0",
+          "payloadBytes": 57
+        },
+        {
+          "eventName": "Crank6040Executed",
+          "discriminatorHex": "c9b034c7327d9178",
+          "payloadBytes": 82
+        }
+      ],
+      "signature": "2Fc1YaQL7EyAqavLscUAhhX8zR1u9EX5wJgAQycQ5jm9HiusgM7Uce2947N9Qi8ZqX22CLKfHutWMtf9taYHuwvf",
+      "solscanUrl": "https://solscan.io/tx/2Fc1YaQL7EyAqavLscUAhhX8zR1u9EX5wJgAQycQ5jm9HiusgM7Uce2947N9Qi8ZqX22CLKfHutWMtf9taYHuwvf"
+    },
+    {
+      "stepId": "6g_handle_graph_width_tier0_expand",
+      "stepNumber": 6,
+      "title": "handle_graph WIDTH leg (disc 30, Tier 0 PreferredMember toro2USDC/toroSOL +50bp bonus)",
+      "discrims": [
+        30
+      ],
+      "status": "confirmed",
+      "wireBytes": 836,
+      "headerHex": "0x81",
+      "fitsV1Limit": true,
+      "unitsConsumed": 210167,
+      "events": [
+        {
+          "eventName": "GraphHandled",
+          "discriminatorHex": "eb1df1bba1e89d87",
+          "payloadBytes": 100
+        }
+      ],
+      "signature": "5Zfsb9qPVKcRpTnjLjgEjpouagQ7ewySoiGpW8PCp3inkt3YYF5eyxy3rQZs5gMBwFHY6ChaDCF82DAAoH6zNDsB",
+      "solscanUrl": "https://solscan.io/tx/5Zfsb9qPVKcRpTnjLjgEjpouagQ7ewySoiGpW8PCp3inkt3YYF5eyxy3rQZs5gMBwFHY6ChaDCF82DAAoH6zNDsB"
+    }
+  ]
+}

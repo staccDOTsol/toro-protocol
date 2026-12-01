@@ -1,0 +1,316 @@
+import fs from 'fs'
+import bs58 from 'bs58'
+import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
+import { DEFAULT_SOL_DEPLOY_FLOOR_SOL, TORO_PROTOCOL_PROGRAM_ID } from './constants.js'
+import { DiscoveredProtocolState, discoverProtocolAccounts } from './discovery.js'
+import { PlannedCrankAction, PlannerOptions, planProfitableCranks } from './planner.js'
+import { checkSidecarBalanceFloor } from './splice.js'
+import { V1_MAX_TX_BYTES, compileAndSignTransactionV1, inspectTransactionV1Wire } from './txv1.js'
+
+// =============================================================================
+// Keypair Loading (Never Logs Secrets)
+// =============================================================================
+
+export function loadKeeperKeypair(options: { keypairPath?: string; keypairJsonEnv?: string }): Keypair {
+  let rawText: string | undefined
+  if (options.keypairPath) {
+    rawText = fs.readFileSync(options.keypairPath, 'utf8').trim()
+  } else if (options.keypairJsonEnv) {
+    rawText = options.keypairJsonEnv.trim()
+  }
+  if (!rawText) {
+    throw new Error('Missing keeper keypair: pass --keypair <path> or set KEEPER_KEYPAIR_JSON')
+  }
+
+  if (rawText.startsWith('[')) {
+    const parsed: unknown = JSON.parse(rawText)
+    if (!Array.isArray(parsed) || parsed.length !== 64 || !parsed.every((n) => typeof n === 'number')) {
+      throw new Error('Invalid JSON keypair format (expected 64-byte numeric array)')
+    }
+    return Keypair.fromSecretKey(Uint8Array.from(parsed))
+  }
+
+  const decoded = bs58.decode(rawText)
+  if (decoded.length !== 64) {
+    throw new Error(`Invalid base58 secret key length: ${decoded.length} (expected 64)`)
+  }
+  return Keypair.fromSecretKey(decoded)
+}
+
+// =============================================================================
+// JSON-RPC Raw 0x81 TransactionV1 Preflight Simulation & Broadcast
+// =============================================================================
+
+export interface RpcSimulationOutcome {
+  ok: boolean
+  unitsConsumed: number
+  err: unknown
+  logs: string[]
+}
+
+async function rpcJsonCall<T>(rpcUrl: string, method: string, params: unknown[]): Promise<T> {
+  const res = await fetch(rpcUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  })
+  if (!res.ok) {
+    throw new Error(`RPC HTTP ${res.status} on ${method}`)
+  }
+  const body = (await res.json()) as { result?: T; error?: { code?: number; message?: string } }
+  if (body.error) {
+    throw new Error(`RPC ${method} error (${body.error.code ?? 'unknown'}): ${body.error.message ?? 'unknown'}`)
+  }
+  return body.result as T
+}
+
+export async function simulateTransactionV1(
+  rpcUrl: string,
+  wireBytes: Uint8Array,
+): Promise<RpcSimulationOutcome> {
+  const b64 = Buffer.from(wireBytes).toString('base64')
+  const result = await rpcJsonCall<{
+    value?: { err?: unknown; logs?: string[] | null; unitsConsumed?: number }
+  }>(rpcUrl, 'simulateTransaction', [
+    b64,
+    {
+      encoding: 'base64',
+      sigVerify: true,
+      commitment: 'confirmed',
+      replaceRecentBlockhash: false,
+    },
+  ])
+  const val = result?.value
+  return {
+    ok: val?.err === null || val?.err === undefined,
+    unitsConsumed: val?.unitsConsumed ?? 0,
+    err: val?.err ?? null,
+    logs: val?.logs ?? [],
+  }
+}
+
+export async function sendTransactionV1(rpcUrl: string, wireBytes: Uint8Array): Promise<string> {
+  const b64 = Buffer.from(wireBytes).toString('base64')
+  return rpcJsonCall<string>(rpcUrl, 'sendTransaction', [
+    b64,
+    {
+      encoding: 'base64',
+      skipPreflight: false,
+      preflightCommitment: 'confirmed',
+      maxRetries: 2,
+    },
+  ])
+}
+
+// =============================================================================
+// Permissionless Keeper Execution Loop
+// =============================================================================
+
+export interface KeeperRunnerConfig {
+  rpcUrl: string
+  programId?: PublicKey
+  keypair: Keypair
+  /** Default false (dry-run safe). Must pass explicit --execute to submit live transactions. */
+  execute: boolean
+  /** Minimum wallet balance floor in SOL (default 0.25 SOL to protect 331n sidecar). */
+  floorSol?: number
+  minProfitLamports?: bigint
+  estimatedTxFeeLamports?: bigint
+  computeUnitLimit?: number
+  priorityMicroLamports?: number
+  intervalMs?: number
+  logger?: (entry: Record<string, unknown>) => void
+}
+
+export interface KeeperActionReport {
+  kind: PlannedCrankAction['kind']
+  targetAccount: string
+  description: string
+  wireBytes: number
+  headerHex: string
+  expectedBountyLamports: string
+  netProfitLamports: string
+  simulatedOk: boolean
+  unitsConsumed: number
+  submitted: boolean
+  signature?: string
+  error?: string
+}
+
+export interface KeeperCycleSummary {
+  timestamp: string
+  slot: number
+  epoch: number
+  keeper: string
+  balanceSol: number
+  floorSol: number
+  floorBlocked: boolean
+  discovered: {
+    hasConfig: boolean
+    launchedLsts: number
+    wrapVaults: number
+    managedPairs: number
+  }
+  plannedCount: number
+  reports: KeeperActionReport[]
+}
+
+export class ToroKeeperRunner {
+  private readonly connection: Connection
+  private readonly programId: PublicKey
+  private readonly floorSol: number
+  private readonly logger: (entry: Record<string, unknown>) => void
+  private stopped = false
+
+  constructor(private readonly config: KeeperRunnerConfig) {
+    this.connection = new Connection(config.rpcUrl, 'confirmed')
+    this.programId = config.programId ?? TORO_PROTOCOL_PROGRAM_ID
+    this.floorSol = config.floorSol ?? DEFAULT_SOL_DEPLOY_FLOOR_SOL
+    this.logger = config.logger ?? ((entry) => console.log(JSON.stringify(entry)))
+  }
+
+  public stop(): void {
+    this.stopped = true
+  }
+
+  public buildSignedActionTxV1(
+    action: PlannedCrankAction,
+    recentBlockhash: string,
+  ): { wireBytes: Uint8Array; headerHex: string; signatureBase58: string } {
+    const cuLimit = this.config.computeUnitLimit ?? 400_000
+    const priorityMicro = this.config.priorityMicroLamports ?? 0
+    const priorityFeeLamports =
+      priorityMicro > 0 ? BigInt(Math.ceil((cuLimit * priorityMicro) / 1_000_000)) : undefined
+
+    const compiled = compileAndSignTransactionV1({
+      feePayer: this.config.keypair,
+      recentBlockhash,
+      instructions: action.instructions,
+      config: {
+        computeUnitLimit: cuLimit,
+        priorityFeeLamports,
+      },
+    })
+    const inspected = inspectTransactionV1Wire(compiled.signedTxBytes)
+    if (!inspected.ok || inspected.totalBytes > V1_MAX_TX_BYTES) {
+      throw new Error(`Compiled tx exceeded 4,096 B limit or invalid 0x81 header: ${inspected.totalBytes} B`)
+    }
+    return {
+      wireBytes: compiled.signedTxBytes,
+      headerHex: `0x${inspected.versionByte.toString(16)}`,
+      signatureBase58: compiled.signatureBase58,
+    }
+  }
+
+  public async runOnce(preloadedState?: DiscoveredProtocolState): Promise<KeeperCycleSummary> {
+    const keeperPubkey = this.config.keypair.publicKey
+    const balanceLamports = BigInt(await this.connection.getBalance(keeperPubkey, 'confirmed'))
+    const floorCheck = checkSidecarBalanceFloor(balanceLamports, this.floorSol)
+
+    const state = preloadedState ?? (await discoverProtocolAccounts(this.connection, this.programId))
+
+    const summary: KeeperCycleSummary = {
+      timestamp: new Date().toISOString(),
+      slot: state.slot,
+      epoch: state.epoch,
+      keeper: keeperPubkey.toBase58(),
+      balanceSol: Number(balanceLamports) / LAMPORTS_PER_SOL,
+      floorSol: this.floorSol,
+      floorBlocked: !floorCheck.allowed,
+      discovered: {
+        hasConfig: Boolean(state.protocolConfig),
+        launchedLsts: state.launchedLsts.length,
+        wrapVaults: state.wrapVaults.length,
+        managedPairs: state.managedPairs.length,
+      },
+      plannedCount: 0,
+      reports: [],
+    }
+
+    if (!floorCheck.allowed) {
+      this.logger({
+        event: 'keeper_floor_guard_blocked',
+        keeper: summary.keeper,
+        balanceSol: summary.balanceSol,
+        floorSol: summary.floorSol,
+        execute: this.config.execute,
+      })
+      return summary
+    }
+
+    const plannerOptions: PlannerOptions = {
+      keeper: keeperPubkey,
+      estimatedTxFeeLamports: this.config.estimatedTxFeeLamports ?? 5_000n,
+      minProfitLamports: this.config.minProfitLamports ?? 10_000n,
+    }
+    const planned = planProfitableCranks(state, plannerOptions)
+    summary.plannedCount = planned.length
+
+    if (planned.length === 0) {
+      this.logger({
+        event: 'keeper_cycle_idle',
+        slot: state.slot,
+        epoch: state.epoch,
+        discovered: summary.discovered,
+      })
+      return summary
+    }
+
+    const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash('confirmed')
+
+    for (const action of planned) {
+      if (this.stopped) break
+      const built = this.buildSignedActionTxV1(action, blockhash)
+      const sim = await simulateTransactionV1(this.config.rpcUrl, built.wireBytes)
+      const report: KeeperActionReport = {
+        kind: action.kind,
+        targetAccount: action.targetAccount.toBase58(),
+        description: action.description,
+        wireBytes: built.wireBytes.length,
+        headerHex: built.headerHex,
+        expectedBountyLamports: action.profitability.expectedBountyLamports.toString(),
+        netProfitLamports: action.profitability.netProfitLamports.toString(),
+        simulatedOk: sim.ok,
+        unitsConsumed: sim.unitsConsumed,
+        submitted: false,
+      }
+
+      if (!sim.ok) {
+        report.error = typeof sim.err === 'string' ? sim.err : JSON.stringify(sim.err)
+      } else if (this.config.execute) {
+        try {
+          const sig = await sendTransactionV1(this.config.rpcUrl, built.wireBytes)
+          await this.connection.confirmTransaction(
+            { signature: sig, blockhash, lastValidBlockHeight },
+            'confirmed',
+          )
+          report.submitted = true
+          report.signature = sig
+        } catch (err) {
+          report.error = err instanceof Error ? err.message : String(err)
+        }
+      }
+
+      summary.reports.push(report)
+      this.logger({ event: 'keeper_action', execute: this.config.execute, ...report })
+    }
+
+    return summary
+  }
+
+  public async runLoop(): Promise<void> {
+    const intervalMs = Math.max(this.config.intervalMs ?? 15_000, 2_000)
+    while (!this.stopped) {
+      try {
+        await this.runOnce()
+      } catch (err) {
+        this.logger({
+          event: 'keeper_cycle_error',
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+      if (this.stopped) break
+      await new Promise((resolve) => setTimeout(resolve, intervalMs))
+    }
+  }
+}

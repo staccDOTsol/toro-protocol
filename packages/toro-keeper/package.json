@@ -1,0 +1,62 @@
+{
+  "name": "@staccdot/toro-keeper",
+  "version": "0.1.0",
+  "description": "Open-source permissionless program keeper for toro-protocol (Anchor v2): auto-discovery, 60/40 cranks, AutoTwap fee levers, floor-anchored ManageLiq, 50/50 Width-vs-Depth handle_graph (Tier 0/1/2), and 1x <=4KB TransactionV1 (0x81) execution.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/staccDOTsol/toro-protocol.git",
+    "directory": "packages/toro-keeper"
+  },
+  "homepage": "https://torosol.fun",
+  "keywords": [
+    "solana",
+    "anchor-v2",
+    "toro-protocol",
+    "torosol",
+    "keeper",
+    "mev",
+    "defi",
+    "token-2022",
+    "transaction-v1",
+    "whirlpool",
+    "pyth"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "toro-keeper": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "test": "bun test tests/keeper.test.ts",
+    "start": "node dist/cli.js",
+    "prepublishOnly": "npm run clean && npm run build && npm run test"
+  },
+  "dependencies": {
+    "@solana/spl-token": "^0.4.9",
+    "@solana/web3.js": "^1.95.8",
+    "bs58": "^6.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3"
+  }
+}

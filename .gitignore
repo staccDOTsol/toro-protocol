@@ -1,0 +1,24 @@
+# Rust / Anchor / SBF build artifacts
+target/
+**/target/
+vendor/
+
+# Node / Bun dependencies & build artifacts
+node_modules/
+**/node_modules/
+packages/*/dist/
+*.tsbuildinfo
+*.tgz
+
+# Secrets, keys, environment & local state
+.env
+.env.*
+!.env.example
+*keypair*.json
+*.key
+*.pem
+state/
+
+# Logs & OS junk
+*.log
+.DS_Store

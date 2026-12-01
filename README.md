@@ -1,0 +1,67 @@
+# toro-protocol
+
+Single unified **Anchor v2 (`anchor-lang = "=2.0.0-rc.4"`, Pinocchio `#![no_std]`)** protocol on Solana Mainnet combining:
+
+1. **Appreciating-Floor StakePool LST Launchpad** (`programs/toro-protocol/src/launchpad.rs`): permissionless launch of Token-2022 transfer-fee SPL/Sanctum StakePool LSTs with on-chain `FeeLever` (`AutoTwap` / `Hybrid` / `CreatorSet`) and permanent `burnt-toroSOL` sink.
+2. **Recursive PR #694 Appreciating Token-Wrap** (`programs/toro-protocol/src/wrap.rs`): `escrow / wrapped_supply` monotonic floor pricing for any SPL or Token-2022 asset (including recursive multi-layer wrapping, e.g. `USDC -> toroUSDC -> toro2USDC`), creator deposit/wrap referral incentives, and permissionless harvest-and-burn cranks.
+3. **0-Custody `60/40` POL & Conditional `50/50` Graph Engine** (`programs/toro-protocol/src/liq_manager.rs`): mandatory PDA-owned `Asset / toroSOL` Orca Whirlpool pairing (`60%` permanent burn / `40%` LP depth), floor-anchored recentering, adaptive LP fee levers, and `handle_graph` (disc `30`) conditional `50/50` Width-vs-Depth expansion across Tier 0 (`PreferredMember`), Tier 1 (`12Nqk2jy` `proto25` Empire), and Tier 2 (Pyth-verified canonical Orca pools).
+4. **Permissionless OKX PR #4 LST & Composed Router** (`programs/toro-protocol/src/router.rs`): zero-registry `wSOL <-> SPL/T22 LST`, atomic `LST_A <-> LST_B`, and composed `wSOL <-> toroSOL <-> wrapped/launched` swaps with post-CPI balance-delta slippage enforcement and `SlotReferenceFee` (PR #1508) quadratic bot-repetition protection.
+5. **1x Atomic `<= 4,096 B` Solana `TransactionV1` (`0x81`) + Truncation-Proof `emit_cpi!`**: every user and keeper flow executes in a single atomic `TransactionV1` and emits self-CPI events indexed live at **[https://torosol.fun](https://torosol.fun)**.
+
+## Live Mainnet Deployment
+
+| Item | Mainnet Value |
+|---|---|
+| Program ID | [`toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG`](https://solscan.io/account/toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG) |
+| ProgramData | [`4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw`](https://solscan.io/account/4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw) |
+| Deploy Slot / Size | Slot `476023942` · `729,864` bytes · SHA-256 `e35d6f41fb9850c1b87ef00a2f77d9acf191d2c40198bf0a73b808de7fba175d` |
+| Deploy Transaction | [`3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR`](https://solscan.io/tx/3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR) |
+| `ProtocolConfig` PDA | [`5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf`](https://solscan.io/account/5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf) (`MostAggro`) |
+| `RouterConfig` PDA | [`3fQJyGME4AJrfTCYUh1s6zP4mNGmfio7KW5hLM61UoC6`](https://solscan.io/account/3fQJyGME4AJrfTCYUh1s6zP4mNGmfio7KW5hLM61UoC6) |
+| Flagship `toroSOL` Mint | [`Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt`](https://solscan.io/account/Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt) |
+| Live App & Explorer | [https://torosol.fun](https://torosol.fun) |
+
+### Confirmed Mainnet Gate 3 E2E Receipts (`24 / 24` Txs)
+
+Full catalog of every confirmed mainnet transaction, created mint, StakePool, `WrapVault`, `ManagedPair`, Orca Whirlpool, `0x81` wire size, CU count, and decoded `emit_cpi!` event:
+
+- Markdown report: [docs/MAINNET_E2E_RECEIPTS.md](docs/MAINNET_E2E_RECEIPTS.md)
+- Machine-readable JSON: [receipts/mainnet_e2e_catalog.json](receipts/mainnet_e2e_catalog.json)
+- Reproducible script: [scripts/mainnet_e2e_litany.ts](scripts/mainnet_e2e_litany.ts)
+
+Highlights proved live on mainnet (`100%` `0x81` `TransactionV1`, max `1,421 B <= 4,096 B`):
+- **Recursive PR #694 Shield Stack**: `USDC` -> `toroUSDC` (`FYyD1er1MQAquZBfncbVbUcoQyrcucyMLrpMTQnUwwG4`, `1.000000 -> 1.010452 USDC`, `+1.05%`) -> `toro2USDC` (`3Sa4PBbWekqtzRZ4ks8zXAyjtgR2fANCFY8nFwWkzKde`, `1.000000 -> 1.017923 toroUSDC`, `+1.79%`) = **`1.028562x` stacked USDC floor (`+2.86%`)**.
+- **Live T22 Transfer-Fee StakePool LST Launch**: `ARpP8tFULRYiqoMmdAi4yMycVEuqgBnMkUbj8qBmE1av` on Sanctum `SP12tWFx...` StakePool `75h5aG9VPdsVrE9jjUF79zVJJgvQMdLmyHP76RUFGyrh` (`1.000000 -> 1.015192 SOL`, `+1.52%`) + atomic OKX PR #4 `swap_lst_to_lst` into `toroSOL`.
+- **0-Custody `toroUSDC / toroSOL` POL & `handle_graph` (disc `30`)**: `ManagedPair` `DnNSoB1KQrrue2rZdjDgc8eYxBU7KnE1o4AQDZPZ3LNr`, core Whirlpool `AowCFrJnuwXFCqXrukTpnrAwUsN8TjKcLLWdDg5ENrW6`, and Tier-0 `PreferredMember` Width edge `toro2USDC / toroSOL` (`BDVSAJqju1thg2KtCn3ei3QLpjqFoyKeTTo24XzzKwh8`) expanded via [`5Zfsb9qPVK...`](https://solscan.io/tx/5Zfsb9qPVKcRpTnjLjgEjpouagQ7ewySoiGpW8PCp3inkt3YYF5eyxy3rQZs5gMBwFHY6ChaDCF82DAAoH6zNDsB).
+
+## Repository Layout
+
+| Path | Description |
+|---|---|
+| `programs/toro-protocol/` | Unified Anchor v2 (Pinocchio) on-chain program (`launchpad`, `wrap`, `liq_manager`, `router`, `fee_levers`, `slot_ref_fee`, `cpi`, `state`) + `lean-svm-jit` / `litesvm` adversarial SBF tests |
+| `crates/toro-common/` | Shared `#![no_std]` math, StakePool/T22/Orca layouts, PR #694 rate math, `FeeLever` TWAP ring buffer, and PR #1508 `SlotReferenceFee` ratchet |
+| `packages/toro-keeper/` | Standalone open-source permissionless keeper CLI & SDK ([`@staccdot/toro-keeper`](packages/toro-keeper/README.md)) |
+| `adapters/` | Zero-registry aggregator adapters ([adapters/toro_router.rs](adapters/toro_router.rs), [adapters/toro_router.ts](adapters/toro_router.ts)) matching OKX PR #4 ergonomics |
+| `scripts/` | Mainnet E2E litany & receipt cataloguer ([scripts/mainnet_e2e_litany.ts](scripts/mainnet_e2e_litany.ts)) |
+| `docs/` | Mainnet receipts, Anchor v2 build guide, PR #694 / PR #1508 / PR #4 technical specs, and `lean-svm-jit` Anchor v2 patch |
+| `receipts/` | Structured JSON receipt catalog (`mainnet_e2e_catalog.json`) |
+
+## Build & Test
+
+Tests execute against **[`staccDOTsol/lean-svm-jit`](https://github.com/staccDOTsol/lean-svm-jit)** (pinned to [`adb5947`](https://github.com/staccDOTsol/lean-svm-jit/commit/adb594757eb6d47e99a3c277b7dd648458646b91) with Anchor v2 SIMD-0321 `r2`, `sol_curve_validate_point`, `CreateAccountAllowPrefund`, and `sol_log_data` support) and cross-check differentially against Agave `litesvm`.
+
+```bash
+# Build the Anchor v2 SBF binary (requires Solana platform-tools v1.57+ for rustc 1.95 MSRV)
+cargo build-sbf --tools-version v1.57 --manifest-path programs/toro-protocol/Cargo.toml
+
+# Run all unit + lean-svm-jit / LiteSVM integration & adversarial tests
+cargo test --workspace
+
+# Build & test the permissionless keeper CLI/SDK
+cd packages/toro-keeper
+npm install && npm run typecheck && npm run build && npm test
+```
+
+## License
+
+Apache-2.0 (on-chain workspace) / MIT (`packages/toro-keeper`).
