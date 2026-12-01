@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 import { PublicKey } from '@solana/web3.js'
 import { DEFAULT_SOL_DEPLOY_FLOOR_SOL, TORO_PROTOCOL_PROGRAM_ID } from './constants.js'
+import {
+  DEFAULT_PROCEEDS_SPLIT_BPS,
+  DEFAULT_PROCEEDS_SPLIT_MIN_USD,
+  MAX_PROCEEDS_SPLIT_BPS,
+  MAX_PROCEEDS_SPLIT_USD,
+  MIN_PROCEEDS_SPLIT_USD,
+} from './proceeds_split.js'
 import { ToroKeeperRunner, loadKeeperKeypair } from './runner.js'
 import { generateLaunchdPlist } from './splice.js'
 
@@ -18,6 +25,10 @@ export interface ParsedCliOptions {
   allowWlMaintenanceCranks: boolean
   enableV21Extensions: boolean
   maintenanceCooldownMs: number
+  proceedsSplitRecipient?: PublicKey
+  proceedsSplitBps: number
+  proceedsSplitMinUsd: number
+  proceedsSplitStatePath?: string
   printLaunchd: boolean
   help: boolean
 }
@@ -44,6 +55,10 @@ export function formatCliHelp(): string {
     '  --no-wl-maintenance              Disable explicit-WL maintenance cranks (pure +EV bounties only)',
     '  --no-v21                         Disable v2.1 trailing accounts / disc 31 extensions',
     '  --maintenance-cooldown-ms <ms>   Per-target WL maintenance cooldown in ms (default 120000)',
+    '  --proceeds-split-recipient <pk>  Optional SOL proceeds-split recipient pubkey (disabled if omitted)',
+    `  --proceeds-split-bps <n>         Optional proceeds-split rate in bps (default ${DEFAULT_PROCEEDS_SPLIT_BPS})`,
+    `  --proceeds-split-min-usd <n>     Minimum USD batch size before SOL flush (default ${DEFAULT_PROCEEDS_SPLIT_MIN_USD.toFixed(2)})`,
+    '  --proceeds-split-state <path>    Optional JSON ledger path for proceeds-split accruals',
     '  --print-launchd                  Print macOS launchd sidecar plist template and exit',
     '  -h, --help                       Show this help message',
   ].join('\n')
@@ -67,6 +82,14 @@ export function parseCliArgs(
   let allowWlMaintenanceCranks = true
   let enableV21Extensions = true
   let maintenanceCooldownMs = 120_000
+  let proceedsSplitRecipientStr = env.TORO_PROCEEDS_SPLIT_RECIPIENT?.trim() || undefined
+  let proceedsSplitBps = env.TORO_PROCEEDS_SPLIT_BPS?.trim()
+    ? Number(env.TORO_PROCEEDS_SPLIT_BPS.trim())
+    : DEFAULT_PROCEEDS_SPLIT_BPS
+  let proceedsSplitMinUsd = env.TORO_PROCEEDS_SPLIT_MIN_USD?.trim()
+    ? Number(env.TORO_PROCEEDS_SPLIT_MIN_USD.trim())
+    : DEFAULT_PROCEEDS_SPLIT_MIN_USD
+  let proceedsSplitStatePath = env.TORO_PROCEEDS_SPLIT_STATE?.trim() || undefined
   let printLaunchd = false
   let help = false
 
@@ -164,6 +187,36 @@ export function parseCliArgs(
         i += 1
         break
       }
+      case '--proceeds-split-recipient':
+        proceedsSplitRecipientStr = nextValue(i, arg)
+        i += 1
+        break
+      case '--proceeds-split-bps': {
+        const parsed = Number(nextValue(i, arg))
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_PROCEEDS_SPLIT_BPS) {
+          throw new Error(
+            `Invalid --proceeds-split-bps value (must be integer 0..${MAX_PROCEEDS_SPLIT_BPS}): ${argv[i + 1]}`,
+          )
+        }
+        proceedsSplitBps = parsed
+        i += 1
+        break
+      }
+      case '--proceeds-split-min-usd': {
+        const parsed = Number(nextValue(i, arg))
+        if (!Number.isFinite(parsed) || parsed < MIN_PROCEEDS_SPLIT_USD || parsed > MAX_PROCEEDS_SPLIT_USD) {
+          throw new Error(
+            `Invalid --proceeds-split-min-usd value (must be ${MIN_PROCEEDS_SPLIT_USD}..${MAX_PROCEEDS_SPLIT_USD}): ${argv[i + 1]}`,
+          )
+        }
+        proceedsSplitMinUsd = parsed
+        i += 1
+        break
+      }
+      case '--proceeds-split-state':
+        proceedsSplitStatePath = nextValue(i, arg)
+        i += 1
+        break
       case '--print-launchd':
         printLaunchd = true
         break
@@ -174,6 +227,27 @@ export function parseCliArgs(
 
   if (sawDryRun && sawExecute) {
     throw new Error('Cannot pass both --dry-run and --execute')
+  }
+
+  if (!Number.isInteger(proceedsSplitBps) || proceedsSplitBps < 0 || proceedsSplitBps > MAX_PROCEEDS_SPLIT_BPS) {
+    throw new Error(`Invalid proceeds split bps (must be integer 0..${MAX_PROCEEDS_SPLIT_BPS}): ${proceedsSplitBps}`)
+  }
+  if (
+    !Number.isFinite(proceedsSplitMinUsd) ||
+    proceedsSplitMinUsd < MIN_PROCEEDS_SPLIT_USD ||
+    proceedsSplitMinUsd > MAX_PROCEEDS_SPLIT_USD
+  ) {
+    throw new Error(
+      `Invalid proceeds split minUsd (must be ${MIN_PROCEEDS_SPLIT_USD}..${MAX_PROCEEDS_SPLIT_USD}): ${proceedsSplitMinUsd}`,
+    )
+  }
+
+  let proceedsSplitRecipient: PublicKey | undefined
+  if (proceedsSplitRecipientStr) {
+    proceedsSplitRecipient = new PublicKey(proceedsSplitRecipientStr)
+    if (proceedsSplitRecipient.equals(PublicKey.default)) {
+      throw new Error('Invalid --proceeds-split-recipient: cannot be default/zero PublicKey')
+    }
   }
 
   return {
@@ -190,6 +264,10 @@ export function parseCliArgs(
     allowWlMaintenanceCranks,
     enableV21Extensions,
     maintenanceCooldownMs,
+    proceedsSplitRecipient,
+    proceedsSplitBps,
+    proceedsSplitMinUsd,
+    proceedsSplitStatePath,
     printLaunchd,
     help,
   }
@@ -235,6 +313,15 @@ async function main(): Promise<void> {
     allowWlMaintenanceCranks: opts.allowWlMaintenanceCranks,
     enableV21Extensions: opts.enableV21Extensions,
     maintenanceCooldownMs: opts.maintenanceCooldownMs,
+    proceedsSplit: opts.proceedsSplitRecipient
+      ? {
+          recipient: opts.proceedsSplitRecipient,
+          bps: opts.proceedsSplitBps,
+          minUsd: opts.proceedsSplitMinUsd,
+          statePath: opts.proceedsSplitStatePath,
+          priorityMicroLamports: opts.priorityMicroLamports > 0 ? opts.priorityMicroLamports : undefined,
+        }
+      : undefined,
   })
 
   process.on('SIGINT', () => runner.stop())

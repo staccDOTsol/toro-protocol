@@ -64,6 +64,8 @@ import {
   DiscoveredProtocolState,
   ParsedPythPriceUpdateV2,
   buildMemberMintMap,
+  computePairTwapReferencePriceX64,
+  computeSqrtPriceDeltaBps,
   verifyPythPriceFreshAndTight,
 } from './discovery.js'
 
@@ -1988,21 +1990,39 @@ export function planProfitableCranks(
       }
     }
 
+    // Shared OOR & Spot-vs-TWAP deviation evaluation (mirrors liq_manager::verify_spot_vs_twap_guard!)
+    const isOor = Boolean(wp && (wp.tickCurrentIndex < pair.tickLower || wp.tickCurrentIndex >= pair.tickUpper))
+    const twapRefPriceX64 = computePairTwapReferencePriceX64(pair)
+    const twapDevBps =
+      wp && twapRefPriceX64 !== null ? computeSqrtPriceDeltaBps(twapRefPriceX64, wp.sqrtPrice) : null
+    const twapGuardBlocked =
+      twapDevBps !== null && pair.maxSpotTwapDevBps > 0 && twapDevBps > pair.maxSpotTwapDevBps
+    const needsTwapWarm =
+      Boolean(wp) &&
+      (twapGuardBlocked || (typeof pair.twapCount === 'number' && pair.twapCount < 3))
+
     // C2. disc 24 crank_adaptive_fee (P3-4: never starved on keeperBountyPoolTorosol === 0 for WL pairs)
-    if (
-      wp &&
-      (pair.flags & PAIR_FLAG_HAS_FEE_AUTHORITY) !== 0 &&
-      state.unixTimestamp - pair.twapLastTimestamp >= 15n &&
+    // liq_manager::handle_crank_adaptive_fee ALWAYS records fresh twap_ring obs + updates last_floor_tick
+    // even when PAIR_FLAG_HAS_FEE_AUTHORITY is unset, so emit without fee-auth whenever TWAP needs warming!
+    const hasFeeAuth = (pair.flags & PAIR_FLAG_HAS_FEE_AUTHORITY) !== 0
+    const twapSpacingReady =
+      state.unixTimestamp - pair.twapLastTimestamp >= 15n && BigInt(state.slot) > pair.twapLastSlot
+    const feeAuthDiverged =
+      hasFeeAuth &&
+      wp !== undefined &&
       Math.abs(wp.tickCurrentIndex - pair.lastFloorTick) >= Math.max(pair.hysteresisTicks, pair.tickSpacing)
-    ) {
+    if (wp && twapSpacingReady && (needsTwapWarm || feeAuthDiverged)) {
       const bountyLamports =
         pair.keeperBountyPoolTorosol > 0n ? valLamports(pair.keeperBountyPoolTorosol, TOROSOL_MINT) : 0n
       const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
       if ((pair.keeperBountyPoolTorosol > 0n && prof.profitable) || (allowWlMaintenance && safety.whitelisted)) {
+        const warmSuffix = needsTwapWarm
+          ? `, twapWarm:dev=${twapDevBps ?? 'cold'}bp/${pair.maxSpotTwapDevBps}bp,count=${pair.twapCount ?? '?'}`
+          : ''
         actions.push({
           kind: 'crank_adaptive_fee',
           targetAccount: pair.address,
-          description: `crank_adaptive_fee on ManagedPair (spotTick=${wp.tickCurrentIndex}, floorTick=${pair.lastFloorTick})`,
+          description: `crank_adaptive_fee on ManagedPair (spotTick=${wp.tickCurrentIndex}, floorTick=${pair.lastFloorTick}${warmSuffix})`,
           instructions: [
             buildCrankAdaptiveFeeIx({
               caller: options.keeper,
@@ -2022,10 +2042,10 @@ export function planProfitableCranks(
     }
 
     // C3. disc 22 rebalance_range & P1-4 disc 23 recenter_to_floor (P3-4: unblocked at bounty === 0 for WL pairs)
-    const isOor = Boolean(wp && (wp.tickCurrentIndex < pair.tickLower || wp.tickCurrentIndex >= pair.tickUpper))
+    // Skip cleanly while spot diverges > maxSpotTwapDevBps so C2 crank_adaptive_fee warms TWAP first (0 Custom:6032 quarantine!)
     const rebalanceSlotReady = BigInt(state.slot) >= pair.lastRebalanceSlot + pair.minRebalanceSlots
     const rebalanceTsReady = state.unixTimestamp >= pair.lastRebalanceTs + pair.minCrankCooldownSecs
-    if (wp && isOor && rebalanceSlotReady && rebalanceTsReady) {
+    if (wp && isOor && rebalanceSlotReady && rebalanceTsReady && !twapGuardBlocked) {
       const bountyLamports =
         pair.keeperBountyPoolTorosol > 0n ? valLamports(pair.keeperBountyPoolTorosol, TOROSOL_MINT) : 0n
       const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
@@ -2091,7 +2111,7 @@ export function planProfitableCranks(
     }
 
     // C4. P1-4 disc 28 flush_protocol_sink (swaps pendingProtocolSinkAsset -> 100% burnt-toroSOL sink)
-    if (wp && pair.pendingProtocolSinkAsset > 0n && allowWlMaintenance && safety.whitelisted) {
+    if (wp && pair.pendingProtocolSinkAsset > 0n && allowWlMaintenance && safety.whitelisted && !twapGuardBlocked) {
       const sinkValueLamports = valLamports(pair.pendingProtocolSinkAsset, pair.assetMint)
       if (sinkValueLamports >= txFee * 2n) {
         const aToB = !pair.torosolIsA
@@ -2123,6 +2143,7 @@ export function planProfitableCranks(
     if (
       wp &&
       pair.pendingAddLiqAsset > 0n &&
+      !twapGuardBlocked &&
       (pair.pairKind === 0 ? Boolean(backingLst) : enableV21)
     ) {
       const assetVal = valLamports(pair.pendingAddLiqAsset, pair.assetMint)
@@ -2265,8 +2286,8 @@ export function planProfitableCranks(
             isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
             harvestableValueLamports: surplusValLamports,
           })
-        } else {
-          // Depth leg back into mandatory Asset/toroSOL Whirlpool
+        } else if (!twapGuardBlocked) {
+          // Depth leg back into mandatory Asset/toroSOL Whirlpool (TWAP-guarded in liq_manager.rs:6575-6582)
           const pdaAtaA = pair.torosolIsA ? pair.pairTorosolAta : pair.pairAssetAta
           const pdaAtaB = pair.torosolIsA ? pair.pairAssetAta : pair.pairTorosolAta
           const taLower = deriveWhirlpoolTickArrayPda(

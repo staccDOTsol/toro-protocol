@@ -10,6 +10,12 @@ import {
 } from './constants.js'
 import { DiscoveredProtocolState, discoverProtocolAccounts } from './discovery.js'
 import { PlannedCrankAction, PlannerOptions, planProfitableCranks } from './planner.js'
+import {
+  ProceedsSplitConfig,
+  ProceedsSplitFlushResult,
+  ProceedsSplitTracker,
+  computeCrankGrossSolLamports,
+} from './proceeds_split.js'
 import { summarizeProtocolSafety } from './safety.js'
 import { checkSidecarBalanceFloor } from './splice.js'
 import { V1_MAX_TX_BYTES, compileAndSignTransactionV1, inspectTransactionV1Wire } from './txv1.js'
@@ -138,6 +144,8 @@ export interface KeeperRunnerConfig {
   maxMaintenanceActionsPerCycle?: number
   /** Max toroSOL raw atoms to spend in a single disc 15 Dutch auction (default 0.5 toroSOL). */
   maxAuctionTorosolSpend?: bigint
+  /** Optional native SOL proceeds-split configuration (disabled when omitted). */
+  proceedsSplit?: ProceedsSplitConfig
   logger?: (entry: Record<string, unknown>) => void
 }
 
@@ -157,6 +165,8 @@ export interface KeeperActionReport {
   submitted: boolean
   isMaintenance?: boolean
   usedV20Fallback?: boolean
+  splitGrossLamports?: string
+  splitAccruedLamports?: string
   signature?: string
   error?: string
 }
@@ -179,6 +189,7 @@ export interface KeeperCycleSummary {
   }
   plannedCount: number
   reports: KeeperActionReport[]
+  proceedsSplitFlush?: ProceedsSplitFlushResult
 }
 
 export class ToroKeeperRunner {
@@ -195,12 +206,52 @@ export class ToroKeeperRunner {
   private readonly simQuarantineMs = 60_000
   /** Per-target cooldown map preventing rapid re-firing of WL maintenance cranks */
   private readonly maintenanceCooldownUntilMs = new Map<string, number>()
+  private readonly proceedsSplitTracker?: ProceedsSplitTracker
 
   constructor(private readonly config: KeeperRunnerConfig) {
     this.connection = new Connection(config.rpcUrl, 'confirmed')
     this.programId = config.programId ?? TORO_PROTOCOL_PROGRAM_ID
     this.floorSol = config.floorSol ?? DEFAULT_SOL_DEPLOY_FLOOR_SOL
     this.logger = config.logger ?? ((entry) => console.log(JSON.stringify(entry)))
+    if (config.proceedsSplit) {
+      this.proceedsSplitTracker = new ProceedsSplitTracker(config.proceedsSplit)
+    }
+  }
+
+  public getProceedsSplitTracker(): ProceedsSplitTracker | undefined {
+    return this.proceedsSplitTracker
+  }
+
+  private async maybeFlushProceedsSplit(): Promise<ProceedsSplitFlushResult | undefined> {
+    if (!this.proceedsSplitTracker) return undefined
+    const res = await this.proceedsSplitTracker.maybeFlush({
+      connection: this.connection,
+      signer: this.config.keypair,
+      floorSol: this.floorSol,
+      solUsd: this.cachedSolUsd,
+      execute: this.config.execute,
+    })
+    if (res.action !== 'nothing_pending' && res.action !== 'below_min_threshold') {
+      this.logger({
+        event: 'keeper_proceeds_split_flush',
+        action: res.action,
+        execute: res.execute,
+        recipient: res.recipient,
+        solUsd: res.solUsd,
+        minUsd: res.minUsd,
+        minSendLamports: res.minSendLamports.toString(),
+        pendingBeforeLamports: res.pendingBeforeLamports.toString(),
+        sendLamports: res.sendLamports.toString(),
+        pendingAfterLamports: res.pendingAfterLamports.toString(),
+        simOk: res.simOk,
+        broadcast: res.broadcast,
+        signature: res.signature,
+        unitsConsumed: res.unitsConsumed,
+        wireBytes: res.wireBytes,
+        error: res.error,
+      })
+    }
+    return res
   }
 
   private async refreshMarketPricingIfStale(): Promise<void> {
@@ -343,6 +394,7 @@ export class ToroKeeperRunner {
         safety: safetySummary,
         discovered: summary.discovered,
       })
+      summary.proceedsSplitFlush = await this.maybeFlushProceedsSplit()
       return summary
     }
 
@@ -487,12 +539,31 @@ export class ToroKeeperRunner {
         if (this.config.execute) {
           try {
             const sig = await sendTransactionV1(this.config.rpcUrl, built.wireBytes)
-            await this.connection.confirmTransaction(
+            const conf = await this.connection.confirmTransaction(
               { signature: sig, blockhash, lastValidBlockHeight },
               'confirmed',
             )
+            if (conf?.value?.err) {
+              throw new Error(`Confirmed crank failed on-chain (${sig}): ${JSON.stringify(conf.value.err)}`)
+            }
             report.submitted = true
             report.signature = sig
+            if (this.proceedsSplitTracker) {
+              const grossLamports = computeCrankGrossSolLamports(action)
+              if (grossLamports > 0n) {
+                const accrued = this.proceedsSplitTracker.accrueCrankSplit({
+                  signature: sig,
+                  kind: action.kind,
+                  targetAccount: action.targetAccount.toBase58(),
+                  grossLamports,
+                  dryRun: false,
+                })
+                if (accrued.accrued) {
+                  report.splitGrossLamports = accrued.grossLamports.toString()
+                  report.splitAccruedLamports = accrued.splitLamports.toString()
+                }
+              }
+            }
             for (const r of missingAtas) existingAtas.add(r.ata.toBase58())
             if (remainingHeadroomLamports > rentNeeded + txFee) {
               remainingHeadroomLamports -= rentNeeded + txFee
@@ -527,6 +598,7 @@ export class ToroKeeperRunner {
       })
     }
 
+    summary.proceedsSplitFlush = await this.maybeFlushProceedsSplit()
     return summary
   }
 

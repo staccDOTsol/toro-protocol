@@ -185,10 +185,21 @@ export interface DecodedWrapVault {
   twapMinObsSpacingSecs?: number
 }
 
+export interface PairTwapObservation {
+  timestamp: bigint
+  slot: bigint
+  cumPriceX64: bigint
+}
+
 export interface DecodedManagedPair {
   address: PublicKey
+  twapObs?: PairTwapObservation[]
+  twapLastPriceX64?: bigint
   twapLastTimestamp: bigint
   twapLastSlot: bigint
+  twapHead?: number
+  twapCount?: number
+  twapWindowSecs?: bigint
   whirlpoolFeeCurrentBps: number
   whirlpoolFeeMode: number
   burnSplitCurrentBps: number
@@ -593,17 +604,108 @@ export function decodeWrapVault(address: PublicKey, raw: Uint8Array): DecodedWra
   }
 }
 
+const TWAP_RING_LEN = 16
+const PAIR_TWAP_OBS_BYTES = 64
+const U128_MASK = (1n << 128n) - 1n
+const MIN_SQRT_PRICE_X64 = 4_295_048_016n
+const MAX_SQRT_PRICE_X64 = 79_226_673_515_401_279_992_447_579_055n
+
+function clampSqrtPriceX64(v: bigint): bigint {
+  if (v < MIN_SQRT_PRICE_X64) return MIN_SQRT_PRICE_X64
+  if (v > MAX_SQRT_PRICE_X64) return MAX_SQRT_PRICE_X64
+  return v
+}
+
+/**
+ * Mirrors `liq_manager::PairTwapRing::reference_price_x64` (liq_manager.rs:366-415):
+ * computes the time-weighted average `sqrt_price_x64` over `twapWindowSecs` when `count >= 2`,
+ * falling back to `twapLastPriceX64` when `count == 1` (or `elapsed <= 0`).
+ * Returns `null` if no valid observation exists (or if the caller did not decode the TWAP ring).
+ */
+export function computePairTwapReferencePriceX64(
+  pair: Pick<DecodedManagedPair, 'twapObs' | 'twapLastPriceX64' | 'twapHead' | 'twapCount' | 'twapWindowSecs'>,
+): bigint | null {
+  const count = pair.twapCount ?? 0
+  if (count <= 0) return null
+
+  const obs = pair.twapObs
+  const head = pair.twapHead ?? 0
+  const windowSecs = pair.twapWindowSecs && pair.twapWindowSecs > 0n ? pair.twapWindowSecs : 120n
+
+  if (count >= 2 && obs && obs.length >= TWAP_RING_LEN && head >= 0 && head < TWAP_RING_LEN) {
+    const latest = obs[head]!
+    const targetTs = latest.timestamp - windowSecs
+    let chosen = latest
+    const valid = Math.min(count, TWAP_RING_LEN)
+    for (let step = 1; step < valid; step += 1) {
+      const idx = (head + TWAP_RING_LEN - step) % TWAP_RING_LEN
+      const cand = obs[idx]!
+      if (cand.timestamp >= latest.timestamp) continue
+      chosen = cand
+      if (cand.timestamp <= targetTs) break
+    }
+    const elapsed = latest.timestamp - chosen.timestamp
+    if (elapsed > 0n) {
+      const dCum = (latest.cumPriceX64 - chosen.cumPriceX64) & U128_MASK
+      const avg = dCum / elapsed
+      if (avg > 0n) return clampSqrtPriceX64(avg)
+    }
+  }
+
+  const lastP = pair.twapLastPriceX64 ?? 0n
+  if (lastP >= MIN_SQRT_PRICE_X64 && lastP <= MAX_SQRT_PRICE_X64) {
+    return lastP
+  }
+  return null
+}
+
+/**
+ * Mirrors `liq_manager::price_delta_bps(sp1, sp2)` (liq_manager.rs:1964-1981) bit-for-bit:
+ * symmetric shift-normalized `((hi >> shift)^2 - (lo >> shift)^2) * 10_000 / (lo >> shift)^2`
+ * where `hi = max(sp1, sp2)` and `lo = min(sp1, sp2)`.
+ */
+export function computeSqrtPriceDeltaBps(refSqrtPriceX64: bigint, spotSqrtPriceX64: bigint): number {
+  if (refSqrtPriceX64 <= 0n || spotSqrtPriceX64 <= 0n) return Number.POSITIVE_INFINITY
+  if (refSqrtPriceX64 === spotSqrtPriceX64) return 0
+  const [hi, lo] =
+    spotSqrtPriceX64 > refSqrtPriceX64 ? [spotSqrtPriceX64, refSqrtPriceX64] : [refSqrtPriceX64, spotSqrtPriceX64]
+  const hiBits = hi.toString(2).length
+  const shift = hiBits > 56 ? BigInt(hiBits - 56) : 0n
+  const h = hi >> shift
+  const lRaw = lo >> shift
+  const l = lRaw > 0n ? lRaw : 1n
+  const h2 = h * h
+  const l2 = l * l
+  if (h2 <= l2) return 0
+  const bps = ((h2 - l2) * 10_000n) / l2
+  return bps > 1_000_000_000n ? 1_000_000_000 : Number(bps)
+}
+
 export function decodeManagedPair(address: PublicKey, raw: Uint8Array): DecodedManagedPair {
   const buf = toBuffer(raw)
   if (buf.length < MANAGED_PAIR_SIZE || !hasDiscriminator(buf, ACCOUNT_DISCRIM.ManagedPair)) {
     throw new Error(`Invalid ManagedPair account ${address.toBase58()} (len=${buf.length})`)
   }
+  const twapObs: PairTwapObservation[] = []
+  for (let i = 0; i < TWAP_RING_LEN; i += 1) {
+    const off = 8 + i * PAIR_TWAP_OBS_BYTES
+    twapObs.push({
+      timestamp: buf.readBigInt64LE(off),
+      slot: buf.readBigUInt64LE(off + 8),
+      cumPriceX64: readU128LE(buf, off + 16),
+    })
+  }
   return {
     address,
-    // PairTwapRing occupies 8..1072 (obs: 8..1032, last_price_x64: 1032..1048, last_timestamp: 1048..1056, last_slot: 1056..1064)
+    // PairTwapRing occupies 8..1072 (obs[16]: 8..1032, last_price_x64: 1032..1048, last_timestamp: 1048..1056, last_slot: 1056..1064, head: 1064, count: 1065)
+    twapObs,
+    twapLastPriceX64: readU128LE(buf, 1032),
     twapLastTimestamp: buf.readBigInt64LE(1048),
     twapLastSlot: buf.readBigUInt64LE(1056),
+    twapHead: buf.readUInt8(1064),
+    twapCount: buf.readUInt8(1065),
     // PairFeeLever whirlpool_fee_lever occupies 1072..1096 (twap_window_secs: 1072..1080, current_bps: 1080..1082, mode: 1094)
+    twapWindowSecs: buf.readBigInt64LE(1072),
     whirlpoolFeeCurrentBps: buf.readUInt16LE(1080),
     whirlpoolFeeMode: buf.readUInt8(1094),
     // PairFeeLever burn_split_lever occupies 1096..1120 (current_bps: 1104..1106)
@@ -798,8 +900,6 @@ export function decodeOrcaPosition(address: PublicKey, raw: Uint8Array): Decoded
     feeOwedB: buf.readBigUInt64LE(136),
   }
 }
-
-const U128_MASK = (1n << 128n) - 1n
 
 function subU128Wrap(a: bigint, b: bigint): bigint {
   return (a - b) & U128_MASK
