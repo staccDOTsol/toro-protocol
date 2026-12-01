@@ -1,9 +1,9 @@
 //! `toro-protocol` — Single Composable Anchor v2 (Pinocchio) Program.
 //!
 //! Unifies:
-//! - `launchpad` (`0..=9`, `50..=54`): StakePool Token-2022 transfer-fee LST launcher + `burnt-toroSOL` sink (`@launchpad-dev`)
+//! - `launchpad` (`0..=9`, `50..=56`): StakePool Token-2022 transfer-fee LST launcher + realtime Pool fees + `burnt-toroSOL` sink (`@launchpad-dev`)
 //! - `wrap` (`10..=19`): Any-SPL / Any-T22 PR #694 `escrow / wrapped_supply` wrapper (`@wrap-dev`)
-//! - `liq_manager` (`20..=29`): 0-custody mandatory `Asset / toroSOL` `60/40` burn-vs-add-liq & `manage_liq` (`@liq-manager-dev`)
+//! - `liq_manager` (`20..=31`): 0-custody mandatory `Asset / toroSOL` `60/40` burn-vs-add-liq, `manage_liq`, `handle_graph` & Width fee collection (`@liq-manager-dev`)
 //! - `router` (`33..=47`): Permissionless PR #4 `wSOL <-> LST`, `LST_A <-> LST_B`, composed wrap/toroSOL routing (`@router-dev`)
 //! - `fee_levers`: Unified `FeeLever` + reusable 16-slot `TwapRingBuffer` + 3-tier `AggroPreset` (`@launchpad-dev`)
 //! - `slot_ref_fee`: Native PR #1508 `SlotReferenceFee` quadratic repetition ratchet (`@launchpad-dev`)
@@ -358,6 +358,15 @@ pub mod toro_protocol {
         )
     }
 
+    #[discrim = 31]
+    pub fn collect_graph_edge_fees(
+        ctx: &mut Context<CollectGraphEdgeFees>,
+        hook_a_len: u8,
+        hook_b_len: u8,
+    ) -> Result<()> {
+        liq_manager::handle_collect_graph_edge_fees(ctx, hook_a_len, hook_b_len)
+    }
+
     // =========================================================================
     // Permissionless PR #4 & Composed Router (`33..=47`) — `@router-dev`
     // =========================================================================
@@ -463,22 +472,8 @@ pub mod toro_protocol {
     }
 
     #[discrim = 43]
-    pub fn crank_router_fee_lever(
-        ctx: &mut Context<CrankRouterFeeLever>,
-        observed_price_x64_lo: u64,
-        observed_price_x64_hi: u64,
-        floor_price_x64_lo: u64,
-        floor_price_x64_hi: u64,
-        fee_volume_delta: u64,
-    ) -> Result<()> {
-        router::handle_crank_router_fee_lever(
-            ctx,
-            observed_price_x64_lo,
-            observed_price_x64_hi,
-            floor_price_x64_lo,
-            floor_price_x64_hi,
-            fee_volume_delta,
-        )
+    pub fn crank_router_fee_lever(ctx: &mut Context<CrankRouterFeeLever>) -> Result<()> {
+        router::handle_crank_router_fee_lever(ctx)
     }
 
     #[discrim = 44]
@@ -563,5 +558,19 @@ pub mod toro_protocol {
         amount: u64,
     ) -> Result<()> {
         launchpad::handle_execute_transfer_hook_adapter(ctx, amount)
+    }
+
+    #[discrim = 55]
+    pub fn withdraw_sol_with_ratchet(
+        ctx: &mut Context<WithdrawSolWithRatchet>,
+        lst_amount: u64,
+        min_sol_out: u64,
+    ) -> Result<()> {
+        launchpad::handle_withdraw_sol_with_ratchet(ctx, lst_amount, min_sol_out)
+    }
+
+    #[discrim = 56]
+    pub fn accept_stake_pool_manager(ctx: &mut Context<AcceptStakePoolManager>) -> Result<()> {
+        launchpad::handle_accept_stake_pool_manager(ctx)
     }
 }

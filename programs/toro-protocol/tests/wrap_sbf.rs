@@ -42,16 +42,17 @@ use {
     },
     toro_protocol::{
         instruction as toro_ix,
+        liq_manager::ManagedPair,
         state::{
-            ActorRefCounter, ProtocolConfig, ACTOR_REF_SEED, PROTOCOL_CONFIG_SEED,
-            WRAP_ESCROW_SEED, WRAP_FEE_VAULT_SEED, WRAP_MINT_SEED, WRAP_TREASURY_SEED,
-            WRAP_VAULT_SEED,
+            ActorRefCounter, ProtocolConfig, ACTOR_REF_SEED, MANAGED_PAIR_SEED,
+            PROTOCOL_CONFIG_SEED, WRAP_ESCROW_SEED, WRAP_FEE_VAULT_SEED, WRAP_MINT_SEED,
+            WRAP_TREASURY_SEED, WRAP_VAULT_SEED,
         },
         wrap::{
             CreateWrappedMintParams, CreatorSetWrapLeversParams, WrapVault,
             T22_ACCOUNT_TRANSFER_FEE_HOOK_LEN, T22_ACCOUNT_TRANSFER_FEE_LEN,
-            T22_MINT_TRANSFER_FEE_HOOK_LEN, T22_MINT_TRANSFER_FEE_LEN, WRAP_SOL_BRIDGE_SEED,
-            WRAP_WSOL_UNWRAP_SEED,
+            T22_MINT_TRANSFER_FEE_HOOK_LEN, T22_MINT_TRANSFER_FEE_LEN, WRAP_FEE_FLAG_AUTO_STEP,
+            WRAP_FEE_FLAG_ENABLED, WRAP_SOL_BRIDGE_SEED, WRAP_WSOL_UNWRAP_SEED,
         },
     },
 };
@@ -428,7 +429,7 @@ fn default_wrap_params() -> CreateWrappedMintParams {
         burn_share_bps: 6_000,     // 60/40 default
         min_harvest_threshold: 1_000,
         auction_duration_secs: 100,
-        auction_start_price_torosol: 100_000,
+        auction_start_price_torosol: 10_000_000,
         auction_min_torosol_bid: 1_000,
         launch_fee_torosol: 0,
         enable_transfer_hook: 0, // DEX-safe {TransferFeeConfig} only (#707)
@@ -469,7 +470,7 @@ fn wrap_pr694_legacy_spl_full_lifecycle_and_dutch_auction_sink_on_lean_svm_jit()
             TOROSOL_MINT_PK,
             buyer_torosol.pubkey(),
             creator.pubkey(),
-            500_000,
+            20_000_000,
         )],
     )
     .expect("mint toroSOL to buyer");
@@ -821,23 +822,23 @@ fn wrap_pr694_legacy_spl_full_lifecycle_and_dutch_auction_sink_on_lean_svm_jit()
         )
     };
 
-    // Reject if max_torosol_in < 50_500
-    assert!(send_ix(&mut svm, &buyer, &[&buyer], &[build_buy_ix(50_499, 750)]).is_err());
+    // Reject if max_torosol_in < 5_000_500 (halfway from 10_000_000 -> 1_000!)
+    assert!(send_ix(&mut svm, &buyer, &[&buyer], &[build_buy_ix(5_000_499, 750)]).is_err());
 
     let toro_supply_before = read_mint_supply(&svm, &TOROSOL_MINT_PK);
-    let auction_meta = send_ix(&mut svm, &buyer, &[&buyer], &[build_buy_ix(60_000, 750)])
+    let auction_meta = send_ix(&mut svm, &buyer, &[&buyer], &[build_buy_ix(6_000_000, 750)])
         .expect("buy_protocol_fees_with_torosol ok");
     let toro_supply_after = read_mint_supply(&svm, &TOROSOL_MINT_PK);
 
-    // Exact 50_500 toroSOL permanently burned + BOTH ToroSolBurnedToSink & auction emit_cpi!
+    // Exact 5_000_500 toroSOL permanently burned + BOTH ToroSolBurnedToSink & auction emit_cpi!
     assert_eq!(count_emit_cpi_events(&auction_meta), 2, "must emit_cpi! ToroSolBurnedToSink + Auction");
-    assert_eq!(toro_supply_before - toro_supply_after, 50_500);
+    assert_eq!(toro_supply_before - toro_supply_after, 5_000_500);
     assert_eq!(read_token_amount(&svm, &buyer_usdc.pubkey()), 750);
     assert_eq!(read_token_amount(&svm, &treasury), 0);
-    assert_eq!(read_protocol_config(&svm, &config_pda).total_torosol_burned, 50_500);
+    assert_eq!(read_protocol_config(&svm, &config_pda).total_torosol_burned, 5_000_500);
     let v_after = read_wrap_vault(&svm, &vault_pda);
-    assert_eq!(v_after.total_torosol_burned, 50_500);
-    assert_eq!(v_after.auction_start_price_torosol, 101_000); // self-calibrated 2x!
+    assert_eq!(v_after.total_torosol_burned, 5_000_500);
+    assert_eq!(v_after.auction_start_price_torosol, 10_001_000); // self-calibrated 2x!
 
     // 11. Adversarial #766 #2: Dust-griefing `protocol_fee_treasury` with 1 atom + waiting > auction_duration
     //     MUST STILL reset `auction_start_ts` on real harvest so attacker CANNOT drain at floor in same slot!
@@ -2188,4 +2189,981 @@ fn wrap_recursive_pr694_shield_stacking_base_to_wrap1_to_wrap2_on_lean_svm_jit()
         "WRAP_RECURSIVE_SHIELD_STACKING_OK depth1=1 depth2=2 floor1={e1}/{s1} floor2={e2}/{s2} stacked_bps={} torosol_burned=2200",
         ((e1 * e2 * 10_000) / (s1 * s2))
     );
+}
+
+#[test]
+fn wrap_v21_60_40_auto_lp_credit_and_burn_share_cap_on_lean_svm_jit() {
+    use anchor_lang::Discriminator;
+
+    let mut svm = setup_lean_svm();
+    let creator = Keypair::new();
+    let alice = Keypair::new();
+    let bob = Keypair::new();
+    let cranker = Keypair::new();
+    for kp in [&creator, &alice, &bob, &cranker] {
+        svm.airdrop(&addr(&kp.pubkey()), 10_000_000_000).unwrap();
+    }
+    let (config_pda, event_auth) = init_protocol(&mut svm, &creator);
+    let usdc_mint = create_spl_mint(&mut svm, &creator, 6);
+    let (vault_pda, wrapped_mint, escrow, fee_vault, treasury) =
+        derive_wrap_pdas(&usdc_mint.pubkey(), 42);
+
+    // 1. P2-5 (#924): `burn_share_bps > 9_000` (e.g. 9_001 or 10_000 = 0% Auto-LP) MUST REJECT!
+    let make_create = |burn_bps: u16| {
+        let mut p = default_wrap_params();
+        p.aggro_preset = AggroPreset::MostAggro as u8; // 300 bps T22 transfer fee
+        p.wrap_referral_bps = 0;
+        p.creator_harvest_bps = 0;
+        p.crank_tip_bps = 50;
+        p.burn_share_bps = burn_bps;
+        let data = toro_ix::CreateWrappedMint {
+            vault_id: 42,
+            params: p,
+        }
+        .data();
+        Instruction::new_with_bytes(
+            TORO_PROTOCOL_PK,
+            &data,
+            vec![
+                AccountMeta::new(creator.pubkey(), true),
+                AccountMeta::new(config_pda, false),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new_readonly(usdc_mint.pubkey(), false),
+                AccountMeta::new(wrapped_mint, false),
+                AccountMeta::new(escrow, false),
+                AccountMeta::new(fee_vault, false),
+                AccountMeta::new(treasury, false),
+                AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+                AccountMeta::new_readonly(TOKEN_2022_PK, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_PK, false),
+                AccountMeta::new_readonly(event_auth, false),
+                AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+            ],
+        )
+    };
+    assert!(
+        send_ix(&mut svm, &creator, &[&creator], &[make_create(9_001)]).is_err(),
+        "P2-5: burn_share_bps = 9_001 must reject!"
+    );
+    assert!(
+        send_ix(&mut svm, &creator, &[&creator], &[make_create(10_000)]).is_err(),
+        "P2-5: burn_share_bps = 10_000 (0% Auto-LP) must reject!"
+    );
+    send_ix(&mut svm, &creator, &[&creator], &[make_create(6_000)])
+        .expect("create WrapVault with 60/40 burn_share_bps=6000 ok");
+    assert_eq!(read_wrap_vault(&svm, &vault_pda).burn_share_bps, 6_000);
+    assert_eq!(read_wrap_vault(&svm, &vault_pda).managed_pair, Address::default());
+
+    // 2. Seed canonical ManagedPair PDA `["managed-pair", wrapped_mint]` + its PDA-owned `pair_asset_ata`
+    //    AND a spoofed auxiliary PDA-owned token account (#936 regression!).
+    let (managed_pair_pda, mp_bump) =
+        Pubkey::find_program_address(&[MANAGED_PAIR_SEED, wrapped_mint.as_ref()], &TORO_PROTOCOL_PK);
+    let pair_asset_ata = create_token_account(
+        &mut svm,
+        &creator,
+        TOKEN_2022_PK,
+        wrapped_mint,
+        managed_pair_pda,
+        T22_ACCOUNT_TRANSFER_FEE_LEN as u64,
+    );
+    let spoof_pair_ata = create_token_account(
+        &mut svm,
+        &creator,
+        TOKEN_2022_PK,
+        wrapped_mint,
+        managed_pair_pda,
+        T22_ACCOUNT_TRANSFER_FEE_LEN as u64,
+    );
+    let mut mp_bytes = vec![0u8; 8 + core::mem::size_of::<ManagedPair>()];
+    mp_bytes[0..8].copy_from_slice(ManagedPair::DISCRIMINATOR);
+    {
+        let mp: &mut ManagedPair = bytemuck::from_bytes_mut(&mut mp_bytes[8..]);
+        mp.asset_mint = addr(&wrapped_mint);
+        mp.torosol_mint = TOROSOL_MINT;
+        mp.backing_account = addr(&vault_pda);
+        mp.backing_program = addr(&TORO_PROTOCOL_PK);
+        mp.pair_asset_ata = addr(&pair_asset_ata.pubkey());
+        mp.asset_decimals = 6;
+        mp.bump = mp_bump;
+    }
+    svm.set_account(
+        addr(&managed_pair_pda),
+        Account {
+            lamports: 20_000_000,
+            data: mp_bytes,
+            owner: addr(&TORO_PROTOCOL_PK),
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .expect("seed canonical ManagedPair");
+
+    // 3. Alice wraps 1_000_000 USDC and transfers 500_000 wrapped -> Bob (300bp = 15_000 withheld!)
+    let alice_usdc = create_token_account(&mut svm, &creator, TOKEN_PROGRAM_PK, usdc_mint.pubkey(), alice.pubkey(), 165);
+    let alice_w = create_token_account(&mut svm, &creator, TOKEN_2022_PK, wrapped_mint, alice.pubkey(), T22_ACCOUNT_TRANSFER_FEE_LEN as u64);
+    let bob_w = create_token_account(&mut svm, &creator, TOKEN_2022_PK, wrapped_mint, bob.pubkey(), T22_ACCOUNT_TRANSFER_FEE_LEN as u64);
+    let cranker_w = create_token_account(&mut svm, &creator, TOKEN_2022_PK, wrapped_mint, cranker.pubkey(), T22_ACCOUNT_TRANSFER_FEE_LEN as u64);
+    send_ix(
+        &mut svm,
+        &creator,
+        &[&creator],
+        &[ix_mint_to(TOKEN_PROGRAM_PK, usdc_mint.pubkey(), alice_usdc.pubkey(), creator.pubkey(), 2_000_000)],
+    )
+    .unwrap();
+
+    let mut wrap_d = vec![11u8];
+    wrap_d.extend_from_slice(&1_000_000u64.to_le_bytes());
+    wrap_d.extend_from_slice(&1_000_000u64.to_le_bytes());
+    send_ix(
+        &mut svm,
+        &alice,
+        &[&alice],
+        &[Instruction::new_with_bytes(
+            TORO_PROTOCOL_PK,
+            &wrap_d,
+            vec![
+                AccountMeta::new_readonly(alice.pubkey(), true),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new(usdc_mint.pubkey(), false),
+                AccountMeta::new(wrapped_mint, false),
+                AccountMeta::new(escrow, false),
+                AccountMeta::new(alice_usdc.pubkey(), false),
+                AccountMeta::new(alice_w.pubkey(), false),
+                AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+                AccountMeta::new_readonly(TOKEN_2022_PK, false),
+                AccountMeta::new_readonly(event_auth, false),
+                AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+            ],
+        )],
+    )
+    .expect("wrap 1_000_000 ok");
+    send_ix(
+        &mut svm,
+        &alice,
+        &[&alice],
+        &[ix_transfer_checked(TOKEN_2022_PK, alice_w.pubkey(), wrapped_mint, bob_w.pubkey(), alice.pubkey(), 500_000, 6)],
+    )
+    .expect("transfer 500_000 wrapped ok");
+
+    let build_crank_with_tail = |tail: Vec<AccountMeta>| {
+        let mut metas = vec![
+            AccountMeta::new_readonly(cranker.pubkey(), true),
+            AccountMeta::new(config_pda, false),
+            AccountMeta::new(vault_pda, false),
+            AccountMeta::new(usdc_mint.pubkey(), false),
+            AccountMeta::new(wrapped_mint, false),
+            AccountMeta::new(escrow, false),
+            AccountMeta::new(fee_vault, false),
+            AccountMeta::new(treasury, false),
+            AccountMeta::new(cranker_w.pubkey(), false),
+            AccountMeta::new(fee_vault, false),
+            AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+            AccountMeta::new_readonly(TOKEN_2022_PK, false),
+            AccountMeta::new_readonly(event_auth, false),
+            AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+        ];
+        metas.extend(tail);
+        Instruction::new_with_bytes(TORO_PROTOCOL_PK, &[13u8], metas)
+    };
+
+    // 4a. Adversarial: readonly ManagedPair MUST reject!
+    assert!(
+        send_ix(
+            &mut svm,
+            &cranker,
+            &[&cranker],
+            &[build_crank_with_tail(vec![
+                AccountMeta::new(bob_w.pubkey(), false),
+                AccountMeta::new_readonly(managed_pair_pda, false),
+                AccountMeta::new(pair_asset_ata.pubkey(), false),
+            ])],
+        )
+        .is_err(),
+        "readonly ManagedPair must reject!"
+    );
+
+    // 4b. Adversarial #936: spoofed auxiliary PDA-owned ATA (`!= mp.pair_asset_ata`) MUST reject!
+    assert!(
+        send_ix(
+            &mut svm,
+            &cranker,
+            &[&cranker],
+            &[build_crank_with_tail(vec![
+                AccountMeta::new(bob_w.pubkey(), false),
+                AccountMeta::new(managed_pair_pda, false),
+                AccountMeta::new(spoof_pair_ata.pubkey(), false),
+            ])],
+        )
+        .is_err(),
+        "spoofed auxiliary PDA-owned ATA (!= mp.pair_asset_ata) must reject!"
+    );
+
+    // 4c. Real P2-1 60/40 Auto-LP crank!
+    //     harvested = 15_000:
+    //       protocol (10%) = 1_500 -> unwrapped 1_500 to treasury
+    //       crank_tip (0.5%) = 75 -> transferred to cranker_w
+    //       remainder = 13_425 -> 60% Burn = 8_055 (+ 1_500 proto = 9_555 total supply burned!)
+    //                          -> 40% Auto-LP = 5_370 transferred to pair_asset_ata!
+    //       T22 transfer fee (300bp) on 5_370 = ceil(5_370 * 300 / 10_000) = 162 withheld on pair_asset_ata!
+    //       Exact net received = 5_370 - 162 = 5_208 -> atomically credited to `mp.pending_add_liq_asset`!
+    let crank_meta = send_ix(
+        &mut svm,
+        &cranker,
+        &[&cranker],
+        &[build_crank_with_tail(vec![
+            AccountMeta::new(bob_w.pubkey(), false),
+            AccountMeta::new(managed_pair_pda, false),
+            AccountMeta::new(pair_asset_ata.pubkey(), false),
+        ])],
+    )
+    .expect("v2.1 60/40 wrap_crank_harvest_and_burn ok");
+
+    let esc_after = read_token_amount(&svm, &escrow);
+    let sup_after = read_mint_supply(&svm, &wrapped_mint);
+    assert_eq!(esc_after, 1_000_000 - 1_500);
+    assert_eq!(sup_after, 1_000_000 - 9_555);
+    assert!(
+        u128::from(esc_after) * 1_000_000u128 > 1_000_000u128 * u128::from(sup_after),
+        "60/40 crank MUST still strictly appreciate PR #694 backing floor!"
+    );
+    let pair_ata_bal = read_token_amount(&svm, &pair_asset_ata.pubkey());
+    assert_eq!(pair_ata_bal, 5_208, "exact net-of-300bp-T22-fee balance in pair_asset_ata");
+    let mp_acc = svm.get_account(&addr(&managed_pair_pda)).unwrap();
+    let mp_after: &ManagedPair = bytemuck::from_bytes(&mp_acc.data[8..]);
+    assert_eq!(
+        mp_after.pending_add_liq_asset, 5_208,
+        "ManagedPair.pending_add_liq_asset MUST equal exact net-of-T22 delta (zero phantom over-credit!)"
+    );
+    assert_eq!(
+        read_wrap_vault(&svm, &vault_pda).managed_pair,
+        addr(&managed_pair_pda),
+        "WrapVault.managed_pair MUST bind to canonical ManagedPair PDA!"
+    );
+
+    // 4d. Second crank in reverse trailing order `[pair_asset_ata, managed_pair]` automatically
+    //     harvests the 162 withheld tokens sitting on `pair_asset_ata` from the 1st 40% transfer!
+    let crank2_meta = send_ix(
+        &mut svm,
+        &cranker,
+        &[&cranker],
+        &[build_crank_with_tail(vec![
+            AccountMeta::new(pair_asset_ata.pubkey(), false),
+            AccountMeta::new(managed_pair_pda, false),
+        ])],
+    )
+    .expect("2nd crank harvesting withheld fee off pair_asset_ata ok");
+    let mp_acc2 = svm.get_account(&addr(&managed_pair_pda)).unwrap();
+    let mp_after2: &ManagedPair = bytemuck::from_bytes(&mp_acc2.data[8..]);
+    assert!(
+        mp_after2.pending_add_liq_asset > 5_208,
+        "2nd crank must compound withheld fee off pair_asset_ata back into pending_add_liq_asset!"
+    );
+    assert_eq!(
+        mp_after2.pending_add_liq_asset,
+        read_token_amount(&svm, &pair_asset_ata.pubkey()),
+        "pending_add_liq_asset MUST stay 100% 1:1 solvent with pair_asset_ata balance!"
+    );
+
+    println!(
+        "WRAP_V21_60_40_AUTO_LP_OK crank1_cu={} crank2_cu={} credited_1=5208 credited_2={} floor={}/{}",
+        crank_meta.compute_units_consumed,
+        crank2_meta.compute_units_consumed,
+        mp_after2.pending_add_liq_asset,
+        esc_after,
+        sup_after
+    );
+}
+
+#[test]
+fn wrap_v21_safety_invariants_972_hostile_extensions_creator_ata_fallback_and_auction_floor() {
+    use toro_protocol::wrap::{DEFAULT_AUCTION_START_PRICE_TOROSOL, PYUSD_MINT};
+
+    let mut svm = setup_lean_svm();
+    let creator = Keypair::new();
+    let alice = Keypair::new();
+    let bob = Keypair::new();
+    let buyer = Keypair::new();
+    for kp in [&creator, &alice, &bob, &buyer] {
+        svm.airdrop(&addr(&kp.pubkey()), 10_000_000_000).unwrap();
+    }
+    let (config_pda, event_auth) = init_protocol(&mut svm, &creator);
+    seed_t22_fee_mint_at(&mut svm, TOROSOL_MINT_PK, creator.pubkey(), 9, 0, 200, u64::MAX);
+    let buyer_toro = create_token_account(
+        &mut svm,
+        &creator,
+        TOKEN_2022_PK,
+        TOROSOL_MINT_PK,
+        buyer.pubkey(),
+        T22_ACCOUNT_TRANSFER_FEE_LEN as u64,
+    );
+    send_ix(
+        &mut svm,
+        &creator,
+        &[&creator],
+        &[ix_mint_to(TOKEN_2022_PK, TOROSOL_MINT_PK, buyer_toro.pubkey(), creator.pubkey(), 50_000_000)],
+    )
+    .unwrap();
+
+    // Helper to seed a Token-2022 mint with a single TLV extension.
+    let seed_t22_ext_mint = |svm: &mut LeanSvm, mint_pk: Pubkey, ext_type: u16, ext_payload: &[u8]| {
+        let mut data = vec![0u8; T22_TLV_START + 4 + ext_payload.len()];
+        data[0..4].copy_from_slice(&[1, 0, 0, 0]);
+        data[4..36].copy_from_slice(creator.pubkey().as_ref());
+        data[44] = 6;
+        data[45] = 1;
+        data[165] = 1; // AccountType::Mint
+        data[T22_TLV_START..T22_TLV_START + 2].copy_from_slice(&ext_type.to_le_bytes());
+        data[T22_TLV_START + 2..T22_TLV_START + 4].copy_from_slice(&(ext_payload.len() as u16).to_le_bytes());
+        data[T22_TLV_START + 4..].copy_from_slice(ext_payload);
+        svm.set_account(
+            addr(&mint_pk),
+            Account {
+                lamports: 10_000_000,
+                data,
+                owner: TOKEN_2022_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+    };
+
+    let try_create_for_mint = |svm: &mut LeanSvm, underlying: Pubkey, tp: Pubkey, extra_rem: Vec<AccountMeta>| {
+        let (v, wm, esc, fv, tr) = derive_wrap_pdas(&underlying, 0);
+        let mut p = default_wrap_params();
+        p.wrap_referral_bps = 0;
+        p.crank_tip_bps = 0;
+        p.creator_harvest_bps = 500;
+        let data = toro_ix::CreateWrappedMint { vault_id: 0, params: p }.data();
+        let mut metas = vec![
+            AccountMeta::new(creator.pubkey(), true),
+            AccountMeta::new(config_pda, false),
+            AccountMeta::new(v, false),
+            AccountMeta::new_readonly(underlying, false),
+            AccountMeta::new(wm, false),
+            AccountMeta::new(esc, false),
+            AccountMeta::new(fv, false),
+            AccountMeta::new(tr, false),
+            AccountMeta::new_readonly(tp, false),
+            AccountMeta::new_readonly(TOKEN_2022_PK, false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_PK, false),
+            AccountMeta::new_readonly(event_auth, false),
+            AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+        ];
+        metas.extend(extra_rem);
+        send_ix(svm, &creator, &[&creator], &[Instruction::new_with_bytes(TORO_PROTOCOL_PK, &data, metas)])
+    };
+
+    // 1. Hostile underlying T22 extension gate (#972):
+    // 1a. Non-PYUSD/USDG PermanentDelegate (ext 12, 32B delegate) -> MUST REJECT!
+    let hostile_pd = Keypair::new().pubkey();
+    seed_t22_ext_mint(&mut svm, hostile_pd, 12, creator.pubkey().as_ref());
+    assert!(
+        try_create_for_mint(&mut svm, hostile_pd, TOKEN_2022_PK, vec![]).is_err(),
+        "hostile PermanentDelegate underlying must reject!"
+    );
+
+    // 1b. DefaultAccountState=Frozen (ext 6, byte 2) -> MUST REJECT!
+    let hostile_frozen = Keypair::new().pubkey();
+    seed_t22_ext_mint(&mut svm, hostile_frozen, 6, &[2u8]);
+    assert!(
+        try_create_for_mint(&mut svm, hostile_frozen, TOKEN_2022_PK, vec![]).is_err(),
+        "DefaultAccountState=Frozen underlying must reject!"
+    );
+
+    // 1c. External TransferHook != crate::ID (ext 36, 32B auth + 32B foreign prog) -> MUST REJECT!
+    let hostile_hook = Keypair::new().pubkey();
+    let mut hook_payload = [0u8; 64];
+    hook_payload[0..32].copy_from_slice(creator.pubkey().as_ref());
+    hook_payload[32..64].copy_from_slice(Keypair::new().pubkey().as_ref());
+    seed_t22_ext_mint(&mut svm, hostile_hook, 36, &hook_payload);
+    assert!(
+        try_create_for_mint(&mut svm, hostile_hook, TOKEN_2022_PK, vec![]).is_err(),
+        "external TransferHook != crate::ID must reject!"
+    );
+
+    // 1d. Verified Paxos PYUSD with PermanentDelegate -> MUST SUCCEED (#972 / #848)!
+    let pyusd_pk = pk(&PYUSD_MINT);
+    seed_t22_ext_mint(&mut svm, pyusd_pk, 12, creator.pubkey().as_ref());
+    try_create_for_mint(&mut svm, pyusd_pk, TOKEN_2022_PK, vec![])
+        .expect("verified PYUSD with PermanentDelegate must be allowed!");
+
+    // 2. Graceful creator_fee_ata fallback (uninitialized SystemProgram ATA never bricks burns!)
+    //    + Dutch auction quiet-day `min_bid` collapse recovery (`2_000 -> >= 10_000_000`)!
+    let usdc_mint = create_spl_mint(&mut svm, &creator, 6);
+    let uninit_creator_ata = Keypair::new().pubkey(); // NEVER initialized (SystemProgram, 0 bytes!)
+    try_create_for_mint(
+        &mut svm,
+        usdc_mint.pubkey(),
+        TOKEN_PROGRAM_PK,
+        vec![AccountMeta::new_readonly(uninit_creator_ata, false)],
+    )
+    .expect("create vault with uninitialized creator_fee_account ok");
+    let (v, wm, esc, fv, tr) = derive_wrap_pdas(&usdc_mint.pubkey(), 0);
+
+    let alice_u = create_token_account(&mut svm, &creator, TOKEN_PROGRAM_PK, usdc_mint.pubkey(), alice.pubkey(), 165);
+    let buyer_u = create_token_account(&mut svm, &creator, TOKEN_PROGRAM_PK, usdc_mint.pubkey(), buyer.pubkey(), 165);
+    let alice_w = create_token_account(&mut svm, &creator, TOKEN_2022_PK, wm, alice.pubkey(), T22_ACCOUNT_TRANSFER_FEE_LEN as u64);
+    let bob_w = create_token_account(&mut svm, &creator, TOKEN_2022_PK, wm, bob.pubkey(), T22_ACCOUNT_TRANSFER_FEE_LEN as u64);
+    send_ix(&mut svm, &creator, &[&creator], &[ix_mint_to(TOKEN_PROGRAM_PK, usdc_mint.pubkey(), alice_u.pubkey(), creator.pubkey(), 2_000_000)]).unwrap();
+
+    let mut w_d = vec![11u8];
+    w_d.extend_from_slice(&1_000_000u64.to_le_bytes());
+    w_d.extend_from_slice(&1_000_000u64.to_le_bytes());
+    send_ix(
+        &mut svm,
+        &alice,
+        &[&alice],
+        &[Instruction::new_with_bytes(
+            TORO_PROTOCOL_PK,
+            &w_d,
+            vec![
+                AccountMeta::new_readonly(alice.pubkey(), true),
+                AccountMeta::new(v, false),
+                AccountMeta::new(usdc_mint.pubkey(), false),
+                AccountMeta::new(wm, false),
+                AccountMeta::new(esc, false),
+                AccountMeta::new(alice_u.pubkey(), false),
+                AccountMeta::new(alice_w.pubkey(), false),
+                AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+                AccountMeta::new_readonly(TOKEN_2022_PK, false),
+                AccountMeta::new_readonly(event_auth, false),
+                AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+            ],
+        )],
+    )
+    .unwrap();
+    send_ix(&mut svm, &alice, &[&alice], &[ix_transfer_checked(TOKEN_2022_PK, alice_w.pubkey(), wm, bob_w.pubkey(), alice.pubkey(), 200_000, 6)]).unwrap();
+
+    // Crank with uninitialized `uninit_creator_ata`: MUST SUCCEED with `eff_creator_bps = 0` (never bricks burns!)
+    let crank_uninit = Instruction::new_with_bytes(
+        TORO_PROTOCOL_PK,
+        &[13u8],
+        vec![
+            AccountMeta::new_readonly(creator.pubkey(), true),
+            AccountMeta::new(config_pda, false),
+            AccountMeta::new(v, false),
+            AccountMeta::new(usdc_mint.pubkey(), false),
+            AccountMeta::new(wm, false),
+            AccountMeta::new(esc, false),
+            AccountMeta::new(fv, false),
+            AccountMeta::new(tr, false),
+            AccountMeta::new(fv, false),
+            AccountMeta::new(uninit_creator_ata, false), // uninitialized -> gracefully degrades to 0!
+            AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+            AccountMeta::new_readonly(TOKEN_2022_PK, false),
+            AccountMeta::new_readonly(event_auth, false),
+            AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+            AccountMeta::new(bob_w.pubkey(), false),
+        ],
+    );
+    send_ix(&mut svm, &creator, &[&creator], &[crank_uninit])
+        .expect("uninitialized creator_fee_ata MUST degrade gracefully instead of bricking burns!");
+    assert_eq!(read_wrap_vault(&svm, &v).total_creator_harvested, 0);
+    assert!(read_token_amount(&svm, &tr) > 0);
+
+    // 3. Simulate quiet-day drain at `min_bid` (1_000 -> `auction_start_price_torosol` drops to `2_000`!),
+    //    then trigger a fresh harvest -> `reset_auction_clock_and_price` MUST restore `>= 10_000_000`!
+    svm.engine.clock.unix_timestamp += 200; // past auction_duration_secs (100) -> decays to min_bid = 1_000
+    svm.warp_to_slot(2_000);
+    let mut buy_d = vec![15u8];
+    buy_d.extend_from_slice(&1_000u64.to_le_bytes());
+    buy_d.extend_from_slice(&1u64.to_le_bytes());
+    send_ix(
+        &mut svm,
+        &buyer,
+        &[&buyer],
+        &[Instruction::new_with_bytes(
+            TORO_PROTOCOL_PK,
+            &buy_d,
+            vec![
+                AccountMeta::new_readonly(buyer.pubkey(), true),
+                AccountMeta::new(config_pda, false),
+                AccountMeta::new(v, false),
+                AccountMeta::new_readonly(usdc_mint.pubkey(), false),
+                AccountMeta::new(tr, false),
+                AccountMeta::new(buyer_u.pubkey(), false),
+                AccountMeta::new(TOROSOL_MINT_PK, false),
+                AccountMeta::new(buyer_toro.pubkey(), false),
+                AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+                AccountMeta::new_readonly(TOKEN_2022_PK, false),
+                AccountMeta::new_readonly(event_auth, false),
+                AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+            ],
+        )],
+    )
+    .expect("quiet-day min_bid clear ok");
+    assert_eq!(read_wrap_vault(&svm, &v).auction_start_price_torosol, 2_000);
+
+    // Next real harvest arrives (treasury 0 -> >0): auction start price MUST snap back to >= 10_000_000!
+    send_ix(&mut svm, &bob, &[&bob], &[ix_transfer_checked(TOKEN_2022_PK, bob_w.pubkey(), wm, alice_w.pubkey(), bob.pubkey(), 100_000, 6)]).unwrap();
+    let crank_after_quiet = Instruction::new_with_bytes(
+        TORO_PROTOCOL_PK,
+        &[13u8],
+        vec![
+            AccountMeta::new_readonly(creator.pubkey(), true),
+            AccountMeta::new(config_pda, false),
+            AccountMeta::new(v, false),
+            AccountMeta::new(usdc_mint.pubkey(), false),
+            AccountMeta::new(wm, false),
+            AccountMeta::new(esc, false),
+            AccountMeta::new(fv, false),
+            AccountMeta::new(tr, false),
+            AccountMeta::new(fv, false),
+            AccountMeta::new(uninit_creator_ata, false),
+            AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+            AccountMeta::new_readonly(TOKEN_2022_PK, false),
+            AccountMeta::new_readonly(event_auth, false),
+            AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+            AccountMeta::new(alice_w.pubkey(), false),
+        ],
+    );
+    send_ix(&mut svm, &creator, &[&creator], &[crank_after_quiet]).expect("post-quiet harvest ok");
+    let restored_price = read_wrap_vault(&svm, &v).auction_start_price_torosol;
+    assert!(
+        restored_price >= DEFAULT_AUCTION_START_PRICE_TOROSOL,
+        "auction_start_price_torosol MUST restore >= 10_000_000 after quiet-day collapse (got {restored_price})"
+    );
+    println!("WRAP_V21_SAFETY_972_OK restored_auction_start={restored_price}");
+}
+
+#[test]
+fn wrap_v22_realtime_wrap_fee_twap_stepping_and_stacked_pr1508_ratchet() {
+    let mut svm = setup_lean_svm();
+    let creator = Keypair::new();
+    let bot = Keypair::new();
+    let alice = Keypair::new();
+    for kp in [&creator, &bot, &alice] {
+        svm.airdrop(&addr(&kp.pubkey()), 10_000_000_000).unwrap();
+    }
+    let (config_pda, event_auth) = init_protocol(&mut svm, &creator);
+    let spl_mint = create_spl_mint(&mut svm, &creator, 6);
+    let (vault_pda, wrapped_mint, escrow, fee_vault, treasury) =
+        derive_wrap_pdas(&spl_mint.pubkey(), 22);
+
+    // Create MostAggro Hybrid vault with dynamic realtime wrap/unwrap fee (`50..200 bps`) + PR #1508!
+    let mut params = default_wrap_params();
+    params.aggro_preset = AggroPreset::MostAggro as u8;
+    params.fee_lever_mode = FeeLeverMode::Hybrid as u8;
+    params.unwrap_fee_bps = 50;
+    params.wrap_referral_bps = 0;
+    params.creator_harvest_bps = 0;
+    params.crank_tip_bps = 0;
+    params.protocol_fee_bps = 1_000;
+    params.enable_slot_ref_fee = 1;
+
+    let create_data = toro_ix::CreateWrappedMint {
+        vault_id: 22,
+        params,
+    }
+    .data();
+    send_ix(
+        &mut svm,
+        &creator,
+        &[&creator],
+        &[Instruction::new_with_bytes(
+            TORO_PROTOCOL_PK,
+            &create_data,
+            vec![
+                AccountMeta::new(creator.pubkey(), true),
+                AccountMeta::new(config_pda, false),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new_readonly(spl_mint.pubkey(), false),
+                AccountMeta::new(wrapped_mint, false),
+                AccountMeta::new(escrow, false),
+                AccountMeta::new(fee_vault, false),
+                AccountMeta::new(treasury, false),
+                AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+                AccountMeta::new_readonly(TOKEN_2022_PK, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_PK, false),
+                AccountMeta::new_readonly(event_auth, false),
+                AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+            ],
+        )],
+    )
+    .expect("create v2.2 MostAggro vault ok");
+
+    // Verify FROZEN 1,744 B mainnet account layout (8 B disc + 1,736 B body) & exact v2.2 tail fields!
+    let vault_acc = svm.get_account(&addr(&vault_pda)).unwrap();
+    assert_eq!(vault_acc.data.len(), 1_744, "WrapVault account MUST remain 1,744 B frozen!");
+    let v0 = read_wrap_vault(&svm, &vault_pda);
+    assert_eq!(v0.wrap_fee_flags, WRAP_FEE_FLAG_ENABLED | WRAP_FEE_FLAG_AUTO_STEP);
+    assert_eq!((v0.wrap_fee_bps, v0.wrap_fee_min_bps, v0.wrap_fee_max_bps), (50, 50, 200));
+    assert_eq!(
+        (
+            v0.unwrap_fee_lever.min_bps,
+            v0.unwrap_fee_lever.current_bps,
+            v0.unwrap_fee_lever.max_bps,
+            v0.unwrap_fee_lever.max_step_bps
+        ),
+        (50, 50, 200, 35)
+    );
+
+    // Init ActorRefCounter PDA for bot (`disc 19`)
+    let (actor_ref_pda, _) = Pubkey::find_program_address(
+        &[ACTOR_REF_SEED, vault_pda.as_ref(), bot.pubkey().as_ref()],
+        &TORO_PROTOCOL_PK,
+    );
+    send_ix(
+        &mut svm,
+        &bot,
+        &[&bot],
+        &[Instruction::new_with_bytes(
+            TORO_PROTOCOL_PK,
+            &[19u8],
+            vec![
+                AccountMeta::new(bot.pubkey(), true),
+                AccountMeta::new_readonly(vault_pda, false),
+                AccountMeta::new_readonly(bot.pubkey(), false),
+                AccountMeta::new(actor_ref_pda, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_PK, false),
+            ],
+        )],
+    )
+    .expect("init_wrap_actor_ref ok");
+
+    let bot_in = create_token_account(&mut svm, &creator, TOKEN_PROGRAM_PK, spl_mint.pubkey(), bot.pubkey(), 165);
+    let bot_w = create_token_account(&mut svm, &creator, TOKEN_2022_PK, wrapped_mint, bot.pubkey(), T22_ACCOUNT_TRANSFER_FEE_LEN as u64);
+    let alice_w = create_token_account(&mut svm, &creator, TOKEN_2022_PK, wrapped_mint, alice.pubkey(), T22_ACCOUNT_TRANSFER_FEE_LEN as u64);
+    let alice_u = create_token_account(&mut svm, &creator, TOKEN_PROGRAM_PK, spl_mint.pubkey(), alice.pubkey(), 165);
+    send_ix(
+        &mut svm,
+        &creator,
+        &[&creator],
+        &[ix_mint_to(TOKEN_PROGRAM_PK, spl_mint.pubkey(), bot_in.pubkey(), creator.pubkey(), 2_000_000)],
+    )
+    .unwrap();
+
+    let build_wrap = |amt: u64| {
+        let mut d = vec![11u8];
+        d.extend_from_slice(&amt.to_le_bytes());
+        d.extend_from_slice(&1u64.to_le_bytes());
+        Instruction::new_with_bytes(
+            TORO_PROTOCOL_PK,
+            &d,
+            vec![
+                AccountMeta::new_readonly(bot.pubkey(), true),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new(spl_mint.pubkey(), false),
+                AccountMeta::new(wrapped_mint, false),
+                AccountMeta::new(escrow, false),
+                AccountMeta::new(bot_in.pubkey(), false),
+                AccountMeta::new(bot_w.pubkey(), false),
+                AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+                AccountMeta::new_readonly(TOKEN_2022_PK, false),
+                AccountMeta::new_readonly(event_auth, false),
+                AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+                AccountMeta::new(bot_w.pubkey(), false),
+                AccountMeta::new(actor_ref_pda, false),
+                AccountMeta::new(treasury, false),
+            ],
+        )
+    };
+    let build_unwrap = |user: Pubkey, src_w: Pubkey, dst_u: Pubkey, amt: u64, actor_pda: Pubkey| {
+        let mut d = vec![12u8];
+        d.extend_from_slice(&amt.to_le_bytes());
+        d.extend_from_slice(&1u64.to_le_bytes());
+        Instruction::new_with_bytes(
+            TORO_PROTOCOL_PK,
+            &d,
+            vec![
+                AccountMeta::new_readonly(user, true),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new_readonly(spl_mint.pubkey(), false),
+                AccountMeta::new(wrapped_mint, false),
+                AccountMeta::new(escrow, false),
+                AccountMeta::new(src_w, false),
+                AccountMeta::new(dst_u, false),
+                AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+                AccountMeta::new_readonly(TOKEN_2022_PK, false),
+                AccountMeta::new_readonly(event_auth, false),
+                AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+                AccountMeta::new(actor_pda, false),
+            ],
+        )
+    };
+
+    // 1. First wrap (1_000_000): 50 bps realtime wrap fee (5_000) stays 100% in escrow -> instant floor > 1.0!
+    send_ix(&mut svm, &bot, &[&bot], &[build_wrap(1_000_000)]).expect("1st wrap ok");
+    assert_eq!(read_token_amount(&svm, &bot_w.pubkey()), 995_000);
+    assert_eq!(read_token_amount(&svm, &escrow), 1_000_000);
+    assert_eq!(read_mint_supply(&svm, &wrapped_mint), 995_000);
+    assert_eq!(read_wrap_vault(&svm, &vault_pda).total_slot_ref_fees, 0);
+
+    // 2. Second wrap in SAME slot (100_000, n=2 < 3 -> 0 PR #1508): pays 50 bps base wrap fee (500) -> floor lifts again!
+    send_ix(&mut svm, &bot, &[&bot], &[build_wrap(100_000)]).expect("2nd wrap ok");
+    assert_eq!(read_token_amount(&svm, &bot_w.pubkey()), 995_000 + 99_002);
+    assert_eq!(read_token_amount(&svm, &escrow), 1_100_000);
+    assert_eq!(read_mint_supply(&svm, &wrapped_mint), 1_094_002);
+    assert_eq!(read_wrap_vault(&svm, &vault_pda).total_slot_ref_fees, 0);
+
+    // 3. Third wrap in SAME slot (100_000, n=3 == FAST_OWN_MIN):
+    //    ADDITIVE STACK: 50 bps base + 135 bps PR #1508 = 185 bps (1_850 total = 500 base + 1_350 PR #1508)!
+    let bot_w_before_3rd = read_token_amount(&svm, &bot_w.pubkey());
+    send_ix(&mut svm, &bot, &[&bot], &[build_wrap(100_000)]).expect("3rd wrap stacked ratchet ok");
+    let minted_3rd = read_token_amount(&svm, &bot_w.pubkey()) - bot_w_before_3rd;
+    assert_eq!(minted_3rd, 97_614); // floor(98_150 * 1_094_002 / 1_100_000)
+    assert_eq!(read_token_amount(&svm, &treasury), 135); // 10% of 1_350 PR #1508 fee
+    assert_eq!(read_wrap_vault(&svm, &vault_pda).total_slot_ref_fees, 1_350);
+    assert_eq!(read_token_amount(&svm, &escrow), 1_199_865);
+    assert_eq!(read_mint_supply(&svm, &wrapped_mint), 1_191_616);
+
+    // 4. Fourth action in SAME slot: unwrap(50_000, n=4):
+    //    ADDITIVE STACK: 50 bps lever + 240 bps PR #1508 (15*4^2) = 290 bps!
+    //    gross = floor(50_000 * 1_199_865 / 1_191_616) = 50_346
+    //    retained = ceil(50_346 * 290 / 10_000) = 1_461 (base=252, slot_ref_part=1_209), net = 48_885!
+    let bot_in_before_u = read_token_amount(&svm, &bot_in.pubkey());
+    send_ix(
+        &mut svm,
+        &bot,
+        &[&bot],
+        &[build_unwrap(bot.pubkey(), bot_w.pubkey(), bot_in.pubkey(), 50_000, actor_ref_pda)],
+    )
+    .expect("4th action stacked unwrap ok");
+    assert_eq!(read_token_amount(&svm, &bot_in.pubkey()) - bot_in_before_u, 48_885);
+    let v_after_4th = read_wrap_vault(&svm, &vault_pda);
+    assert_eq!(v_after_4th.total_unwrap_fees_retained, 1_461);
+    assert_eq!(v_after_4th.total_slot_ref_fees, 1_350 + 1_209);
+
+    // 5. Realtime TWAP stepping UP on `crank_wrap_fee_levers` (`disc 16`):
+    //    Generate ~5% floor jump via real wrapped transfers + harvest & burn, then observe across
+    //    two >=15s spaced cranks (proving lag-integrated TWAP rejects single-slot flash and steps on sustained move!).
+    send_ix(
+        &mut svm,
+        &bot,
+        &[&bot],
+        &[ix_transfer_checked(TOKEN_2022_PK, bot_w.pubkey(), wrapped_mint, alice_w.pubkey(), bot.pubkey(), 1_000_000, 6)],
+    )
+    .unwrap();
+    let run_harvest = |svm: &mut LeanSvm, src: Pubkey| {
+        send_ix(
+            svm,
+            &creator,
+            &[&creator],
+            &[Instruction::new_with_bytes(
+                TORO_PROTOCOL_PK,
+                &[13u8],
+                vec![
+                    AccountMeta::new_readonly(creator.pubkey(), true),
+                    AccountMeta::new(config_pda, false),
+                    AccountMeta::new(vault_pda, false),
+                    AccountMeta::new(spl_mint.pubkey(), false),
+                    AccountMeta::new(wrapped_mint, false),
+                    AccountMeta::new(escrow, false),
+                    AccountMeta::new(fee_vault, false),
+                    AccountMeta::new(treasury, false),
+                    AccountMeta::new(fee_vault, false),
+                    AccountMeta::new(fee_vault, false),
+                    AccountMeta::new_readonly(TOKEN_PROGRAM_PK, false),
+                    AccountMeta::new_readonly(TOKEN_2022_PK, false),
+                    AccountMeta::new_readonly(event_auth, false),
+                    AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+                    AccountMeta::new(src, false),
+                ],
+            )],
+        )
+        .expect("harvest_and_burn ok");
+    };
+    run_harvest(&mut svm, alice_w.pubkey());
+    send_ix(
+        &mut svm,
+        &alice,
+        &[&alice],
+        &[ix_transfer_checked(TOKEN_2022_PK, alice_w.pubkey(), wrapped_mint, bot_w.pubkey(), alice.pubkey(), 900_000, 6)],
+    )
+    .unwrap();
+    run_harvest(&mut svm, bot_w.pubkey());
+
+    let run_crank_levers = |svm: &mut LeanSvm| {
+        send_ix(
+            svm,
+            &creator,
+            &[&creator],
+            &[Instruction::new_with_bytes(
+                TORO_PROTOCOL_PK,
+                &[16u8],
+                vec![
+                    AccountMeta::new_readonly(creator.pubkey(), true),
+                    AccountMeta::new(vault_pda, false),
+                    AccountMeta::new(wrapped_mint, false),
+                    AccountMeta::new_readonly(escrow, false),
+                    AccountMeta::new(fee_vault, false),
+                    AccountMeta::new(fee_vault, false),
+                    AccountMeta::new_readonly(TOKEN_2022_PK, false),
+                    AccountMeta::new_readonly(event_auth, false),
+                    AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+                ],
+            )],
+        )
+        .expect("crank_wrap_fee_levers ok");
+    };
+
+    // Obs 1 (+20s, slot 1_050): lag-integrated prev vol = 0 -> wrap_fee_bps stays 50, records ~550 bp delta!
+    svm.engine.clock.unix_timestamp += 20;
+    svm.warp_to_slot(1_050);
+    run_crank_levers(&mut svm);
+    let v_obs1 = read_wrap_vault(&svm, &vault_pda);
+    assert_eq!(v_obs1.wrap_fee_bps, 50, "single-slot flash MUST get 0 immediate TWAP weight");
+    assert!(v_obs1.twap_ring.last_abs_delta_bps >= 450, "realized floor jump recorded in ring");
+
+    // Obs 2 (+20s, slot 1_100): sustained vol integrates (~275 bps >= target_vol 200) ->
+    // `wrap_fee_bps` AND `unwrap_fee_lever` step UP in real time (`50 -> 85`)!
+    svm.engine.clock.unix_timestamp += 20;
+    svm.warp_to_slot(1_100);
+    run_crank_levers(&mut svm);
+    let v_obs2 = read_wrap_vault(&svm, &vault_pda);
+    assert_eq!(v_obs2.wrap_fee_bps, 85, "wrap_fee_bps MUST step UP +35 on sustained TWAP vol");
+    assert_eq!(v_obs2.unwrap_fee_lever.current_bps, 85);
+
+    // 6. Realtime TWAP stepping DOWN right inside `wrap` (`disc 11`) WITHOUT calling `crank_wrap_fee_levers`!
+    //    Advance past calm 120s TWAP window (+130s, slot 1_500): `wrap` steps `wrap_fee_bps` `85 -> 50`
+    //    BEFORE pricing this exact wrap!
+    svm.engine.clock.unix_timestamp += 130;
+    svm.warp_to_slot(1_500);
+    let esc_pre = read_token_amount(&svm, &escrow);
+    let sup_pre = read_mint_supply(&svm, &wrapped_mint);
+    let bot_w_pre = read_token_amount(&svm, &bot_w.pubkey());
+    send_ix(&mut svm, &bot, &[&bot], &[build_wrap(100_000)]).expect("calm realtime wrap step-down ok");
+    let v_after_calm = read_wrap_vault(&svm, &vault_pda);
+    assert_eq!(v_after_calm.wrap_fee_bps, 50, "wrap_fee_bps MUST step DOWN in real time inside wrap (disc 11)!");
+    assert_eq!(v_after_calm.unwrap_fee_lever.current_bps, 50);
+    // Verify wrap itself was priced at freshly-stepped 50 bps (net_in = 99_500), NOT stale 85 bps (99_150)!
+    let expected_calm_out = ((99_500u128 * u128::from(sup_pre)) / u128::from(esc_pre)) as u64;
+    assert_eq!(read_token_amount(&svm, &bot_w.pubkey()) - bot_w_pre, expected_calm_out);
+
+    // 6b. `#1010` Live `ProtocolConfig.protocol_fee_bps` tracking + TWAP-calibrated Dutch auction start price!
+    //     Raise `ProtocolConfig.protocol_fee_bps` `1_000 -> 1_500` via `disc 7` AFTER vault creation,
+    //     then transfer + `crank_harvest_and_burn` (`disc 13`): MUST immediately take 15% (not frozen 10%)
+    //     AND calibrate `auction_start_price_torosol` strictly above static `10_000_000` from `twap_ring`!
+    {
+        let mut set_proto_d = vec![52u8]; // #[discrim = 52] creator_set_protocol_fee
+        set_proto_d.extend_from_slice(&1_500u16.to_le_bytes()); // 15%
+        set_proto_d.extend_from_slice(&10u16.to_le_bytes()); // keep router_fee_bps = 10 bps
+        send_ix(
+            &mut svm,
+            &creator,
+            &[&creator],
+            &[Instruction::new_with_bytes(
+                TORO_PROTOCOL_PK,
+                &set_proto_d,
+                vec![
+                    AccountMeta::new_readonly(creator.pubkey(), true),
+                    AccountMeta::new(config_pda, false),
+                    AccountMeta::new_readonly(event_auth, false),
+                    AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+                ],
+            )],
+        )
+        .expect("creator_set_protocol_fee 1000->1500 ok");
+        assert_eq!(read_protocol_config(&svm, &config_pda).protocol_fee_bps, 1_500);
+
+        // Advance past auction duration so `reset_auction_clock_and_price` fires on the harvest!
+        svm.engine.clock.unix_timestamp += 90_000;
+        svm.warp_to_slot(2_500);
+        let tr_before_live = read_token_amount(&svm, &treasury);
+        let esc_before_live = read_token_amount(&svm, &escrow);
+        let sup_before_live = read_mint_supply(&svm, &wrapped_mint);
+        // Transfer 200_000 wrapped at 225bp (or current T22 rate) -> harvest!
+        send_ix(
+            &mut svm,
+            &bot,
+            &[&bot],
+            &[ix_transfer_checked(TOKEN_2022_PK, bot_w.pubkey(), wrapped_mint, alice_w.pubkey(), bot.pubkey(), 200_000, 6)],
+        )
+        .unwrap();
+        run_harvest(&mut svm, alice_w.pubkey());
+        let v_live_proto = read_wrap_vault(&svm, &vault_pda);
+        assert_eq!(
+            v_live_proto.protocol_fee_bps, 1_500,
+            "WrapVault MUST dynamically track live ProtocolConfig.protocol_fee_bps (1_500, never frozen at 1_000)!"
+        );
+        // Verify treasury gained ~15% (NOT 10%!) of withheld fee unwrapped at pre-burn rate:
+        // withheld on 200_000 at 300 bps (active epoch 10 T22 rate; SetTransferFee takes effect epoch+2) = 6_000.
+        // 15% of 6_000 = 900 wrapped; 10% would be 600 wrapped.
+        let expected_15pct_u = ((900u128 * u128::from(esc_before_live)) / u128::from(sup_before_live)) as u64;
+        let actual_tr_gain = read_token_amount(&svm, &treasury) - tr_before_live;
+        assert_eq!(actual_tr_gain, expected_15pct_u, "disc 13 MUST apply live 15% protocol_fee_bps!");
+        assert!(
+            v_live_proto.auction_start_price_torosol > 10_000_000,
+            "Dutch auction start price MUST calibrate strictly above static 10_000_000 from twap_ring (got {})!",
+            v_live_proto.auction_start_price_torosol
+        );
+    }
+
+    // 7. Hybrid creator override (`disc 17`) syncs `wrap_fee_bps` + `unwrap_fee_lever`, and 100% final exit waives fees!
+    let set_d = toro_ix::CreatorSetWrapFeeLevers {
+        params: CreatorSetWrapLeversParams {
+            transfer_fee_bps: u16::MAX,
+            unwrap_fee_bps: 125,
+            referral_fee_bps: u16::MAX,
+            creator_harvest_bps: u16::MAX,
+        },
+    }
+    .data();
+    send_ix(
+        &mut svm,
+        &creator,
+        &[&creator],
+        &[Instruction::new_with_bytes(
+            TORO_PROTOCOL_PK,
+            &set_d,
+            vec![
+                AccountMeta::new_readonly(creator.pubkey(), true),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new(wrapped_mint, false),
+                AccountMeta::new_readonly(TOKEN_2022_PK, false),
+                AccountMeta::new_readonly(event_auth, false),
+                AccountMeta::new_readonly(TORO_PROTOCOL_PK, false),
+            ],
+        )],
+    )
+    .expect("creator set unwrap/wrap fee ok");
+    let v_ovr = read_wrap_vault(&svm, &vault_pda);
+    assert_eq!((v_ovr.wrap_fee_bps, v_ovr.unwrap_fee_lever.current_bps), (125, 125));
+
+    // Init Alice's ActorRefCounter and exit 100% across Alice + Bot -> final exit waives fee cleanly (0 dust)!
+    let (alice_ref_pda, _) = Pubkey::find_program_address(
+        &[ACTOR_REF_SEED, vault_pda.as_ref(), alice.pubkey().as_ref()],
+        &TORO_PROTOCOL_PK,
+    );
+    send_ix(
+        &mut svm,
+        &alice,
+        &[&alice],
+        &[Instruction::new_with_bytes(
+            TORO_PROTOCOL_PK,
+            &[19u8],
+            vec![
+                AccountMeta::new(alice.pubkey(), true),
+                AccountMeta::new_readonly(vault_pda, false),
+                AccountMeta::new_readonly(alice.pubkey(), false),
+                AccountMeta::new(alice_ref_pda, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM_PK, false),
+            ],
+        )],
+    )
+    .unwrap();
+    svm.warp_to_slot(1_600);
+    let alice_bal = read_token_amount(&svm, &alice_w.pubkey());
+    send_ix(
+        &mut svm,
+        &alice,
+        &[&alice],
+        &[build_unwrap(alice.pubkey(), alice_w.pubkey(), alice_u.pubkey(), alice_bal, alice_ref_pda)],
+    )
+    .expect("alice unwrap ok");
+    let bot_rem = read_token_amount(&svm, &bot_w.pubkey());
+    let esc_final = read_token_amount(&svm, &escrow);
+    let bot_in_pre_final = read_token_amount(&svm, &bot_in.pubkey());
+    send_ix(
+        &mut svm,
+        &bot,
+        &[&bot],
+        &[build_unwrap(bot.pubkey(), bot_w.pubkey(), bot_in.pubkey(), bot_rem, actor_ref_pda)],
+    )
+    .expect("100% final exit ok");
+    assert_eq!(read_token_amount(&svm, &bot_in.pubkey()) - bot_in_pre_final, esc_final);
+    assert_eq!(read_mint_supply(&svm, &wrapped_mint), 0);
+    assert_eq!(read_token_amount(&svm, &escrow), 0);
+    println!("WRAP_V22_REALTIME_FEE_AND_STACKED_PR1508_OK");
 }

@@ -276,6 +276,24 @@ export function encodeRouteViaToroSolPool(
   return buf;
 }
 
+export const MAX_ROUTER_FEE_BPS = 500;
+export const MAX_COMBINED_ROUTER_FEE_BPS = 5_000;
+
+/**
+ * Universal PR #1508 additive router fee composition (`#999`):
+ * `min(min(baseBps, 500) + slotRefBps, 5_000)`.
+ * Casual humans (`slotRefBps === 0`) pay exact realtime `router_fee_lever.current_bps`;
+ * repeat bots pay `baseBps + slotRefBps` burned 100% into the `burnt-toroSOL` sink.
+ */
+export function composeRouterEffectiveBps(
+  baseBps: number,
+  slotRefBps: number,
+): number {
+  const base = Math.max(0, Math.min(Math.trunc(baseBps), MAX_ROUTER_FEE_BPS));
+  const srf = Math.max(0, Math.trunc(slotRefBps));
+  return Math.min(base + srf, MAX_COMBINED_ROUTER_FEE_BPS);
+}
+
 export function calcT22TransferFee(
   amount: bigint,
   feeBps: number,

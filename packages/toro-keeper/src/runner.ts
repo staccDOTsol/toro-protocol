@@ -132,6 +132,8 @@ export interface KeeperRunnerConfig {
   enableV21Extensions?: boolean
   /** Cooldown between repeated WL maintenance cranks on the same (kind, target) (default 120000 ms). */
   maintenanceCooldownMs?: number
+  /** Minimum interval in seconds between zero-bounty maintenance fee-lever cranks (default 1800s = 30m). */
+  feeLeverMaintenanceMinIntervalSecs?: bigint
   /** Cap on WL maintenance cranks submitted per cycle (default 3). */
   maxMaintenanceActionsPerCycle?: number
   /** Max toroSOL raw atoms to spend in a single disc 15 Dutch auction (default 0.5 toroSOL). */
@@ -321,6 +323,7 @@ export class ToroKeeperRunner {
       allowWlMaintenanceCranks: allowWlMaintenance,
       enableV21Extensions: enableV21,
       maxAuctionTorosolSpend: this.config.maxAuctionTorosolSpend,
+      feeLeverMaintenanceMinIntervalSecs: this.config.feeLeverMaintenanceMinIntervalSecs,
     }
     const planned = planProfitableCranks(state, plannerOptions)
     summary.plannedCount = planned.length

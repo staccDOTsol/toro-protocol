@@ -26,6 +26,9 @@ pub const TWAP_RING_LEN: usize = 16;
 pub const MIN_OBSERVATION_SPACING_SECS: u32 = 15;
 pub const DEFAULT_TWAP_WINDOW_SECS: u32 = 300;
 pub const ZERO_CREATOR: [u8; 32] = [0u8; 32];
+/// Minimum delta (bps) required before pushing an upstream 2-epoch-delayed T22 `SetTransferFee`
+/// CPI (`#999`), preventing noise-driven oscillation of `newerTransferFee`.
+pub const T22_SET_FEE_DEADBAND_BPS: u16 = 10;
 
 /// 8-byte-aligned Pod wrapper for `u128` ensuring identical zero-copy byte layout
 /// on both host (`aarch64`/`x86_64`) and Solana SBF (`sbpf`).
@@ -172,6 +175,17 @@ impl AggroPreset {
             Self::Chill => (5, 25, 10, 5, 300, 800),
             Self::Balanced => (10, 50, 20, 10, 250, 600),
             Self::MostAggro => (15, 100, 25, 20, 200, 400),
+        }
+    }
+
+    /// `(min_bps, max_bps, init_bps, max_step_bps)` for StakePool realtime `SolDeposit`/`StakeDeposit`
+    /// and epoch-bounded `SolWithdrawal`/`StakeWithdrawal` mint/burn fees (`#999`).
+    #[inline]
+    pub const fn stake_pool_mint_burn_params(self) -> (u16, u16, u16, u16) {
+        match self {
+            Self::Chill => (10, 50, 15, 10),
+            Self::Balanced => (25, 100, 35, 20),
+            Self::MostAggro => (50, 200, 75, 35),
         }
     }
 
@@ -458,6 +472,34 @@ impl TwapRingBuffer {
             / dt
     }
 
+    /// Computes the current windowed lag-integrated TWAP volatility (`sum(vol * dt) / window_dt`,
+    /// capped at `10_000 bps`) without mutating state. Returns `last_abs_delta_bps` if `< 2` obs.
+    pub fn current_twap_vol_bps(&self, now_ts: i64) -> u16 {
+        if self.obs_count < 2 {
+            return self.last_abs_delta_bps;
+        }
+        let head = (self.head_idx as usize) % TWAP_RING_LEN;
+        let latest = self.observations[head];
+        let target_ts = now_ts.saturating_sub(i64::from(self.twap_window_secs));
+        let count = core::cmp::min(self.obs_count as usize, TWAP_RING_LEN);
+        let mut anchor = self.observations[(head + TWAP_RING_LEN - 1) % TWAP_RING_LEN];
+        for step in 1..count {
+            let idx = (head + TWAP_RING_LEN - step) % TWAP_RING_LEN;
+            let obs = self.observations[idx];
+            anchor = obs;
+            if obs.timestamp <= target_ts {
+                break;
+            }
+        }
+        let dt = (latest.timestamp - anchor.timestamp).max(1) as u128;
+        let vol = latest
+            .cum_abs_delta_bps
+            .get()
+            .wrapping_sub(anchor.cum_abs_delta_bps.get())
+            / dt;
+        core::cmp::min(vol, 10_000) as u16
+    }
+
     /// Anti-flash-loan guard (Board #730): computes spot-vs-TWAP deviation in bps and
     /// rejects (`Err(InvalidArgument)`) if it exceeds `max_dev_bps`!
     pub fn assert_spot_within_twap(
@@ -476,6 +518,46 @@ impl TwapRingBuffer {
         }
         Ok(dev)
     }
+}
+
+/// Pure realtime fee-stepping curve supporting both **deadzone-down** (lower friction when
+/// spot sits at/below floor or volatility is calm) and **surge-up** (linear ramp to `max_bps`,
+/// instant shock jump at `twap_vol_bps >= flash_detonate_bps > 0`). Usable on ALL non-epoch-delayed
+/// levers (StakePool `SolDeposit`/`StakeDeposit`, `WrapVault.wrap_fee_bps`, Orca LP, Router).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn step_realtime_fee_bps(
+    current_bps: u16,
+    min_bps: u16,
+    max_bps: u16,
+    max_step_bps: u16,
+    target_vol_bps: u16,
+    flash_detonate_bps: u16,
+    twap_vol_bps: u16,
+    deadzone_down: bool,
+) -> u16 {
+    if min_bps >= max_bps {
+        return min_bps;
+    }
+    let is_flash = !deadzone_down && flash_detonate_bps > 0 && twap_vol_bps >= flash_detonate_bps;
+    let target_bps = if deadzone_down || target_vol_bps == 0 || twap_vol_bps == 0 {
+        min_bps
+    } else if is_flash {
+        max_bps
+    } else {
+        let span = u128::from(max_bps.saturating_sub(min_bps));
+        let capped_vol = u128::from(core::cmp::min(twap_vol_bps, target_vol_bps));
+        let add = (span * capped_vol) / u128::from(target_vol_bps);
+        core::cmp::min(u128::from(min_bps) + add, u128::from(max_bps)) as u16
+    };
+    let stepped = if is_flash || max_step_bps == 0 {
+        target_bps
+    } else if target_bps > current_bps {
+        core::cmp::min(target_bps, current_bps.saturating_add(max_step_bps))
+    } else {
+        core::cmp::max(target_bps, current_bps.saturating_sub(max_step_bps))
+    };
+    stepped.clamp(min_bps, max_bps)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -773,6 +855,18 @@ impl FeeLever {
     /// Applies an already-computed `TwapSnapshot` to step this lever's `current_bps`
     /// (zero redundant ring scans when multiple levers share one `TwapRingBuffer`!).
     pub fn apply_twap_snapshot(&mut self, snap: &TwapSnapshot) -> Result<FeeCrankOutcome, ProgramError> {
+        self.apply_twap_snapshot_with_deadband(snap, 0)
+    }
+
+    /// Applies an already-computed `TwapSnapshot` with an optional `min_delta_bps` deadband
+    /// (`#999`: use `T22_SET_FEE_DEADBAND_BPS = 10` on upstream 2-epoch-delayed T22
+    /// `SetTransferFee` CPIs so tiny noise never resets the activation epoch!). Boundary hits
+    /// (`clamped_bps == min_bps || clamped_bps == max_bps`) always bypass the deadband.
+    pub fn apply_twap_snapshot_with_deadband(
+        &mut self,
+        snap: &TwapSnapshot,
+        min_delta_bps: u16,
+    ) -> Result<FeeCrankOutcome, ProgramError> {
         let mode = self.mode_enum()?;
         if !snap.observed || mode == FeeLeverMode::CreatorSet {
             return Ok(FeeCrankOutcome {
@@ -807,11 +901,23 @@ impl FeeLever {
         };
 
         let clamped_bps = stepped_bps.clamp(self.min_bps, self.max_bps);
+        let at_boundary = clamped_bps == self.min_bps || clamped_bps == self.max_bps;
+        let delta = clamped_bps.abs_diff(prev_bps);
+        if delta == 0 || (min_delta_bps > 0 && delta < min_delta_bps && !at_boundary) {
+            return Ok(FeeCrankOutcome {
+                observed: true,
+                fee_changed: false,
+                new_bps: prev_bps,
+                twap_price_x64: snap.twap_price_x64,
+                twap_vol_bps: snap.twap_vol_bps,
+                window_fee_volume: snap.window_fee_volume,
+            });
+        }
         self.current_bps = clamped_bps;
 
         Ok(FeeCrankOutcome {
             observed: true,
-            fee_changed: clamped_bps != prev_bps,
+            fee_changed: true,
             new_bps: clamped_bps,
             twap_price_x64: snap.twap_price_x64,
             twap_vol_bps: snap.twap_vol_bps,

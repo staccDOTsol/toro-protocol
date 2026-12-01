@@ -1558,7 +1558,7 @@ describe('Wave B: P1-1..P1-4, P1-7, P3-4, v2.1 disc 31 & trailing ManagedPairs',
       programId: TORO_PROTOCOL_PROGRAM_ID,
       slot: 476_068_000,
       epoch: 1102,
-      unixTimestamp: 1_796_100_000n,
+      unixTimestamp: 1_796_101_000n, // 2,000s > 1,800s (30m) maintenance fee-lever cadence
       protocolConfig,
       routerConfig,
       routerFeeVaultLamports: 1_700_000n,
@@ -1570,6 +1570,40 @@ describe('Wave B: P1-1..P1-4, P1-7, P3-4, v2.1 disc 31 & trailing ManagedPairs',
       whirlpoolsConfigs: new Map(),
       tokenBalances: new Map(),
     }
+
+    // Anti-jitter check (#990): at 120s (2m) since last crank (< 1800s default), zero-bounty
+    // maintenance fee-lever cranks MUST be suppressed so program-keeper stops burning 5k lam/2m,
+    // while strictly +EV (bounty-funded) router fee-lever cranks remain unblocked.
+    const earlyMaintenanceState: DiscoveredProtocolState = {
+      ...state,
+      unixTimestamp: 1_796_099_120n, // only 120s since twapLastCrankTs=1_796_099_000n
+      routerFeeVaultLamports: state.routerFeeVaultRentExemptLamports, // zero bounty -> maintenance mode
+    }
+    const earlyMaintActions = planProfitableCranks(earlyMaintenanceState, {
+      keeper,
+      allowWlMaintenanceCranks: true,
+      solUsd: 85,
+      estimatedTxFeeLamports: 5_000n,
+      minProfitLamports: 3_000n,
+    })
+    const earlyMaintKinds = new Set(earlyMaintActions.map((a) => a.kind))
+    expect(earlyMaintKinds.has('crank_lst_fee_lever')).toBe(false)
+    expect(earlyMaintKinds.has('crank_wrap_fee_levers')).toBe(false)
+    expect(earlyMaintKinds.has('crank_protocol_fee_lever')).toBe(false)
+    expect(earlyMaintKinds.has('crank_router_fee_lever')).toBe(false)
+
+    // When routerFeeVault actually funds a +EV bounty, crank_router_fee_lever is NOT throttled to 30m:
+    const earlyFundedRouterActions = planProfitableCranks(
+      { ...state, unixTimestamp: 1_796_099_120n },
+      {
+        keeper,
+        allowWlMaintenanceCranks: true,
+        solUsd: 85,
+        estimatedTxFeeLamports: 5_000n,
+        minProfitLamports: 3_000n,
+      },
+    )
+    expect(earlyFundedRouterActions.some((a) => a.kind === 'crank_router_fee_lever' && !a.isMaintenance)).toBe(true)
 
     const actions = planProfitableCranks(state, {
       keeper,

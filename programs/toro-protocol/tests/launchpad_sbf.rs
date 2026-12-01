@@ -28,7 +28,8 @@ use {
     },
     toro_protocol::state::{
         ActorRefCounter, LaunchedLst, ProtocolConfig, ACTOR_REF_SEED, EVENT_AUTHORITY_SEED,
-        LAUNCHED_LST_SEED, MANAGED_PAIR_SEED, PROTOCOL_CONFIG_SEED, TOROSOL_SINK_VAULT_SEED,
+        LAUNCHED_LST_SEED, MANAGED_PAIR_SEED, POOL_FEE_FLAG_INITIALIZED, POOL_FEE_FLAG_PDA_MANAGER,
+        PROTOCOL_CONFIG_SEED, TOROSOL_SINK_VAULT_SEED,
     },
 };
 
@@ -1376,6 +1377,677 @@ fn launchpad_full_lifecycle_burnt_torosol_sink_60_40_fee_lever_and_pr1508() {
     });
     let cd_err = send_ix_err(&mut svm, build_crank_ix(cranker_lst_ata), &cranker);
     assert!(cd_err.contains("Custom("), "expected CooldownActive, got {cd_err}");
+
+    // =========================================================================
+    // 9. Wave A (`#924`) P2-2 & P2-5 Regressions:
+    //    - P2-5: `register_or_launch_lst` rejects `burn_share_bps > 9_000` (cannot disable Auto-LP!)
+    //    - P2-2: `crank_harvest_and_burn` with optional trailing `ManagedPair` PDA atomically
+    //      credits `ManagedPair.pending_add_liq_asset` (net of T22 transfer fee!) and flips
+    //      `LaunchedLst.has_managed_pair = 1` (while rejecting read-only `ManagedPair`!).
+    // =========================================================================
+    {
+        let mut bad_burn_share = launch2_data.clone();
+        bad_burn_share[5..7].copy_from_slice(&9_001u16.to_le_bytes()); // > 9_000 -> InvalidBps (6000)!
+        let bs_err = send_ix_err(
+            &mut svm,
+            Instruction::new_with_bytes(
+                program,
+                &bad_burn_share,
+                vec![
+                    AccountMeta::new(payer.pubkey(), true),
+                    AccountMeta::new(config_pda, false),
+                    AccountMeta::new(launched_lst3_pda, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new_readonly(lst3_sp, false),
+                    AccountMeta::new_readonly(lst3_wa, false),
+                    AccountMeta::new_readonly(lst3_mint, false),
+                    AccountMeta::new_readonly(toro_mint_pk, false),
+                    AccountMeta::new(sink_pda, false),
+                    AccountMeta::new(payer_toro_ata, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(toro_sp_pk, false),
+                    AccountMeta::new_readonly(toro_wa_pk, false),
+                    AccountMeta::new(toro_res_pk, false),
+                    AccountMeta::new(toro_mgr_fee_pk, false),
+                    AccountMeta::new(sink_toro_ata, false),
+                    AccountMeta::new(toro_mint_pk, false),
+                    AccountMeta::new_readonly(sys_pk(), false),
+                    AccountMeta::new_readonly(t22_pk, false),
+                    AccountMeta::new_readonly(event_authority, false),
+                    AccountMeta::new_readonly(program, false),
+                ],
+            ),
+            &payer,
+        );
+        assert!(bs_err.contains("Custom(6000)"), "expected InvalidBps (6000), got {bs_err}");
+    }
+
+    // Plant initialized ManagedPair PDA for `lst_mint` with initial `pending_add_liq_asset = 123`
+    {
+        use anchor_lang::Discriminator;
+        use bytemuck::Zeroable;
+        let mut mp = toro_protocol::liq_manager::ManagedPair::zeroed();
+        mp.asset_mint = addr(&lst_mint);
+        mp.torosol_mint = addr(&toro_mint_pk);
+        mp.pair_asset_ata = addr(&managed_pair_lst_ata);
+        mp.pending_add_liq_asset = 123;
+        let mut mp_bytes = Vec::with_capacity(8 + core::mem::size_of::<toro_protocol::liq_manager::ManagedPair>());
+        mp_bytes.extend_from_slice(toro_protocol::liq_manager::ManagedPair::DISCRIMINATOR);
+        mp_bytes.extend_from_slice(bytemuck::bytes_of(&mp));
+        plant_account(&mut svm, &managed_pair_pda, 20_000_000, mp_bytes, &program);
+    }
+
+    // Advance Clock past cooldown & accrue fresh T22 withheld fees on `trader_a_ata`
+    svm.set_sysvar(&Clock {
+        slot: 2_100,
+        epoch_start_timestamp: 1_700_001_000,
+        epoch: 11,
+        leader_schedule_epoch: 12,
+        unix_timestamp: 1_700_001_200,
+    });
+    let mut xfer2_data = vec![12u8];
+    xfer2_data.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+    xfer2_data.push(9u8);
+    send_ix(
+        &mut svm,
+        Instruction::new_with_bytes(
+            t22_pk,
+            &xfer2_data,
+            vec![
+                AccountMeta::new(trader_b_ata, false),
+                AccountMeta::new_readonly(lst_mint, false),
+                AccountMeta::new(trader_a_ata, false),
+                AccountMeta::new_readonly(trader_b.pubkey(), true),
+            ],
+        ),
+        &trader_b,
+    );
+
+    // Read-only trailing ManagedPair -> REJECTED!
+    let mut ro_crank = build_crank_ix(cranker_lst_ata);
+    ro_crank.accounts.pop(); // replace trader_b_ata with trader_a_ata + read-only ManagedPair
+    ro_crank.accounts.push(AccountMeta::new(trader_a_ata, false));
+    ro_crank.accounts.push(AccountMeta::new_readonly(managed_pair_pda, false));
+    let ro_err = send_ix_err(&mut svm, ro_crank, &cranker);
+    assert!(ro_err.contains("Custom("), "expected Unauthorized on read-only ManagedPair, got {ro_err}");
+
+    // #936 Security regression: throwaway auxiliary PDA-owned token account != `mp.pair_asset_ata` -> REJECTED!
+    let aux_pair_ata = Pubkey::new_unique();
+    plant_account(
+        &mut svm,
+        &aux_pair_ata,
+        10_000_000,
+        build_t22_account_data(&lst_mint, &managed_pair_pda, 0, 0),
+        &t22_pk,
+    );
+    let mut aux_crank = build_crank_ix(cranker_lst_ata);
+    aux_crank.accounts[5] = AccountMeta::new(aux_pair_ata, false);
+    aux_crank.accounts.pop();
+    aux_crank.accounts.push(AccountMeta::new(trader_a_ata, false));
+    aux_crank.accounts.push(AccountMeta::new(managed_pair_pda, false));
+    let aux_err = send_ix_err(&mut svm, aux_crank, &cranker);
+    assert!(
+        aux_err.contains("Custom("),
+        "expected InvalidTokenAccount when managed_pair_lst_ata != mp.pair_asset_ata, got {aux_err}"
+    );
+
+    // Writable trailing ManagedPair -> atomically credits exact net-of-T22-fee delta + flips `has_managed_pair = 1`!
+    let pair_ata_before_mp = read_t22_bal(&svm, &managed_pair_lst_ata);
+    let mut mp_crank = build_crank_ix(cranker_lst_ata);
+    mp_crank.accounts.pop();
+    mp_crank.accounts.push(AccountMeta::new(trader_a_ata, false));
+    mp_crank.accounts.push(AccountMeta::new(managed_pair_pda, false));
+    let mp_meta = send_ix(&mut svm, mp_crank, &cranker);
+    let pair_ata_after_mp = read_t22_bal(&svm, &managed_pair_lst_ata);
+    let net_received = pair_ata_after_mp.checked_sub(pair_ata_before_mp).unwrap();
+    assert!(net_received > 0, "expected positive net 40% Auto-LP transfer into managed_pair_lst_ata");
+    let mp_acc = svm.get_account(&addr(&managed_pair_pda)).unwrap();
+    let mp_after: &toro_protocol::liq_manager::ManagedPair = bytemuck::from_bytes(&mp_acc.data[8..]);
+    assert_eq!(
+        mp_after.pending_add_liq_asset,
+        123 + net_received,
+        "ManagedPair.pending_add_liq_asset MUST equal prior + exact net-of-T22-fee delta!"
+    );
+    let lst_after_acc = svm.get_account(&addr(&launched_lst_pda)).unwrap();
+    let lst_after: &LaunchedLst = bytemuck::from_bytes(&lst_after_acc.data[8..]);
+    assert_eq!(lst_after.has_managed_pair, 1, "LaunchedLst.has_managed_pair MUST flip to 1!");
+    println!(
+        "[9] crank_harvest_and_burn + trailing ManagedPair CU={} net_40pct_credited={} has_managed_pair={}",
+        mp_meta.compute_units_consumed, net_received, lst_after.has_managed_pair
+    );
+
+    // #972 Safety Regression on fresh un-renounced Hybrid LST (`lst3`, `creator = payer`, `creator_harvest_bps = 500`):
+    // - Random empty System account as `creator_lst_ata` -> REJECTED (`Unauthorized`, anti-bypass!)
+    // - Closed/uninitialized canonical T22 creator ATA -> SUCCEEDS with `effective_creator_bps = 0` (never bricks burns!)
+    {
+        let (lst3_mp_pda, _) =
+            Pubkey::find_program_address(&[MANAGED_PAIR_SEED, lst3_mint.as_ref()], &program);
+        let lst3_fee_ata = Pubkey::new_unique();
+        let lst3_pair_ata = Pubkey::new_unique();
+        let lst3_cranker_ata = Pubkey::new_unique();
+        plant_account(&mut svm, &lst3_res, 10_000_000_000, vec![0u8; 200], &sp_prog_pk);
+        plant_account(&mut svm, &lst3_vlist, 10_000_000, vec![0u8; 100], &sp_prog_pk);
+        plant_account(
+            &mut svm,
+            &lst3_mgr_fee,
+            10_000_000,
+            build_t22_account_data(&lst3_mint, &payer.pubkey(), 0, 0),
+            &t22_pk,
+        );
+        plant_account(
+            &mut svm,
+            &lst3_fee_ata,
+            10_000_000,
+            build_t22_account_data(&lst3_mint, &launched_lst3_pda, 20_000_000, 0), // pre-seeded harvested fee balance!
+            &t22_pk,
+        );
+        plant_account(
+            &mut svm,
+            &lst3_pair_ata,
+            10_000_000,
+            build_t22_account_data(&lst3_mint, &lst3_mp_pda, 0, 0),
+            &t22_pk,
+        );
+        plant_account(
+            &mut svm,
+            &lst3_cranker_ata,
+            10_000_000,
+            build_t22_account_data(&lst3_mint, &cranker.pubkey(), 0, 0),
+            &t22_pk,
+        );
+        // Launch `lst3` in Hybrid mode (fee_mode=2) with creator_harvest_bps=500, burn_share_bps=6000
+        let mut launch3_data = launch2_data.clone();
+        launch3_data[2] = FeeLeverMode::Hybrid as u8;
+        launch3_data[3..5].copy_from_slice(&500u16.to_le_bytes());
+        launch3_data[5..7].copy_from_slice(&6_000u16.to_le_bytes());
+        send_ix(
+            &mut svm,
+            Instruction::new_with_bytes(
+                program,
+                &launch3_data,
+                vec![
+                    AccountMeta::new(payer.pubkey(), true),
+                    AccountMeta::new(config_pda, false),
+                    AccountMeta::new(launched_lst3_pda, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new_readonly(lst3_sp, false),
+                    AccountMeta::new_readonly(lst3_wa, false),
+                    AccountMeta::new_readonly(lst3_mint, false),
+                    AccountMeta::new_readonly(toro_mint_pk, false),
+                    AccountMeta::new(sink_pda, false),
+                    AccountMeta::new(payer_toro_ata, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(toro_sp_pk, false),
+                    AccountMeta::new_readonly(toro_wa_pk, false),
+                    AccountMeta::new(toro_res_pk, false),
+                    AccountMeta::new(toro_mgr_fee_pk, false),
+                    AccountMeta::new(sink_toro_ata, false),
+                    AccountMeta::new(toro_mint_pk, false),
+                    AccountMeta::new_readonly(sys_pk(), false),
+                    AccountMeta::new_readonly(t22_pk, false),
+                    AccountMeta::new_readonly(event_authority, false),
+                    AccountMeta::new_readonly(program, false),
+                ],
+            ),
+            &payer,
+        );
+
+        let build_lst3_crank = |creator_ata_override: Pubkey| {
+            Instruction::new_with_bytes(
+                program,
+                &crank_data,
+                vec![
+                    AccountMeta::new_readonly(cranker.pubkey(), true),
+                    AccountMeta::new(config_pda, false),
+                    AccountMeta::new(launched_lst3_pda, false),
+                    AccountMeta::new(lst3_mint, false),
+                    AccountMeta::new(lst3_fee_ata, false),
+                    AccountMeta::new(lst3_pair_ata, false),
+                    AccountMeta::new(lst3_cranker_ata, false),
+                    AccountMeta::new(creator_ata_override, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(lst3_sp, false),
+                    AccountMeta::new_readonly(lst3_wa, false),
+                    AccountMeta::new(lst3_res, false),
+                    AccountMeta::new(lst3_vlist, false),
+                    AccountMeta::new(lst3_mgr_fee, false),
+                    AccountMeta::new(sink_pda, false),
+                    AccountMeta::new(sink_toro_ata, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(toro_sp_pk, false),
+                    AccountMeta::new_readonly(toro_wa_pk, false),
+                    AccountMeta::new(toro_res_pk, false),
+                    AccountMeta::new(toro_mgr_fee_pk, false),
+                    AccountMeta::new(toro_mint_pk, false),
+                    AccountMeta::new_readonly(pk(&SYSVAR_CLOCK_ID), false),
+                    AccountMeta::new_readonly(pk(&SYSVAR_STAKE_HISTORY_ID), false),
+                    AccountMeta::new_readonly(pk(&STAKE_PROGRAM_ID), false),
+                    AccountMeta::new_readonly(sys_pk(), false),
+                    AccountMeta::new_readonly(t22_pk, false),
+                    AccountMeta::new_readonly(event_authority, false),
+                    AccountMeta::new_readonly(program, false),
+                ],
+            )
+        };
+
+        // (a) Random empty System account != creator's canonical ATA -> REJECTED (`Unauthorized`, Custom(6006))!
+        let bogus_empty = Pubkey::new_unique();
+        let bogus_err = send_ix_err(&mut svm, build_lst3_crank(bogus_empty), &cranker);
+        assert!(
+            bogus_err.contains("Custom(6006)"),
+            "expected Unauthorized (6006) for non-canonical empty creator_lst_ata, got {bogus_err}"
+        );
+
+        // (b) Creator's canonical T22 ATA is closed/uninitialized -> SUCCEEDS with `effective_creator_bps = 0`!
+        let atoken_pk = pk(&toro_common::ATA_PROGRAM_ID);
+        let (canonical_creator_ata, _) = Pubkey::find_program_address(
+            &[payer.pubkey().as_ref(), t22_pk.as_ref(), lst3_mint.as_ref()],
+            &atoken_pk,
+        );
+        let closed_meta = send_ix(&mut svm, build_lst3_crank(canonical_creator_ata), &cranker);
+        let lst3_acc = svm.get_account(&addr(&launched_lst3_pda)).unwrap();
+        let lst3_state: &LaunchedLst = bytemuck::from_bytes(&lst3_acc.data[8..]);
+        assert_eq!(lst3_state.creator_harvest_bps, 500);
+        assert_eq!(
+            lst3_state.total_creator_fees, 0,
+            "closed canonical creator ATA MUST degrade effective_creator_bps=0!"
+        );
+        assert!(
+            lst3_state.total_burned > 0 && lst3_state.total_liq_routed > 0,
+            "burns & 40% Auto-LP MUST still execute when creator ATA is closed!"
+        );
+        println!(
+            "[9b] closed canonical creator ATA fallback CU={} burned={} liq_routed={} creator_fees=0",
+            closed_meta.compute_units_consumed, lst3_state.total_burned, lst3_state.total_liq_routed
+        );
+    }
+
+    // =========================================================================
+    // 10. v2.2 (`#999` / `#1010`) Realtime StakePool `SolDeposit`/`StakeDeposit`/`SolReferral`
+    //     + Epoch-Bounded `<= 1.5x` `SolWithdrawal`/`StakeWithdrawal`
+    //     + PDA-Owned `manager_fee_account` `SolDeposit` Mint-Fee Auto-Burn!
+    // =========================================================================
+    {
+        let lst4_mint = Pubkey::new_unique();
+        let lst4_sp = Pubkey::new_unique();
+        let (lst4_wa, lst4_wa_bump) =
+            Pubkey::find_program_address(&[lst4_sp.as_ref(), b"withdraw"], &sp_prog_pk);
+        let lst4_res = Pubkey::new_unique();
+        let lst4_vlist = Pubkey::new_unique();
+        let (launched_lst4_pda, _) =
+            Pubkey::find_program_address(&[LAUNCHED_LST_SEED, lst4_mint.as_ref()], &program);
+        let (lst4_mp_pda, _) =
+            Pubkey::find_program_address(&[MANAGED_PAIR_SEED, lst4_mint.as_ref()], &program);
+        let lst4_fee_ata = Pubkey::new_unique();
+        let lst4_mgr_fee_pda_ata = Pubkey::new_unique();
+        let lst4_pair_ata = Pubkey::new_unique();
+        let lst4_cranker_ata = Pubkey::new_unique();
+        let lst4_trader_ata = Pubkey::new_unique();
+        let lst4_ref_ata = Pubkey::new_unique();
+        let lst4_whirlpool = Pubkey::new_unique();
+
+        plant_account(
+            &mut svm,
+            &lst4_mint,
+            10_000_000,
+            build_t22_transfer_fee_mint_data(
+                &lst4_wa,
+                None,
+                10_000_000_000,
+                9,
+                Some(&launched_lst4_pda),
+                Some(&launched_lst4_pda),
+                200,
+                u64::MAX,
+                0,
+            ),
+            &t22_pk,
+        );
+        // StakePool owned by `launched_lst4_pda` as manager with PDA-owned `lst4_mgr_fee_pda_ata`,
+        // starting at 0bp deposit/withdrawal fees & 15% referral fee!
+        plant_account(
+            &mut svm,
+            &lst4_sp,
+            10_000_000,
+            build_stake_pool_data(
+                &launched_lst4_pda,
+                lst4_wa_bump,
+                &lst4_vlist,
+                &lst4_res,
+                &lst4_mint,
+                &lst4_mgr_fee_pda_ata,
+                &t22_pk,
+                10_000_000_000,
+                10_000_000_000,
+                11,
+                (0, 10_000),
+                15,
+                (0, 10_000),
+            ),
+            &sp_prog_pk,
+        );
+        plant_account(&mut svm, &lst4_res, 10_000_000_000, vec![0u8; 200], &sp_prog_pk);
+        plant_account(&mut svm, &lst4_vlist, 10_000_000, vec![0u8; 100], &sp_prog_pk);
+        plant_account(
+            &mut svm,
+            &lst4_fee_ata,
+            10_000_000,
+            build_t22_account_data(&lst4_mint, &launched_lst4_pda, 0, 0),
+            &t22_pk,
+        );
+        plant_account(
+            &mut svm,
+            &lst4_mgr_fee_pda_ata,
+            10_000_000,
+            build_t22_account_data(&lst4_mint, &launched_lst4_pda, 0, 0),
+            &t22_pk,
+        );
+        plant_account(
+            &mut svm,
+            &lst4_pair_ata,
+            10_000_000,
+            build_t22_account_data(&lst4_mint, &lst4_mp_pda, 0, 0),
+            &t22_pk,
+        );
+        plant_account(
+            &mut svm,
+            &lst4_cranker_ata,
+            10_000_000,
+            build_t22_account_data(&lst4_mint, &cranker.pubkey(), 0, 0),
+            &t22_pk,
+        );
+        plant_account(
+            &mut svm,
+            &lst4_trader_ata,
+            10_000_000,
+            build_t22_account_data(&lst4_mint, &trader_a.pubkey(), 0, 0),
+            &t22_pk,
+        );
+        plant_account(
+            &mut svm,
+            &lst4_ref_ata,
+            10_000_000,
+            build_t22_account_data(&lst4_mint, &payer.pubkey(), 0, 0),
+            &t22_pk,
+        );
+        // Verified `lst4_mint / TOROSOL_MINT` Whirlpool at 4x floor (`sqrt_price = 2 * Q64`)
+        plant_account(
+            &mut svm,
+            &lst4_whirlpool,
+            10_000_000,
+            build_whirlpool_data(&lst4_mint, &toro_mint_pk, 1_000_000_000, Q64 * 2),
+            &orca_pk,
+        );
+
+        // Launch `lst4` (`MostAggro`, `AutoTwap`, `creator_harvest_bps = 0`, `burn_share_bps = 6_000`)
+        let mut launch4_data = vec![1u8];
+        launch4_data.push(AggroPreset::MostAggro as u8);
+        launch4_data.push(FeeLeverMode::AutoTwap as u8);
+        launch4_data.extend_from_slice(&0u16.to_le_bytes()); // creator_harvest_bps
+        launch4_data.extend_from_slice(&6_000u16.to_le_bytes()); // burn_share_bps
+        launch4_data.extend_from_slice(&0u64.to_le_bytes()); // min_harvest_threshold
+        launch4_data.extend_from_slice(&0u32.to_le_bytes()); // min_crank_cooldown_secs
+        launch4_data.push(0u8); // pay_in_torosol = 0 (pay 0.5 SOL launch fee -> burnt-toroSOL sink!)
+        launch4_data.extend_from_slice(&0u64.to_le_bytes());
+        launch4_data.extend_from_slice(&1u64.to_le_bytes());
+        launch4_data.push(0u8); // allow_transfer_hook
+        send_ix(
+            &mut svm,
+            Instruction::new_with_bytes(
+                program,
+                &launch4_data,
+                vec![
+                    AccountMeta::new(payer.pubkey(), true),
+                    AccountMeta::new(config_pda, false),
+                    AccountMeta::new(launched_lst4_pda, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new_readonly(lst4_sp, false),
+                    AccountMeta::new_readonly(lst4_wa, false),
+                    AccountMeta::new_readonly(lst4_mint, false),
+                    AccountMeta::new_readonly(toro_mint_pk, false),
+                    AccountMeta::new(sink_pda, false),
+                    AccountMeta::new(sink_toro_ata, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(toro_sp_pk, false),
+                    AccountMeta::new_readonly(toro_wa_pk, false),
+                    AccountMeta::new(toro_res_pk, false),
+                    AccountMeta::new(toro_mgr_fee_pk, false),
+                    AccountMeta::new(sink_toro_ata, false),
+                    AccountMeta::new(toro_mint_pk, false),
+                    AccountMeta::new_readonly(sys_pk(), false),
+                    AccountMeta::new_readonly(t22_pk, false),
+                    AccountMeta::new_readonly(event_authority, false),
+                    AccountMeta::new_readonly(program, false),
+                ],
+            ),
+            &payer,
+        );
+        {
+            let a = svm.get_account(&addr(&launched_lst4_pda)).unwrap();
+            let st: &LaunchedLst = bytemuck::from_bytes(&a.data[8..]);
+            assert_eq!(
+                st.pool_fee_flags,
+                POOL_FEE_FLAG_INITIALIZED | POOL_FEE_FLAG_PDA_MANAGER,
+                "LaunchedLst MUST detect PDA manager on launch!"
+            );
+            assert_eq!(st.sol_deposit_fee_bps, 0);
+            assert_eq!(st.sol_withdrawal_fee_bps, 0);
+        }
+
+        let build_lst4_lever_crank = || {
+            Instruction::new_with_bytes(
+                program,
+                &[5u8],
+                vec![
+                    AccountMeta::new_readonly(cranker.pubkey(), true),
+                    AccountMeta::new(launched_lst4_pda, false),
+                    AccountMeta::new(lst4_mint, false),
+                    AccountMeta::new_readonly(lst4_sp, false),
+                    AccountMeta::new_readonly(toro_sp_pk, false),
+                    AccountMeta::new_readonly(t22_pk, false),
+                    AccountMeta::new_readonly(event_authority, false),
+                    AccountMeta::new_readonly(program, false),
+                    // Optional trailing `[whirlpool, stake_pool_program, stake_pool(mut)]`:
+                    AccountMeta::new_readonly(lst4_whirlpool, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(lst4_sp, false),
+                ],
+            )
+        };
+
+        // Crank A (+30s, lag-integrated vol=0 -> SolDeposit/StakeDeposit step 0->50bp same-slot,
+        // SolReferral drops 15%->0% same-slot, SolWithdrawal/StakeWithdrawal clamped 0->15bp!)
+        svm.set_sysvar(&Clock {
+            slot: 2_200,
+            epoch_start_timestamp: 1_700_001_000,
+            epoch: 11,
+            leader_schedule_epoch: 12,
+            unix_timestamp: 1_700_001_230,
+        });
+        let c4a = send_ix(&mut svm, build_lst4_lever_crank(), &cranker);
+        let sp4_a = read_sp(&svm, &lst4_sp);
+        assert_eq!(sp4_a.sol_deposit_fee.approx_bps(), 50, "SolDeposit must hit MostAggro min=50bp same-slot!");
+        assert_eq!(sp4_a.stake_deposit_fee.approx_bps(), 50, "StakeDeposit must track SolDeposit=50bp same-slot!");
+        assert_eq!(sp4_a.sol_referral_fee, 0, "renounced AutoTwap pool MUST zero sol_referral_fee same-slot!");
+        assert_eq!(sp4_a.sol_withdrawal_fee.approx_bps(), 15, "SolWithdrawal off-zero MUST clamp <= 15bp!");
+        assert_eq!(sp4_a.stake_withdrawal_fee.approx_bps(), 15, "StakeWithdrawal off-zero MUST clamp <= 15bp!");
+
+        // Crank B (+60s, lag-integrated TWAP vol >= flash_detonate_bps -> SolDeposit flashes 50->200bp,
+        // SolWithdrawal clamps <= 1.5x from 15 -> 22bp!)
+        svm.set_sysvar(&Clock {
+            slot: 2_300,
+            epoch_start_timestamp: 1_700_001_000,
+            epoch: 11,
+            leader_schedule_epoch: 12,
+            unix_timestamp: 1_700_001_260,
+        });
+        let c4b = send_ix(&mut svm, build_lst4_lever_crank(), &cranker);
+        let sp4_b = read_sp(&svm, &lst4_sp);
+        assert_eq!(sp4_b.sol_deposit_fee.approx_bps(), 200, "SolDeposit must flash to MostAggro max=200bp same-slot!");
+        assert_eq!(sp4_b.stake_deposit_fee.approx_bps(), 200);
+        assert_eq!(sp4_b.sol_withdrawal_fee.approx_bps(), 22, "SolWithdrawal MUST clamp 15 * 1.5 = 22bp!");
+        assert_eq!(sp4_b.stake_withdrawal_fee.approx_bps(), 22);
+
+        // Crank C (+90s, drop spot BELOW floor at 0.25x -> deadzone-down lowers SolDeposit 200->165bp
+        // while SolWithdrawal defends floor stepping 22->33bp <= 1.5x!)
+        plant_account(
+            &mut svm,
+            &lst4_whirlpool,
+            10_000_000,
+            build_whirlpool_data(&lst4_mint, &toro_mint_pk, 1_000_000_000, Q64 / 2),
+            &orca_pk,
+        );
+        svm.set_sysvar(&Clock {
+            slot: 2_400,
+            epoch_start_timestamp: 1_700_001_000,
+            epoch: 11,
+            leader_schedule_epoch: 12,
+            unix_timestamp: 1_700_001_290,
+        });
+        let c4c = send_ix(&mut svm, build_lst4_lever_crank(), &cranker);
+        let sp4_c = read_sp(&svm, &lst4_sp);
+        assert_eq!(sp4_c.sol_deposit_fee.approx_bps(), 165, "under-floor spot MUST deadzone-down SolDeposit 200->165bp!");
+        assert_eq!(sp4_c.stake_deposit_fee.approx_bps(), 165);
+        assert_eq!(sp4_c.sol_withdrawal_fee.approx_bps(), 33, "SolWithdrawal MUST defend floor stepping 22->33bp!");
+        {
+            let a = svm.get_account(&addr(&launched_lst4_pda)).unwrap();
+            let st: &LaunchedLst = bytemuck::from_bytes(&a.data[8..]);
+            assert_eq!(st.sol_deposit_fee_bps, 165);
+            assert_eq!(st.sol_withdrawal_fee_bps, 33);
+        }
+
+        // Deposit 1 SOL via `deposit_sol_with_referral` (disc 9) -> live 165bp SolDeposit fee lands in
+        // PDA-owned `lst4_mgr_fee_pda_ata` (with 0 referral!) -> `crank_harvest_and_burn` (disc 2)
+        // burns 100% of those SolDeposit fees even with ZERO T22 withheld fees, raising NAV floor!
+        let (actor4_ref_pda, _) = Pubkey::find_program_address(
+            &[ACTOR_REF_SEED, lst4_mint.as_ref(), trader_a.pubkey().as_ref()],
+            &program,
+        );
+        let mut init4_ref = vec![8u8];
+        init4_ref.extend_from_slice(lst4_mint.as_ref());
+        send_ix(
+            &mut svm,
+            Instruction::new_with_bytes(
+                program,
+                &init4_ref,
+                vec![
+                    AccountMeta::new(trader_a.pubkey(), true),
+                    AccountMeta::new_readonly(trader_a.pubkey(), false),
+                    AccountMeta::new(actor4_ref_pda, false),
+                    AccountMeta::new_readonly(sys_pk(), false),
+                ],
+            ),
+            &trader_a,
+        );
+        let mut dep4_data = vec![9u8];
+        dep4_data.extend_from_slice(&1_000_000_000u64.to_le_bytes()); // 1 SOL
+        dep4_data.extend_from_slice(&1u64.to_le_bytes());
+        send_ix(
+            &mut svm,
+            Instruction::new_with_bytes(
+                program,
+                &dep4_data,
+                vec![
+                    AccountMeta::new(trader_a.pubkey(), true),
+                    AccountMeta::new(config_pda, false),
+                    AccountMeta::new(launched_lst4_pda, false),
+                    AccountMeta::new(actor4_ref_pda, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(lst4_sp, false),
+                    AccountMeta::new_readonly(lst4_wa, false),
+                    AccountMeta::new(lst4_res, false),
+                    AccountMeta::new(lst4_mgr_fee_pda_ata, false),
+                    AccountMeta::new(lst4_ref_ata, false),
+                    AccountMeta::new(lst4_trader_ata, false),
+                    AccountMeta::new(lst4_mint, false),
+                    AccountMeta::new(sink_pda, false),
+                    AccountMeta::new(sink_toro_ata, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(toro_sp_pk, false),
+                    AccountMeta::new_readonly(toro_wa_pk, false),
+                    AccountMeta::new(toro_res_pk, false),
+                    AccountMeta::new(toro_mgr_fee_pk, false),
+                    AccountMeta::new(toro_mint_pk, false),
+                    AccountMeta::new_readonly(sys_pk(), false),
+                    AccountMeta::new_readonly(t22_pk, false),
+                    AccountMeta::new_readonly(event_authority, false),
+                    AccountMeta::new_readonly(program, false),
+                ],
+            ),
+            &trader_a,
+        );
+        let mgr_fee_accrued = read_t22_bal(&svm, &lst4_mgr_fee_pda_ata);
+        assert_eq!(mgr_fee_accrued, 16_500_000, "1 SOL * 165bp = 16,500,000 SolDeposit fee atoms!");
+        assert_eq!(read_t22_bal(&svm, &lst4_ref_ata), 0, "0% referral must send 0 to referrer!");
+        assert_eq!(read_t22_bal(&svm, &lst4_fee_ata), 0, "zero T22 withheld fees before crank!");
+
+        let sp4_pre_burn = read_sp(&svm, &lst4_sp);
+        let nav4_before = (u128::from(sp4_pre_burn.total_lamports) << 64) / u128::from(sp4_pre_burn.pool_token_supply);
+
+        let mut crank4_data = vec![2u8];
+        crank4_data.extend_from_slice(&0u64.to_le_bytes()); // min_torosol_burned = 0 (no T22 fees, pure SolDeposit burn!)
+        let burn4_meta = send_ix(
+            &mut svm,
+            Instruction::new_with_bytes(
+                program,
+                &crank4_data,
+                vec![
+                    AccountMeta::new_readonly(cranker.pubkey(), true),
+                    AccountMeta::new(config_pda, false),
+                    AccountMeta::new(launched_lst4_pda, false),
+                    AccountMeta::new(lst4_mint, false),
+                    AccountMeta::new(lst4_fee_ata, false),
+                    AccountMeta::new(lst4_pair_ata, false),
+                    AccountMeta::new(lst4_cranker_ata, false),
+                    AccountMeta::new(lst4_ref_ata, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(lst4_sp, false),
+                    AccountMeta::new_readonly(lst4_wa, false),
+                    AccountMeta::new(lst4_res, false),
+                    AccountMeta::new(lst4_vlist, false),
+                    AccountMeta::new(lst4_mgr_fee_pda_ata, false),
+                    AccountMeta::new(sink_pda, false),
+                    AccountMeta::new(sink_toro_ata, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(toro_sp_pk, false),
+                    AccountMeta::new_readonly(toro_wa_pk, false),
+                    AccountMeta::new(toro_res_pk, false),
+                    AccountMeta::new(toro_mgr_fee_pk, false),
+                    AccountMeta::new(toro_mint_pk, false),
+                    AccountMeta::new_readonly(pk(&SYSVAR_CLOCK_ID), false),
+                    AccountMeta::new_readonly(pk(&SYSVAR_STAKE_HISTORY_ID), false),
+                    AccountMeta::new_readonly(pk(&STAKE_PROGRAM_ID), false),
+                    AccountMeta::new_readonly(sys_pk(), false),
+                    AccountMeta::new_readonly(t22_pk, false),
+                    AccountMeta::new_readonly(event_authority, false),
+                    AccountMeta::new_readonly(program, false),
+                ],
+            ),
+            &cranker,
+        );
+        assert_eq!(
+            read_t22_bal(&svm, &lst4_mgr_fee_pda_ata),
+            0,
+            "100% of PDA-owned SolDeposit fees MUST be burned!"
+        );
+        let sp4_post_burn = read_sp(&svm, &lst4_sp);
+        let nav4_after = (u128::from(sp4_post_burn.total_lamports) << 64) / u128::from(sp4_post_burn.pool_token_supply);
+        assert!(
+            nav4_after > nav4_before,
+            "burning SolDeposit mint fees MUST strictly raise StakePool NAV floor!"
+        );
+        let lst4_post_acc = svm.get_account(&addr(&launched_lst4_pda)).unwrap();
+        let lst4_post: &LaunchedLst = bytemuck::from_bytes(&lst4_post_acc.data[8..]);
+        assert_eq!(lst4_post.total_burned, 16_500_000);
+        assert_eq!(lst4_post.total_harvested, 16_500_000);
+        println!(
+            "[10] v2.2 StakePool realtime SetFee CU={}/{}/{} SolDep=0->50->200->165bp SolWd=0->15->22->33bp mgr_fee_burn CU={} burned=16500000 NAV_RAISED!",
+            c4a.compute_units_consumed,
+            c4b.compute_units_consumed,
+            c4c.compute_units_consumed,
+            burn4_meta.compute_units_consumed,
+        );
+    }
 
     let mut proto_set = vec![52u8];
     proto_set.extend_from_slice(&1_200u16.to_le_bytes());

@@ -6,9 +6,9 @@
 //!
 //! Owned by `@liq-manager-dev`.
 //!
-//! Discriminator block (Board #719 + #730 + #760/#761/#763): `20..=30`
+//! Discriminator block (Board #719 + #730 + #760/#761/#763 + #924 v2.1): `20..=31`
 //! - `20`: `bootstrap_mandatory_torosol_pool`
-//! - `21`: `crank_60_40` (permissionless `60% BURN` / `40% ADD LIQ` + `burnt-toroSOL` sink)
+//! - `21`: `crank_60_40` (permissionless `60% BURN` / `40% ADD LIQ` + `burnt-toroSOL` sink + `sync_surplus`)
 //! - `22`: `rebalance_range` (in-place `reposition_liquidity_v2`, 0% T22 churn, TWAP flash-loan guard)
 //! - `23`: `recenter_to_floor` (atomic decrease + collect + close + open + increase, TWAP flash-loan guard)
 //! - `24`: `crank_adaptive_fee` (permissionless `AutoTwap` / `Hybrid` fee & split crank + fee-surplus bounty)
@@ -16,9 +16,10 @@
 //! - `26`: `renounce_pair_creator` (irreversible `creator = Address::default()`)
 //! - `27`: `swap_managed_pair` (permissionless Whirlpool swap w/ PR #1508 quadratic ratchet)
 //! - `28`: `flush_protocol_sink` (permissionless `pending_protocol_sink_asset` -> `burnt-toroSOL`)
-//! - `29`: `rebalance_inventory` (permissionless 0-custody StakePool LST inventory rebalance)
+//! - `29`: `rebalance_inventory` (permissionless 0-custody StakePool LST & WrappedAsset inventory rebalance)
 //! - `30`: `handle_graph` (permissionless conditional `50/50` Width-vs-Depth graph expansion:
 //!         Tier 0 ecosystem member preferred -> Tier 1 `$263K+` `12Nqk2jy` empire -> Tier 2 Pyth `PriceUpdateV2`)
+//! - `31`: `collect_graph_edge_fees` (permissionless Width-edge LP fee collection into `60/40` flywheel)
 
 extern crate alloc;
 
@@ -297,8 +298,12 @@ impl PairTwapRing {
         let move_bps = price_delta_bps(prev_price, price_x64);
         let eff_vol_bps = core::cmp::max(move_bps, u128::from(divergence_bps));
 
+        // True Uniswap v2/v3 lag-integrated TWAP (`sum(prev_price * dt)`): the price that held
+        // across `[last_timestamp, timestamp]` was `prev_price`, so a single-slot flash manipulation
+        // after an idle gap CANNOT hijack the TWAP anchor (#999 TWAP spec audit)!
+        let held_price = if prev_price > 0 { prev_price } else { price_x64 };
         let new_cum_price = u128_from_limbs(prev.cum_price_x64)
-            .wrapping_add(price_x64.saturating_mul(dt_u128));
+            .wrapping_add(held_price.saturating_mul(dt_u128));
         let new_cum_delta = u128_from_limbs(prev.cum_abs_delta_bps)
             .wrapping_add(eff_vol_bps.saturating_mul(dt_u128));
         let new_cum_vol = u128_from_limbs(prev.cum_fee_volume)
@@ -323,6 +328,7 @@ impl PairTwapRing {
     }
 
     /// Computes time-weighted average realized volatility/divergence (bps) over `window_secs`.
+    #[inline(never)]
     pub fn twap_vol_bps(&self, window_secs: i64) -> u64 {
         if self.count < 2 {
             return 0;
@@ -356,6 +362,7 @@ impl PairTwapRing {
 
     /// Computes time-weighted average `sqrt_price_x64` over `window_secs` (anti-flash-loan anchor!).
     /// Returns `None` if fewer than 2 time-spaced observations exist.
+    #[inline(never)]
     pub fn twap_price_x64(&self, window_secs: i64) -> Option<u128> {
         if self.count < 2 {
             return None;
@@ -393,7 +400,7 @@ impl PairTwapRing {
     /// Returns TWAP `sqrt_price_x64` over `window_secs` when `count >= 2`, falling back to
     /// the stored prior-slot observation `last_price_x64` when `count == 1` so even freshly
     /// bootstrapped pairs are shielded from single-slot flash-loan/sandwich attacks!
-    #[inline]
+    #[inline(never)]
     pub fn reference_price_x64(&self, window_secs: i64) -> Option<u128> {
         if let Some(twap) = self.twap_price_x64(window_secs) {
             return Some(twap);
@@ -514,18 +521,34 @@ impl PairFeeLever {
 
     /// Permissionless AutoTwap / Hybrid evaluation over the 16-slot ring buffer.
     /// - If `flash_detonate_bps > 0` and live `spot_vs_floor_div_bps >= flash_trigger_div_bps`:
-    ///   instantly flashes to `flash_detonate_bps` (e.g. `2 bp` arber detonator!) to clear stale dislocation.
-    /// - Otherwise maps `twap_vol_bps` linearly into `[min_bps, max_bps]` and steps smoothly by `<= max_step_bps`.
-    pub fn evaluate_twap(&mut self, ring: &PairTwapRing, spot_vs_floor_div_bps: u64) -> u16 {
+    ///   instantly flashes to `flash_detonate_bps` (e.g. `2 bp` arber detonator!) even same-slot.
+    /// - If recovering from a flash (`current_bps < min_bps`) once dislocation clears:
+    ///   instantly snaps back to `min_bps` (and steps smoothly if `allow_step`).
+    /// - Smooth TWAP surge-up / decay-down inside `[min_bps, max_bps]` steps by `<= max_step_bps`
+    ///   ONLY when `allow_step == true` (new slot + `>= 15s` spacing, preventing same-slot step bypass!).
+    #[inline(never)]
+    pub fn evaluate_twap_with_step_gate(
+        &mut self,
+        ring: &PairTwapRing,
+        spot_vs_floor_div_bps: u64,
+        allow_step: bool,
+    ) -> u16 {
         if self.mode == FeeLeverMode::CreatorSet as u8 {
             return self.current_bps;
         }
-        // Instant flash-detonation on stale spot-vs-floor dislocation (Board #705/#722)
+        // Instant flash-detonation DOWN on stale spot-vs-floor dislocation (Board #705/#722/#999)
         if self.flash_detonate_bps > 0
             && self.flash_trigger_div_bps > 0
             && spot_vs_floor_div_bps >= u64::from(self.flash_trigger_div_bps)
         {
             self.current_bps = self.flash_detonate_bps;
+            return self.current_bps;
+        }
+        // If recovering from a flash-detonation and no new TWAP obs was recorded yet, snap back to `min_bps`
+        if !allow_step {
+            if self.current_bps < self.min_bps {
+                self.current_bps = self.min_bps;
+            }
             return self.current_bps;
         }
         let twap_vol = ring.twap_vol_bps(self.twap_window_secs);
@@ -552,6 +575,10 @@ impl PairFeeLever {
         };
         self.current_bps = next.clamp(self.min_bps, self.max_bps);
         self.current_bps
+    }
+
+    pub fn evaluate_twap(&mut self, ring: &PairTwapRing, spot_vs_floor_div_bps: u64) -> u16 {
+        self.evaluate_twap_with_step_gate(ring, spot_vs_floor_div_bps, true)
     }
 
     /// Bounded creator direct override (ONLY when mode is CreatorSet or Hybrid; clamped to anti-honeypot bounds).
@@ -1025,6 +1052,18 @@ pub struct GraphHandled {
     pub keeper_bounty: u64,
 }
 
+#[event]
+pub struct GraphEdgeFeesCollected {
+    pub managed_pair: anchor_lang::prelude::Address,
+    pub bridge_whirlpool: anchor_lang::prelude::Address,
+    pub bridge_position: anchor_lang::prelude::Address,
+    pub collected_a: u64,
+    pub collected_b: u64,
+    pub queued_asset_for_60_40: u64,
+    pub queued_torosol_for_60_40: u64,
+    pub keeper_bounty: u64,
+}
+
 // =============================================================================
 // Section 1: Exact On-Chain Decoders (Orca Whirlpool, Position, Token/T22, StakePool)
 // =============================================================================
@@ -1077,6 +1116,13 @@ pub struct ParsedStakePoolNav {
     pub total_lamports: u64,
     pub pool_token_supply: u64,
     pub last_update_epoch: u64,
+}
+
+/// Non-inlined 32-byte address equality (prevents LLVM from expanding 230+ `address_eq` checks
+/// into ~120 B of inline `4x lddw + 4x ldxdw + 4x jne` each in SBF `.text`).
+#[inline(never)]
+fn addr_eq(a: &Address, b: &Address) -> bool {
+    a.as_ref() == b.as_ref()
 }
 
 #[inline]
@@ -1191,16 +1237,40 @@ pub fn parse_token_account(account: &AccountView) -> Result<ParsedTokenAccount> 
 /// Enforces strict 0-custody invariant on a PDA-owned token/position-NFT account:
 /// owned by `expected_owner`, matching `expected_mint`, initialized (`state == 1`),
 /// ZERO delegate, ZERO close_authority!
+#[inline(never)]
 pub fn verify_zero_custody_token_account(
     parsed: &ParsedTokenAccount,
     expected_owner: &Address,
     expected_mint: &Address,
 ) -> Result<()> {
-    require!(anchor_lang::address_eq(&parsed.owner, expected_owner), ToroError::CustodyViolation);
-    require!(anchor_lang::address_eq(&parsed.mint, expected_mint), ToroError::MustPairWithToroSol);
+    require!(addr_eq(&parsed.owner, expected_owner), ToroError::CustodyViolation);
+    require!(addr_eq(&parsed.mint, expected_mint), ToroError::MustPairWithToroSol);
     require!(parsed.state == 1, ToroError::InvalidTokenAccount);
     require!(!parsed.has_delegate && !parsed.has_close_authority, ToroError::CustodyViolation);
     Ok(())
+}
+
+/// Fast zero-copy SPL/Token-2022 balance reader (returns `u64` directly, avoiding 120 B stack copies).
+#[inline(never)]
+fn read_token_amount(account: &AccountView) -> Result<u64> {
+    let is_spl = account.owned_by(&TOKEN_PROGRAM_ID) || account.owned_by(&TOKEN_2022_PROGRAM_ID);
+    require!(is_spl, ToroError::Unauthorized);
+    let d = account.try_borrow()?;
+    require!(d.len() >= 165, ToroError::Unauthorized);
+    Ok(read_u64(&d, 64))
+}
+
+/// Parses & enforces strict 0-custody invariant on a PDA-owned token/position-NFT account,
+/// returning its balance directly without spilling `ParsedTokenAccount` into caller stack frames.
+#[inline(never)]
+fn verify_zero_custody_ata(
+    account: &AccountView,
+    expected_owner: &Address,
+    expected_mint: &Address,
+) -> Result<u64> {
+    let parsed = parse_token_account(account)?;
+    verify_zero_custody_token_account(&parsed, expected_owner, expected_mint)?;
+    Ok(parsed.amount)
 }
 
 /// Reads `(supply, decimals, active_transfer_fee_bps, max_transfer_fee)` from SPL or Token-2022 mint.
@@ -1269,12 +1339,12 @@ pub fn parse_stake_pool_nav(account: &AccountView) -> Result<ParsedStakePoolNav>
 
 /// Strictly verifies `token_program` is canonical SPL Token OR Token-2022 AND owns `mint`
 /// (Audit #768 CRITICAL #1: blocks arbitrary CPI invocation with `managed_pair` PDA signer!).
-#[inline]
+#[inline(never)]
 pub fn validate_spl_token_program(token_program: &AccountView, mint: &AccountView) -> Result<()> {
     let prog = token_program.address();
     require!(
-        anchor_lang::address_eq(prog, &TOKEN_PROGRAM_ID)
-            || anchor_lang::address_eq(prog, &TOKEN_2022_PROGRAM_ID),
+        addr_eq(prog, &TOKEN_PROGRAM_ID)
+            || addr_eq(prog, &TOKEN_2022_PROGRAM_ID),
         ToroError::Unauthorized
     );
     require!(mint.owned_by(prog), ToroError::InvalidMint);
@@ -1282,13 +1352,13 @@ pub fn validate_spl_token_program(token_program: &AccountView, mint: &AccountVie
 }
 
 /// Parses & verifies a `toro-wrap` `WrapVault` account (owned by `crate::ID`, valid discriminator,
-/// matching `wrapped_mint`), returning `(unwrapped_mint, escrow, creator)` to prevent spoofed
-/// escrow & PDA squatting attacks!
+/// matching `wrapped_mint`), returning `(unwrapped_mint, escrow, creator, last_price_x64)` to
+/// prevent spoofed escrow & PDA squatting attacks and seed live backing ratio on bootstrap!
 #[inline(never)]
 pub fn parse_verified_wrap_vault(
     account: &AccountView,
     expected_wrapped_mint: &Address,
-) -> Result<(Address, Address, Address)> {
+) -> Result<(Address, Address, Address, u128)> {
     require!(account.owned_by(&crate::ID), ToroError::InvalidAccountOwner);
     let data = account.try_borrow()?;
     let expected_len = 8 + core::mem::size_of::<crate::wrap::WrapVault>();
@@ -1299,10 +1369,15 @@ pub fn parse_verified_wrap_vault(
     );
     let vault: &crate::wrap::WrapVault = bytemuck::from_bytes(&data[8..]);
     require!(
-        anchor_lang::address_eq(&vault.wrapped_mint, expected_wrapped_mint),
+        addr_eq(&vault.wrapped_mint, expected_wrapped_mint),
         ToroError::InvalidMint
     );
-    Ok((vault.unwrapped_mint, vault.escrow, vault.creator))
+    Ok((
+        vault.unwrapped_mint,
+        vault.escrow,
+        vault.creator,
+        vault.twap_ring.last_price_x64.get(),
+    ))
 }
 
 /// Strictly verifies a Whirlpool pairs `asset_mint` with canonical `TOROSOL_MINT`
@@ -1314,7 +1389,7 @@ pub fn verify_mandatory_torosol_whirlpool(
 ) -> Result<bool> {
     // Reject degenerate self-pairing toroSOL / toroSOL
     require!(
-        !anchor_lang::address_eq(asset_mint, &TOROSOL_MINT),
+        !addr_eq(asset_mint, &TOROSOL_MINT),
         ToroError::MustPairWithToroSol
     );
     // Verify canonical Orca pubkey ordering (mint_a < mint_b)
@@ -1322,10 +1397,10 @@ pub fn verify_mandatory_torosol_whirlpool(
         wp.token_mint_a.as_ref() < wp.token_mint_b.as_ref(),
         ToroError::MustPairWithToroSol
     );
-    let a_is_toro = anchor_lang::address_eq(&wp.token_mint_a, &TOROSOL_MINT);
-    let b_is_toro = anchor_lang::address_eq(&wp.token_mint_b, &TOROSOL_MINT);
-    let a_is_asset = anchor_lang::address_eq(&wp.token_mint_a, asset_mint);
-    let b_is_asset = anchor_lang::address_eq(&wp.token_mint_b, asset_mint);
+    let a_is_toro = addr_eq(&wp.token_mint_a, &TOROSOL_MINT);
+    let b_is_toro = addr_eq(&wp.token_mint_b, &TOROSOL_MINT);
+    let a_is_asset = addr_eq(&wp.token_mint_a, asset_mint);
+    let b_is_asset = addr_eq(&wp.token_mint_b, asset_mint);
 
     if a_is_toro && b_is_asset {
         Ok(true)
@@ -1525,7 +1600,7 @@ impl U256 {
     }
 
     /// Exact unsigned 256-bit restoring division `(quotient, remainder)` with `u128` fast path
-    /// and leading-zero skip for lean SBF CU budgets.
+    /// and aligned `shift = top - d_bits` start (3x–10x fewer loop iterations on SBF!).
     #[inline(never)]
     pub fn div_rem(self, divisor: Self) -> Option<(Self, Self)> {
         if divisor.is_zero() {
@@ -1538,9 +1613,15 @@ impl U256 {
             return Some((Self::from_u128(a / b), Self::from_u128(a % b)));
         }
         let top = self.bits();
+        let d_bits = divisor.bits();
+        let shift = top.saturating_sub(d_bits);
         let mut q = Self::ZERO;
-        let mut r = Self::ZERO;
-        for bit_idx in (0..top).rev() {
+        let mut r = self.shr(shift);
+        if r.ge(&divisor) {
+            r = r.checked_sub(divisor)?;
+            q.set_bit(shift);
+        }
+        for bit_idx in (0..shift).rev() {
             r = r.shl1();
             if self.bit(bit_idx) {
                 r.0[0] |= 1;
@@ -1616,7 +1697,33 @@ const TICK_NEG_Q128: [u128; 19] = [
     0x00002216e584f5fa1ea926041bedfe97, // bit 18
 ];
 
+/// Exact Q96 positive tick-power constants `floor(1.0001^(+2^i / 2) * 2^96)` for bits `0..19`.
+/// Eliminates the ~100k CU `U256::MAX / ratio` division for positive ticks (`tick > 0`), matching
+/// Orca Whirlpool's official `tick_math.rs` to 0 ULP (`MAX_SQRT_PRICE_X64` bit-exact) in ~350 CU!
+const TICK_POS_Q96: [u128; 19] = [
+    0x00000001000346d6ff11672ae55ad00f, // bit 0
+    0x0000000100068db8bac710cb295e9e1b, // bit 1
+    0x00000001000d1b9c68abe5f76b30fb75, // bit 2
+    0x00000001001a37e4a234cb0830516e51, // bit 3
+    0x0000000100347278ab0e92ada25ab460, // bit 4
+    0x000000010068efb00a525480a5d7fdc2, // bit 5
+    0x0000000100d20a63b4173839df9daaa5, // bit 6
+    0x0000000101a4c11c742dd7729738df5e, // bit 7
+    0x00000001034c35c31f64cfa6dc0d6de4, // bit 8
+    0x0000000106a34b78c8aaffbf81bed5a3, // bit 9
+    0x000000010d72a6a46ccd8bce9ae771b1, // bit 10
+    0x000000011b9a258e63928596dc757faa, // bit 11
+    0x000000013a2e2bda04f8379f3cd17be5, // bit 12
+    0x0000000181954be69e0da8fe77f2ab42, // bit 13
+    0x0000000244c2655d185a029080252877, // bit 14
+    0x0000000525816eeb9f935b1c616779e8, // bit 15
+    0x0000001a7c8d00b551684ff4d31ae065, // bit 16
+    0x000002bd893d0b2df7c97884590c66cd, // bit 17
+    0x00078278e1e19e448cf8b95d2152dccf, // bit 18
+];
+
 /// Bit-exact `#![no_std]` conversion `tick -> sqrt_price_x64` (`floor(1.0001^(tick/2) * 2^64)`).
+/// Zero divisions across the entire `[-443636, +443636]` domain (~350 CU on SBF for BOTH signs!).
 #[inline(never)]
 pub fn tick_to_sqrt_price_x64(tick: i32) -> Result<u128> {
     require!(
@@ -1627,25 +1734,44 @@ pub fn tick_to_sqrt_price_x64(tick: i32) -> Result<u128> {
         return Ok(Q64);
     }
     let abs_tick = tick.unsigned_abs();
+    if tick > 0 {
+        let mut ratio: u128 = if (abs_tick & 1) != 0 {
+            TICK_POS_Q96[0]
+        } else {
+            1u128 << 96
+        };
+        let mut rem = abs_tick >> 1;
+        let mut i = 1usize;
+        while rem != 0 {
+            if (rem & 1) != 0 {
+                ratio = U256::mul_u128(ratio, TICK_POS_Q96[i])
+                    .shr(96)
+                    .as_u128()
+                    .ok_or(ToroError::MathOverflow)?;
+            }
+            rem >>= 1;
+            i += 1;
+        }
+        return Ok(ratio >> 32);
+    }
     let mut ratio: U256 = if (abs_tick & 1) != 0 {
         U256::from_u128(TICK_NEG_Q128[0])
     } else {
         U256::from_u128_shl128(1)
     };
-    for i in 1..19usize {
-        if (abs_tick & (1u32 << i)) != 0 {
+    let mut rem = abs_tick >> 1;
+    let mut i = 1usize;
+    while rem != 0 {
+        if (rem & 1) != 0 {
             let r_u128 = ratio.as_u128().unwrap_or(0);
             if r_u128 == 0 && ratio.0[2] == 1 && ratio.0[3] == 0 {
-                // ratio == 2^128 -> (2^128 * c) >> 128 == c
                 ratio = U256::from_u128(TICK_NEG_Q128[i]);
             } else {
                 ratio = U256::mul_u128(r_u128, TICK_NEG_Q128[i]).shr(128);
             }
         }
-    }
-    if tick > 0 {
-        let (inv, _) = U256::MAX.div_rem(ratio).ok_or(ToroError::MathOverflow)?;
-        ratio = inv;
+        rem >>= 1;
+        i += 1;
     }
     ratio.shr(64).as_u128().ok_or(ToroError::MathOverflow.into())
 }
@@ -1768,7 +1894,7 @@ pub fn compute_wrapped_floor_tick(
     torosol_is_a: bool,
 ) -> Result<(i32, u128)> {
     let new_ratio_x64 = compute_wrapped_backing_ratio_x64(escrow_balance, wrapped_supply)?;
-    if anchor_lang::address_eq(underlying_mint, &TOROSOL_MINT) {
+    if addr_eq(underlying_mint, &TOROSOL_MINT) {
         let (num, den) = if torosol_is_a {
             (u128::from(wrapped_supply), u128::from(escrow_balance))
         } else {
@@ -1777,7 +1903,7 @@ pub fn compute_wrapped_floor_tick(
         let sp = ratio_to_sqrt_price_x64(num, den)?;
         return Ok((sqrt_price_x64_to_tick(sp)?, new_ratio_x64));
     }
-    if anchor_lang::address_eq(underlying_mint, &WSOL_MINT) {
+    if addr_eq(underlying_mint, &WSOL_MINT) {
         if let Some((toro_lam, toro_sup)) = torosol_pool_nav {
             let (num, den) = compute_stake_pool_floor_ratio(
                 escrow_balance,
@@ -1834,7 +1960,7 @@ pub fn get_start_tick_index(tick_index: i32, tick_spacing: u16) -> i32 {
 /// Computes exact absolute price divergence in bps between two `sqrt_price_x64` values:
 /// `|p2 - p1| / p1 * 10_000 ≈ |(sp2^2 - sp1^2) / sp1^2| * 10_000`.
 /// Shift-normalized via `leading_zeros()` so values above `2^80` up to `u128::MAX` never saturate!
-#[inline]
+#[inline(never)]
 pub fn price_delta_bps(sp1: u128, sp2: u128) -> u128 {
     if sp1 == 0 || sp2 == 0 || sp1 == sp2 {
         return 0;
@@ -1898,17 +2024,14 @@ pub fn compute_floor_anchored_range(
     Ok((tl, tu))
 }
 
-/// Computes required `(amount_a, amount_b)` for liquidity `L` over `[tick_lower, tick_upper]` at `sqrt_price`.
 #[inline(never)]
-pub fn compute_amounts_for_liquidity(
+fn compute_amounts_for_liquidity_bounds(
     sqrt_price: u128,
-    tick_lower: i32,
-    tick_upper: i32,
+    sqrt_a: u128,
+    sqrt_b: u128,
     liquidity: u128,
     round_up: bool,
 ) -> Result<(u64, u64)> {
-    let sqrt_a = tick_to_sqrt_price_x64(tick_lower)?;
-    let sqrt_b = tick_to_sqrt_price_x64(tick_upper)?;
     require!(sqrt_a < sqrt_b, ToroError::MathOverflow);
     if liquidity == 0 {
         return Ok((0, 0));
@@ -1950,6 +2073,20 @@ pub fn compute_amounts_for_liquidity(
             amount_b_from_range(sqrt_a, sqrt_price)?,
         ))
     }
+}
+
+/// Computes required `(amount_a, amount_b)` for liquidity `L` over `[tick_lower, tick_upper]` at `sqrt_price`.
+#[inline(never)]
+pub fn compute_amounts_for_liquidity(
+    sqrt_price: u128,
+    tick_lower: i32,
+    tick_upper: i32,
+    liquidity: u128,
+    round_up: bool,
+) -> Result<(u64, u64)> {
+    let sqrt_a = tick_to_sqrt_price_x64(tick_lower)?;
+    let sqrt_b = tick_to_sqrt_price_x64(tick_upper)?;
+    compute_amounts_for_liquidity_bounds(sqrt_price, sqrt_a, sqrt_b, liquidity, round_up)
 }
 
 /// Computes max liquidity `L` fitting inside `(max_net_a, max_net_b)` at `sqrt_price` for `[tick_lower, tick_upper]`,
@@ -2023,7 +2160,7 @@ pub fn compute_liquidity_for_amounts(
 
 /// Discounts an available gross Token-2022 balance by active transfer fee `(t22_bps, max_fee)`
 /// so Orca's `transfer_fee_included_amount` strictly fits inside `gross_avail`.
-#[inline]
+#[inline(never)]
 pub fn net_deposit_cap_after_t22_fee(gross_avail: u64, t22_bps: u16, max_fee: u64) -> u64 {
     if gross_avail == 0 || t22_bps == 0 {
         return gross_avail;
@@ -2127,6 +2264,7 @@ pub fn compute_60_40_waterfall(
 /// For `PairKind::StakePoolLst`, computes how much `avail_asset` to redeem into `toroSOL`
 /// (`WithdrawSol -> DepositSol(toroSOL)`) so the `40% ADD LIQ` slice balances cleanly against
 /// the position's live `(sqrt_price, tick_lower, tick_upper)` ratio.
+#[inline(never)]
 pub fn compute_lst_balancing_convert_amount(
     sqrt_price: u128,
     tick_lower: i32,
@@ -2148,9 +2286,9 @@ pub fn compute_lst_balancing_convert_amount(
         // Pure mintB needed: if toroSOL is mintB, convert 100% of Asset -> toroSOL; else 0%.
         return Ok(if torosol_is_a { 0 } else { avail_asset });
     }
-    // In-range: compute exact value split between A and B at current sqrt_price for unit L = Q64.
+    // In-range: compute exact value split between A and B at current sqrt_price reusing (sqrt_a, sqrt_b).
     let (unit_a, unit_b) =
-        compute_amounts_for_liquidity(sqrt_price, tick_lower, tick_upper, 1_000_000_000, false)?;
+        compute_amounts_for_liquidity_bounds(sqrt_price, sqrt_a, sqrt_b, 1_000_000_000, false)?;
     let (unit_toro, unit_asset) = if torosol_is_a {
         (u128::from(unit_a), u128::from(unit_b))
     } else {
@@ -2186,6 +2324,7 @@ pub fn compute_lst_balancing_convert_amount(
 /// whenever live Whirlpool spot diverges from TWAP by more than `max_spot_twap_dev_bps`!
 /// Also returns the manipulation-proof anchor tick (using TWAP price when available, never raw
 /// manipulable spot alone!).
+#[inline(never)]
 pub fn verify_spot_vs_twap_guard(
     ring: &PairTwapRing,
     window_secs: i64,
@@ -2209,6 +2348,7 @@ pub fn verify_spot_vs_twap_guard(
 /// Converts `(asset_amount, torosol_amount)` into common `toroSOL` value units using exact
 /// on-chain floor `sqrt_price_x64`, verifying `post_value >= pre_value - max_fee_tolerance`
 /// so ZERO principal can EVER leave PDA custody on any permissionless crank!
+#[inline(never)]
 pub fn compute_pda_floor_value_in_torosol(
     asset_amount: u64,
     torosol_amount: u64,
@@ -2235,6 +2375,96 @@ pub fn compute_pda_floor_value_in_torosol(
         .ok_or(ToroError::MathOverflow.into())
 }
 
+/// Converts a raw amount of `mint` on a Whirlpool `(target_wp.token_mint_a, target_wp.token_mint_b, target_wp.sqrt_price)`
+/// into canonical 9-decimal `toroSOL` atoms using `pair_ref_sp` (fixing 6-dec vs 9-dec skew in `handle_graph`
+/// and `collect_graph_edge_fees` with zero extra 256-bit code!).
+#[inline(never)]
+pub fn convert_pool_side_to_torosol(
+    mint: &Address,
+    amount: u64,
+    asset_mint: &Address,
+    pair_ref_sp: u128,
+    torosol_is_a: bool,
+    target_wp: &ParsedWhirlpool,
+) -> Result<u64> {
+    if amount == 0 {
+        return Ok(0);
+    }
+    if addr_eq(mint, &TOROSOL_MINT) {
+        return Ok(amount);
+    }
+    if addr_eq(mint, asset_mint) {
+        let v = compute_pda_floor_value_in_torosol(amount, 0, pair_ref_sp, torosol_is_a)?;
+        return Ok(u64::try_from(v).unwrap_or(u64::MAX));
+    }
+    // External counterparty quote: first convert to the pool's known side (`toroSOL` or `asset_mint`)
+    // via `target_wp.sqrt_price`, then to `toroSOL` if the known side is `asset_mint`.
+    let (known_mint, known_is_a) = if addr_eq(&target_wp.token_mint_a, &TOROSOL_MINT)
+        || addr_eq(&target_wp.token_mint_a, asset_mint)
+    {
+        (target_wp.token_mint_a, true)
+    } else {
+        (target_wp.token_mint_b, false)
+    };
+    let in_known_u128 =
+        compute_pda_floor_value_in_torosol(amount, 0, target_wp.sqrt_price, known_is_a)?;
+    let in_known = u64::try_from(in_known_u128).unwrap_or(u64::MAX);
+    if addr_eq(&known_mint, &TOROSOL_MINT) {
+        Ok(in_known)
+    } else {
+        let v = compute_pda_floor_value_in_torosol(in_known, 0, pair_ref_sp, torosol_is_a)?;
+        Ok(u64::try_from(v).unwrap_or(u64::MAX))
+    }
+}
+
+/// Converts a `toroSOL`-denominated budget (`toro_budget` atoms) into raw token atoms of `mint`
+/// using the exact inverse of `convert_pool_side_to_torosol`.
+#[inline(never)]
+pub fn convert_torosol_budget_to_side(
+    mint: &Address,
+    toro_budget: u64,
+    asset_mint: &Address,
+    pair_ref_sp: u128,
+    torosol_is_a: bool,
+    target_wp: &ParsedWhirlpool,
+) -> Result<u64> {
+    if toro_budget == 0 {
+        return Ok(0);
+    }
+    if addr_eq(mint, &TOROSOL_MINT) {
+        return Ok(toro_budget);
+    }
+    if addr_eq(mint, asset_mint) {
+        // Inverse of asset -> toroSOL is simply flipping `torosol_is_a`!
+        let v = compute_pda_floor_value_in_torosol(toro_budget, 0, pair_ref_sp, !torosol_is_a)?;
+        return Ok(u64::try_from(v).unwrap_or(u64::MAX));
+    }
+    let (known_mint, known_is_a) = if addr_eq(&target_wp.token_mint_a, &TOROSOL_MINT)
+        || addr_eq(&target_wp.token_mint_a, asset_mint)
+    {
+        (target_wp.token_mint_a, true)
+    } else {
+        (target_wp.token_mint_b, false)
+    };
+    let budget_in_known = if addr_eq(&known_mint, &TOROSOL_MINT) {
+        toro_budget
+    } else {
+        let v = compute_pda_floor_value_in_torosol(toro_budget, 0, pair_ref_sp, !torosol_is_a)?;
+        u64::try_from(v).unwrap_or(u64::MAX)
+    };
+    let in_ext =
+        compute_pda_floor_value_in_torosol(budget_in_known, 0, target_wp.sqrt_price, !known_is_a)?;
+    Ok(u64::try_from(in_ext).unwrap_or(u64::MAX))
+}
+
+/// Computes unreserved stranded balance inside a PDA ATA (`ata_bal - reserved - pending_add_liq`)
+/// so `crank_60_40` auto-recovers 40% Auto-LP transfers sent prior to atomic crediting!
+#[inline]
+pub fn compute_stranded_surplus(ata_bal: u64, reserved: u64, pending_add_liq: u64) -> u64 {
+    ata_bal.saturating_sub(reserved.saturating_add(pending_add_liq))
+}
+
+#[inline(never)]
 pub fn verify_pda_floor_value_conservation(
     pre_asset: u64,
     pre_torosol: u64,
@@ -2271,23 +2501,28 @@ pub fn verify_pda_floor_value_conservation(
 // Section 4: Raw Pinocchio CPI Builders (Orca Whirlpool V2 + Token-2022 + StakePool)
 // =============================================================================
 
-/// Encodes Orca V2 `Option<RemainingAccountsInfo>` bytes cleanly (zero overhead when empty,
-/// forward-compatible with badged Token-2022 `TransferHook` mints routed by Jupiter Ultra / OKX!).
-fn append_orca_remaining_info(buf: &mut Vec<u8>, hook_a_len: u8, hook_b_len: u8) {
+/// Encodes Orca V2 `Option<RemainingAccountsInfo>` into a fixed stack buffer (zero heap alloc!).
+#[inline(never)]
+fn write_orca_remaining_info(buf: &mut [u8], pos: usize, hook_a_len: u8, hook_b_len: u8) -> usize {
     let slice_count: u32 = u32::from(hook_a_len > 0) + u32::from(hook_b_len > 0);
     if slice_count == 0 {
-        buf.push(0u8); // None
+        buf[pos] = 0u8;
+        pos + 1
     } else {
-        buf.push(1u8); // Some
-        buf.extend_from_slice(&slice_count.to_le_bytes());
+        buf[pos] = 1u8;
+        buf[pos + 1..pos + 5].copy_from_slice(&slice_count.to_le_bytes());
+        let mut cur = pos + 5;
         if hook_a_len > 0 {
-            buf.push(ORCA_ACCOUNTS_TYPE_TRANSFER_HOOK_A);
-            buf.push(hook_a_len);
+            buf[cur] = ORCA_ACCOUNTS_TYPE_TRANSFER_HOOK_A;
+            buf[cur + 1] = hook_a_len;
+            cur += 2;
         }
         if hook_b_len > 0 {
-            buf.push(ORCA_ACCOUNTS_TYPE_TRANSFER_HOOK_B);
-            buf.push(hook_b_len);
+            buf[cur] = ORCA_ACCOUNTS_TYPE_TRANSFER_HOOK_B;
+            buf[cur + 1] = hook_b_len;
+            cur += 2;
         }
+        cur
     }
 }
 
@@ -2417,9 +2652,9 @@ pub fn whirlpool_collect_fees_v2(
     extra_remaining: &[AccountView],
     signers: &[PSigner],
 ) -> Result<()> {
-    let mut data = Vec::with_capacity(20);
-    data.extend_from_slice(&IX_COLLECT_FEES_V2);
-    append_orca_remaining_info(&mut data, hook_a_len, hook_b_len);
+    let mut data = [0u8; 20];
+    data[..8].copy_from_slice(&IX_COLLECT_FEES_V2);
+    let len = write_orca_remaining_info(&mut data, 8, hook_a_len, hook_b_len);
     let w = [
         false, false, true, false, false, false, true, true, true, true, false, false, false,
     ];
@@ -2429,7 +2664,7 @@ pub fn whirlpool_collect_fees_v2(
         &w,
         &[1],
         extra_remaining,
-        &data,
+        &data[..len],
         signers,
     )
 }
@@ -2449,12 +2684,12 @@ pub fn whirlpool_increase_liquidity_v2(
     extra_remaining: &[AccountView],
     signers: &[PSigner],
 ) -> Result<()> {
-    let mut data = Vec::with_capacity(52);
-    data.extend_from_slice(&IX_INCREASE_LIQUIDITY_V2);
-    data.extend_from_slice(&liquidity_amount.to_le_bytes());
-    data.extend_from_slice(&token_max_a.to_le_bytes());
-    data.extend_from_slice(&token_max_b.to_le_bytes());
-    append_orca_remaining_info(&mut data, hook_a_len, hook_b_len);
+    let mut data = [0u8; 52];
+    data[..8].copy_from_slice(&IX_INCREASE_LIQUIDITY_V2);
+    data[8..24].copy_from_slice(&liquidity_amount.to_le_bytes());
+    data[24..32].copy_from_slice(&token_max_a.to_le_bytes());
+    data[32..40].copy_from_slice(&token_max_b.to_le_bytes());
+    let len = write_orca_remaining_info(&mut data, 40, hook_a_len, hook_b_len);
     let w = [
         true, false, false, false, false, true, false, false, false, true, true, true, true, true,
         true,
@@ -2465,7 +2700,7 @@ pub fn whirlpool_increase_liquidity_v2(
         &w,
         &[4],
         extra_remaining,
-        &data,
+        &data[..len],
         signers,
     )
 }
@@ -2483,12 +2718,12 @@ pub fn whirlpool_decrease_liquidity_v2(
     extra_remaining: &[AccountView],
     signers: &[PSigner],
 ) -> Result<()> {
-    let mut data = Vec::with_capacity(52);
-    data.extend_from_slice(&IX_DECREASE_LIQUIDITY_V2);
-    data.extend_from_slice(&liquidity_amount.to_le_bytes());
-    data.extend_from_slice(&token_min_a.to_le_bytes());
-    data.extend_from_slice(&token_min_b.to_le_bytes());
-    append_orca_remaining_info(&mut data, hook_a_len, hook_b_len);
+    let mut data = [0u8; 52];
+    data[..8].copy_from_slice(&IX_DECREASE_LIQUIDITY_V2);
+    data[8..24].copy_from_slice(&liquidity_amount.to_le_bytes());
+    data[24..32].copy_from_slice(&token_min_a.to_le_bytes());
+    data[32..40].copy_from_slice(&token_min_b.to_le_bytes());
+    let len = write_orca_remaining_info(&mut data, 40, hook_a_len, hook_b_len);
     let w = [
         true, false, false, false, false, true, false, false, false, true, true, true, true, true,
         true,
@@ -2499,7 +2734,7 @@ pub fn whirlpool_decrease_liquidity_v2(
         &w,
         &[4],
         extra_remaining,
-        &data,
+        &data[..len],
         signers,
     )
 }
@@ -2524,17 +2759,17 @@ pub fn whirlpool_reposition_liquidity_v2(
     extra_remaining: &[AccountView],
     signers: &[PSigner],
 ) -> Result<()> {
-    let mut data = Vec::with_capacity(80);
-    data.extend_from_slice(&IX_REPOSITION_LIQUIDITY_V2);
-    data.extend_from_slice(&new_tick_lower_index.to_le_bytes());
-    data.extend_from_slice(&new_tick_upper_index.to_le_bytes());
-    data.push(0u8); // RepositionLiquidityMethod::ByLiquidity
-    data.extend_from_slice(&new_liquidity_amount.to_le_bytes());
-    data.extend_from_slice(&existing_range_token_min_a.to_le_bytes());
-    data.extend_from_slice(&existing_range_token_min_b.to_le_bytes());
-    data.extend_from_slice(&new_range_token_max_a.to_le_bytes());
-    data.extend_from_slice(&new_range_token_max_b.to_le_bytes());
-    append_orca_remaining_info(&mut data, hook_a_len, hook_b_len);
+    let mut data = [0u8; 80];
+    data[..8].copy_from_slice(&IX_REPOSITION_LIQUIDITY_V2);
+    data[8..12].copy_from_slice(&new_tick_lower_index.to_le_bytes());
+    data[12..16].copy_from_slice(&new_tick_upper_index.to_le_bytes());
+    data[16] = 0u8; // RepositionLiquidityMethod::ByLiquidity
+    data[17..33].copy_from_slice(&new_liquidity_amount.to_le_bytes());
+    data[33..41].copy_from_slice(&existing_range_token_min_a.to_le_bytes());
+    data[41..49].copy_from_slice(&existing_range_token_min_b.to_le_bytes());
+    data[49..57].copy_from_slice(&new_range_token_max_a.to_le_bytes());
+    data[57..65].copy_from_slice(&new_range_token_max_b.to_le_bytes());
+    let len = write_orca_remaining_info(&mut data, 65, hook_a_len, hook_b_len);
     let w = [
         true, false, false, false, false, true, true, false, false, false, true, true, true, true,
         true, true, true, true, false,
@@ -2545,7 +2780,7 @@ pub fn whirlpool_reposition_liquidity_v2(
         &w,
         &[4, 5],
         extra_remaining,
-        &data,
+        &data[..len],
         signers,
     )
 }
@@ -2591,14 +2826,14 @@ pub fn whirlpool_swap_v2(
     extra_remaining: &[AccountView],
     signers: &[PSigner],
 ) -> Result<()> {
-    let mut data = Vec::with_capacity(56);
-    data.extend_from_slice(&IX_SWAP_V2);
-    data.extend_from_slice(&amount.to_le_bytes());
-    data.extend_from_slice(&other_amount_threshold.to_le_bytes());
-    data.extend_from_slice(&sqrt_price_limit.to_le_bytes());
-    data.push(u8::from(amount_specified_is_input));
-    data.push(u8::from(a_to_b));
-    append_orca_remaining_info(&mut data, hook_a_len, hook_b_len);
+    let mut data = [0u8; 56];
+    data[..8].copy_from_slice(&IX_SWAP_V2);
+    data[8..16].copy_from_slice(&amount.to_le_bytes());
+    data[16..24].copy_from_slice(&other_amount_threshold.to_le_bytes());
+    data[24..40].copy_from_slice(&sqrt_price_limit.to_le_bytes());
+    data[40] = u8::from(amount_specified_is_input);
+    data[41] = u8::from(a_to_b);
+    let len = write_orca_remaining_info(&mut data, 42, hook_a_len, hook_b_len);
     let w = [
         false, false, false, false, true, false, false, true, true, true, true, true, true, true,
         true,
@@ -2609,7 +2844,7 @@ pub fn whirlpool_swap_v2(
         &w,
         &[3],
         extra_remaining,
-        &data,
+        &data[..len],
         signers,
     )
 }
@@ -2863,22 +3098,26 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
     // 3. Verify backing account matches declared PairKind (`StakePoolLst` vs `WrappedAsset`)
     let backing_owner = *ctx.accounts.backing_account.account().owner();
     require!(
-        anchor_lang::address_eq(ctx.accounts.torosol_stake_pool.address(), &ctx.accounts.config.torosol_stake_pool)
-            && anchor_lang::address_eq(ctx.accounts.torosol_stake_pool.address(), &TOROSOL_STAKE_POOL),
+        addr_eq(ctx.accounts.torosol_stake_pool.address(), &ctx.accounts.config.torosol_stake_pool)
+            && addr_eq(ctx.accounts.torosol_stake_pool.address(), &TOROSOL_STAKE_POOL),
         ToroError::MustPairWithToroSol
     );
     let toro_nav = parse_stake_pool_nav(ctx.accounts.torosol_stake_pool.account())?;
     require!(
-        anchor_lang::address_eq(&toro_nav.pool_mint, &TOROSOL_MINT),
+        addr_eq(&toro_nav.pool_mint, &TOROSOL_MINT),
         ToroError::MustPairWithToroSol
     );
+
+    let clock = Clock::get()?;
+    let (asset_supply, asset_decimals, _, _) =
+        parse_mint_supply_and_fee(ctx.accounts.asset_mint.account(), clock.epoch)?;
 
     let creator_key = *ctx.accounts.creator.address();
     let (initial_floor_tick, initial_backing_ratio_x64) = match pair_kind {
         PairKind::StakePoolLst => {
             let asset_nav = parse_stake_pool_nav(ctx.accounts.backing_account.account())?;
             require!(
-                anchor_lang::address_eq(&asset_nav.pool_mint, &asset_mint_key),
+                addr_eq(&asset_nav.pool_mint, &asset_mint_key),
                 ToroError::MustPairWithToroSol
             );
             let (num, den) = compute_stake_pool_floor_ratio(
@@ -2892,25 +3131,52 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
             (sqrt_price_x64_to_tick(sp)?, sp)
         }
         PairKind::WrappedAsset => {
-            let (_unwrapped_mint, _escrow, vault_creator) =
+            let (unwrapped_mint, expected_escrow, vault_creator, vault_last_ratio_x64) =
                 parse_verified_wrap_vault(ctx.accounts.backing_account.account(), &asset_mint_key)?;
             // Anti-squatting (Audit #768 HIGH #5): if WrapVault has a live creator, require match!
-            if !anchor_lang::address_eq(&vault_creator, &Address::default()) {
+            if !addr_eq(&vault_creator, &Address::default()) {
                 require!(
-                    anchor_lang::address_eq(&creator_key, &vault_creator),
+                    addr_eq(&creator_key, &vault_creator),
                     ToroError::Unauthorized
                 );
             }
-            // Initial floor anchored to live spot until escrow/supply ratchets upward via burns
-            (wp.tick_current_index, Q64)
+            // Wave A P2-7 (#924): Compute live `escrow / supply` Q64 whenever `wrapped_escrow` is
+            // passed in `remaining_accounts` (fallback: live `WrapVault.twap_ring.last_price_x64`!).
+            let rem = ctx.remaining_accounts();
+            let mut live_pair: Option<(i32, u128)> = None;
+            if asset_supply > 0 {
+                for acc in rem {
+                    if addr_eq(acc.address(), &expected_escrow) {
+                        let esc = parse_token_account(acc)?;
+                        require!(
+                            addr_eq(&esc.mint, &unwrapped_mint),
+                            ToroError::InvalidMint
+                        );
+                        if esc.amount > 0 {
+                            live_pair = Some(compute_wrapped_floor_tick(
+                                &unwrapped_mint,
+                                esc.amount,
+                                asset_supply,
+                                Some((toro_nav.total_lamports, toro_nav.pool_token_supply)),
+                                0,
+                                wp.tick_current_index,
+                                wp.tick_current_index,
+                                torosol_is_a,
+                            )?);
+                        }
+                        break;
+                    }
+                }
+            }
+            live_pair.unwrap_or((wp.tick_current_index, vault_last_ratio_x64.max(Q64)))
         }
     };
 
     // Anti-squatting creator signer & fee-ATA validation (Audit #768 HIGH #5)
-    if !anchor_lang::address_eq(&creator_key, &Address::default()) {
+    if !addr_eq(&creator_key, &Address::default()) {
         require!(
             ctx.accounts.creator.is_signer()
-                || anchor_lang::address_eq(ctx.accounts.payer.address(), &creator_key),
+                || addr_eq(ctx.accounts.payer.address(), &creator_key),
             ToroError::Unauthorized
         );
     } else {
@@ -2921,7 +3187,7 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
     let pair_key = *ctx.accounts.managed_pair.account().address();
     let pos = parse_position(ctx.accounts.position.account())?;
     require!(
-        anchor_lang::address_eq(&pos.whirlpool, ctx.accounts.whirlpool.address()),
+        addr_eq(&pos.whirlpool, ctx.accounts.whirlpool.address()),
         ToroError::MustPairWithToroSol
     );
     // Reject 0-liquidity squatting positions!
@@ -2937,11 +3203,11 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
     verify_zero_custody_token_account(&toro_ata, &pair_key, &TOROSOL_MINT)?;
 
     // Validate creator fee ATAs so crank_60_40 can NEVER be DoS'd by bogus creator ATAs!
-    let creator_asset_is_pair = anchor_lang::address_eq(
+    let creator_asset_is_pair = addr_eq(
         ctx.accounts.creator_fee_asset_ata.address(),
         ctx.accounts.pair_asset_ata.address(),
     );
-    let creator_toro_is_pair = anchor_lang::address_eq(
+    let creator_toro_is_pair = addr_eq(
         ctx.accounts.creator_fee_torosol_ata.address(),
         ctx.accounts.pair_torosol_ata.address(),
     );
@@ -2952,8 +3218,8 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
         let ca = parse_token_account(ctx.accounts.creator_fee_asset_ata.account())?;
         require!(
             ca.state == 1
-                && anchor_lang::address_eq(&ca.mint, &asset_mint_key)
-                && anchor_lang::address_eq(&ca.owner, &creator_key),
+                && addr_eq(&ca.mint, &asset_mint_key)
+                && addr_eq(&ca.owner, &creator_key),
             ToroError::InvalidTokenAccount
         );
     }
@@ -2961,8 +3227,8 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
         let ct = parse_token_account(ctx.accounts.creator_fee_torosol_ata.account())?;
         require!(
             ct.state == 1
-                && anchor_lang::address_eq(&ct.mint, &TOROSOL_MINT)
-                && anchor_lang::address_eq(&ct.owner, &creator_key),
+                && addr_eq(&ct.mint, &TOROSOL_MINT)
+                && addr_eq(&ct.owner, &creator_key),
             ToroError::InvalidTokenAccount
         );
     }
@@ -2973,7 +3239,7 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
         require!(!rem.is_empty(), ToroError::Unauthorized);
         let wc = &rem[0];
         require!(
-            anchor_lang::address_eq(wc.address(), &wp.whirlpools_config)
+            addr_eq(wc.address(), &wp.whirlpools_config)
                 && wc.owned_by(&ORCA_WHIRLPOOL_PROGRAM_ID),
             ToroError::Unauthorized
         );
@@ -2984,14 +3250,10 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
         );
         let fee_auth = read_addr(&wc_data, 8);
         require!(
-            anchor_lang::address_eq(&fee_auth, &pair_key),
+            addr_eq(&fee_auth, &pair_key),
             ToroError::Unauthorized
         );
     }
-
-    let clock = Clock::get()?;
-    let (_supply, asset_decimals, _, _) =
-        parse_mint_supply_and_fee(ctx.accounts.asset_mint.account(), clock.epoch)?;
 
     // 5. Initialize FeeLevers, 16-slot TWAP ring, and PR #1508 SlotReferenceFeeConfig
     let wp_lever = PairFeeLever::lp_from_preset(preset, wp_mode);
@@ -3211,37 +3473,61 @@ pub fn handle_crank_60_40(
     let creator_asset_ata_key = ctx.accounts.managed_pair.creator_fee_asset_ata;
     let creator_torosol_ata_key = ctx.accounts.managed_pair.creator_fee_torosol_ata;
 
-    require!(anchor_lang::address_eq(ctx.accounts.asset_mint.address(), &asset_mint_key), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.whirlpool.address(), &whirlpool_key), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.position.address(), &position_key), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.position_token_account.address(), &pos_ata_key), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.pair_asset_ata.address(), &pair_asset_ata_key), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.pair_torosol_ata.address(), &pair_torosol_ata_key), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_vault_a.address(), &vault_a_key), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_vault_b.address(), &vault_b_key), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.asset_mint.address(), &asset_mint_key), ToroError::MustPairWithToroSol);
+    require!(addr_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT), ToroError::MustPairWithToroSol);
+    require!(addr_eq(ctx.accounts.whirlpool.address(), &whirlpool_key), ToroError::MustPairWithToroSol);
+    require!(addr_eq(ctx.accounts.position.address(), &position_key), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.position_token_account.address(), &pos_ata_key), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.pair_asset_ata.address(), &pair_asset_ata_key), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.pair_torosol_ata.address(), &pair_torosol_ata_key), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.token_vault_a.address(), &vault_a_key), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.token_vault_b.address(), &vault_b_key), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
 
     // Distinct-account anti-substitution guards (Board #730)
-    require!(!anchor_lang::address_eq(&pair_asset_ata_key, &pair_torosol_ata_key), ToroError::Unauthorized);
-    require!(!anchor_lang::address_eq(&vault_a_key, &vault_b_key), ToroError::Unauthorized);
+    require!(!addr_eq(&pair_asset_ata_key, &pair_torosol_ata_key), ToroError::Unauthorized);
+    require!(!addr_eq(&vault_a_key, &vault_b_key), ToroError::Unauthorized);
     require!(
-        !anchor_lang::address_eq(ctx.accounts.caller_tip_asset_ata.address(), &pair_asset_ata_key)
-            && !anchor_lang::address_eq(ctx.accounts.caller_tip_asset_ata.address(), &vault_a_key)
-            && !anchor_lang::address_eq(ctx.accounts.caller_tip_asset_ata.address(), &vault_b_key),
+        !addr_eq(ctx.accounts.caller_tip_asset_ata.address(), &pair_asset_ata_key)
+            && !addr_eq(ctx.accounts.caller_tip_asset_ata.address(), &vault_a_key)
+            && !addr_eq(ctx.accounts.caller_tip_asset_ata.address(), &vault_b_key),
         ToroError::Unauthorized
     );
     require!(
-        !anchor_lang::address_eq(ctx.accounts.caller_tip_torosol_ata.address(), &pair_torosol_ata_key)
-            && !anchor_lang::address_eq(ctx.accounts.caller_tip_torosol_ata.address(), &vault_a_key)
-            && !anchor_lang::address_eq(ctx.accounts.caller_tip_torosol_ata.address(), &vault_b_key),
+        !addr_eq(ctx.accounts.caller_tip_torosol_ata.address(), &pair_torosol_ata_key)
+            && !addr_eq(ctx.accounts.caller_tip_torosol_ata.address(), &vault_a_key)
+            && !addr_eq(ctx.accounts.caller_tip_torosol_ata.address(), &vault_b_key),
         ToroError::Unauthorized
     );
 
+    let pair_kind = ctx.accounts.managed_pair.pair_kind;
+    let backing_account_key = ctx.accounts.managed_pair.backing_account;
+
     // 2. Snapshot pre-harvest PDA ATA balances (so waterfall applies STRICTLY to fresh fee delta!)
+    //    AND auto-sync any stranded unreserved 40% Auto-LP balance (`sync_surplus`, #924 P2-2)!
     let pre_asset = parse_token_account(ctx.accounts.pair_asset_ata.account())?.amount;
     let pre_torosol = parse_token_account(ctx.accounts.pair_torosol_ata.account())?.amount;
+    let stranded_asset = compute_stranded_surplus(
+        pre_asset,
+        ctx.accounts.managed_pair.reserved_asset_balance(),
+        ctx.accounts.managed_pair.pending_add_liq_asset,
+    );
+    let stranded_toro = compute_stranded_surplus(
+        pre_torosol,
+        ctx.accounts.managed_pair.reserved_torosol_balance(),
+        ctx.accounts.managed_pair.pending_add_liq_torosol,
+    );
+    let synced_pending_add_asset = ctx
+        .accounts
+        .managed_pair
+        .pending_add_liq_asset
+        .saturating_add(stranded_asset);
+    let synced_pending_add_toro = ctx
+        .accounts
+        .managed_pair
+        .pending_add_liq_torosol
+        .saturating_add(stranded_toro);
 
     let bump_slice = [pair_bump];
     let pda_seeds = [
@@ -3283,18 +3569,48 @@ pub fn handle_crank_60_40(
     require!(rem.len() >= withheld_n + hook_n, ToroError::Unauthorized);
     let withheld_sources = &rem[..withheld_n];
     let hook_accounts = &rem[withheld_n..withheld_n + hook_n];
+    let opt_backing_auth = rem.get(withheld_n + hook_n);
 
-    // 3. Harvest withheld T22 fees + collect Orca Whirlpool LP fees strictly into PDA ATAs
+    // 3. Harvest withheld T22 fees + collect Orca Whirlpool LP fees strictly into PDA ATAs!
+    //    Wave A P2-3 (#924/#932): When optional trailing `backing_authority` (`LaunchedLst` or
+    //    `WrapVault` PDA) is supplied, invoke the cross-module PDA hook (ZERO `OwnerMismatch`!).
     if harvest_withheld_mint {
-        if !withheld_sources.is_empty() {
-            t22_harvest_withheld_to_mint(&av_asset_mint, withheld_sources)?;
+        if let Some(auth_view) = opt_backing_auth {
+            match PairKind::from_u8(pair_kind)? {
+                PairKind::StakePoolLst => {
+                    crate::launchpad::harvest_launched_lst_fees_for_liq_manager(
+                        auth_view,
+                        &av_asset_mint,
+                        &av_pair_asset_ata,
+                        &pair_key,
+                        withheld_sources,
+                    )?;
+                }
+                PairKind::WrappedAsset => {
+                    require!(
+                        addr_eq(auth_view.address(), &backing_account_key),
+                        ToroError::Unauthorized
+                    );
+                    crate::wrap::harvest_wrapped_fees_for_liq_manager(
+                        auth_view,
+                        av_asset_mint,
+                        av_pair_asset_ata,
+                        &pair_key,
+                        withheld_sources,
+                    )?;
+                }
+            }
+        } else {
+            if !withheld_sources.is_empty() {
+                t22_harvest_withheld_to_mint(&av_asset_mint, withheld_sources)?;
+            }
+            t22_withdraw_withheld_from_mint(
+                &av_asset_mint,
+                &av_pair_asset_ata,
+                &av_pair,
+                &pda_signer,
+            )?;
         }
-        t22_withdraw_withheld_from_mint(
-            &av_asset_mint,
-            &av_pair_asset_ata,
-            &av_pair,
-            &pda_signer,
-        )?;
     }
 
     if collect_lp_fees {
@@ -3323,8 +3639,8 @@ pub fn handle_crank_60_40(
     }
 
     // 4. Measure STRICT freshly collected fee delta + queued PR #1508 SlotReferenceFee accruals
-    let post_collect_asset = parse_token_account(&av_pair_asset_ata)?.amount;
-    let post_collect_torosol = parse_token_account(&av_pair_toro_ata)?.amount;
+    let post_collect_asset = read_token_amount(&av_pair_asset_ata)?;
+    let post_collect_torosol = read_token_amount(&av_pair_toro_ata)?;
 
     let slot_ref_asset = ctx.accounts.managed_pair.pending_slot_ref_asset;
     let slot_ref_torosol = ctx.accounts.managed_pair.pending_slot_ref_torosol;
@@ -3350,10 +3666,32 @@ pub fn handle_crank_60_40(
     } else {
         0
     };
-    let eff_creator_bps = if anchor_lang::address_eq(&creator_key, &Address::default()) {
+    let eff_creator_bps = if addr_eq(&creator_key, &Address::default())
+        || ctx.accounts.managed_pair.creator_harvest_bps == 0
+    {
         0
     } else {
-        ctx.accounts.managed_pair.creator_harvest_bps
+        // Audit #969/#972: Always verify canonical pinned creator ATAs first (prevents dodging
+        // creator share via fake closed account), then degrade `eff_creator_bps = 0` if the
+        // creator actually closed/never initialized their ATA so 60/40 burns can NEVER brick!
+        require!(
+            addr_eq(ctx.accounts.creator_fee_asset_ata.address(), &creator_asset_ata_key)
+                && addr_eq(ctx.accounts.creator_fee_torosol_ata.address(), &creator_torosol_ata_key),
+            ToroError::Unauthorized
+        );
+        let asset_ata_ok = collected_asset == 0
+            || parse_token_account(ctx.accounts.creator_fee_asset_ata.account())
+                .ok()
+                .is_some_and(|t| t.state == 1 && addr_eq(&t.mint, &asset_mint_key));
+        let toro_ata_ok = collected_torosol == 0
+            || parse_token_account(ctx.accounts.creator_fee_torosol_ata.account())
+                .ok()
+                .is_some_and(|t| t.state == 1 && addr_eq(&t.mint, &TOROSOL_MINT));
+        if asset_ata_ok && toro_ata_ok {
+            ctx.accounts.managed_pair.creator_harvest_bps
+        } else {
+            0
+        }
     };
     let eff_burn_bps = ctx.accounts.managed_pair.burn_split_lever.current_bps;
 
@@ -3375,7 +3713,7 @@ pub fn handle_crank_60_40(
     // 6a. Pay optional caller tip & bounded creator harvest share (strictly from fresh fee delta ONLY!)
     if wf.tip_asset > 0 {
         let tip_acc = parse_token_account(ctx.accounts.caller_tip_asset_ata.account())?;
-        require!(anchor_lang::address_eq(&tip_acc.mint, &asset_mint_key), ToroError::Unauthorized);
+        require!(addr_eq(&tip_acc.mint, &asset_mint_key), ToroError::Unauthorized);
         token_transfer_checked_raw(
             &asset_token_prog,
             ctx.accounts.pair_asset_ata.account(),
@@ -3389,7 +3727,7 @@ pub fn handle_crank_60_40(
     }
     if wf.tip_torosol > 0 {
         let tip_acc = parse_token_account(ctx.accounts.caller_tip_torosol_ata.account())?;
-        require!(anchor_lang::address_eq(&tip_acc.mint, &TOROSOL_MINT), ToroError::MustPairWithToroSol);
+        require!(addr_eq(&tip_acc.mint, &TOROSOL_MINT), ToroError::MustPairWithToroSol);
         token_transfer_checked_raw(
             &TOKEN_2022_PROGRAM_ID,
             ctx.accounts.pair_torosol_ata.account(),
@@ -3403,7 +3741,7 @@ pub fn handle_crank_60_40(
     }
     if wf.creator_asset > 0 {
         require!(
-            anchor_lang::address_eq(ctx.accounts.creator_fee_asset_ata.address(), &creator_asset_ata_key),
+            addr_eq(ctx.accounts.creator_fee_asset_ata.address(), &creator_asset_ata_key),
             ToroError::Unauthorized
         );
         token_transfer_checked_raw(
@@ -3419,7 +3757,7 @@ pub fn handle_crank_60_40(
     }
     if wf.creator_torosol > 0 {
         require!(
-            anchor_lang::address_eq(ctx.accounts.creator_fee_torosol_ata.address(), &creator_torosol_ata_key),
+            addr_eq(ctx.accounts.creator_fee_torosol_ata.address(), &creator_torosol_ata_key),
             ToroError::Unauthorized
         );
         token_transfer_checked_raw(
@@ -3459,7 +3797,16 @@ pub fn handle_crank_60_40(
         )?;
     }
 
-    // 6d. 40% ADD LIQ -> compound directly into PDA-owned `Asset / toroSOL` Whirlpool position!
+    // 6d. Wave A P2-8 (#924): Carve `keeper_bounty_bps` from fresh `wf.add_liq_*` BEFORE LP add
+    //     so `keeper_bounty_pool_torosol` NEVER starves to `0` on clean compounding!
+    let bounty_cut_asset =
+        bps_mul_floor(wf.add_liq_asset, ctx.accounts.managed_pair.keeper_bounty_bps)?;
+    let bounty_cut_toro =
+        bps_mul_floor(wf.add_liq_torosol, ctx.accounts.managed_pair.keeper_bounty_bps)?;
+    let net_wf_add_asset = wf.add_liq_asset.saturating_sub(bounty_cut_asset);
+    let net_wf_add_toro = wf.add_liq_torosol.saturating_sub(bounty_cut_toro);
+
+    // 40% ADD LIQ -> compound directly into PDA-owned `Asset / toroSOL` Whirlpool position!
     // Strictly exclude reserved protocol-sink & keeper-bounty balances from LP deposits!
     let reserved_asset_post = ctx
         .accounts
@@ -3467,24 +3814,23 @@ pub fn handle_crank_60_40(
         .pending_protocol_sink_asset
         .checked_add(wf.protocol_asset)
         .ok_or(ToroError::MathOverflow)?
-        .saturating_add(ctx.accounts.managed_pair.keeper_bounty_pool_asset);
-    let reserved_toro_post = ctx.accounts.managed_pair.keeper_bounty_pool_torosol;
+        .saturating_add(ctx.accounts.managed_pair.keeper_bounty_pool_asset)
+        .saturating_add(bounty_cut_asset);
+    let reserved_toro_post = ctx
+        .accounts
+        .managed_pair
+        .keeper_bounty_pool_torosol
+        .saturating_add(bounty_cut_toro);
 
     let pre_add_asset_bal = parse_token_account(ctx.accounts.pair_asset_ata.account())?.amount;
     let pre_add_toro_bal = parse_token_account(ctx.accounts.pair_torosol_ata.account())?.amount;
 
-    let avail_add_asset = ctx
-        .accounts
-        .managed_pair
-        .pending_add_liq_asset
-        .checked_add(wf.add_liq_asset)
+    let avail_add_asset = synced_pending_add_asset
+        .checked_add(net_wf_add_asset)
         .ok_or(ToroError::MathOverflow)?
         .min(pre_add_asset_bal.saturating_sub(reserved_asset_post));
-    let avail_add_torosol = ctx
-        .accounts
-        .managed_pair
-        .pending_add_liq_torosol
-        .checked_add(wf.add_liq_torosol)
+    let avail_add_torosol = synced_pending_add_toro
+        .checked_add(net_wf_add_toro)
         .ok_or(ToroError::MathOverflow)?
         .min(pre_add_toro_bal.saturating_sub(reserved_toro_post));
 
@@ -3543,8 +3889,8 @@ pub fn handle_crank_60_40(
             hook_after,
             &pda_signer,
         )?;
-        let post_add_asset_bal = parse_token_account(&av_pair_asset_ata)?.amount;
-        let post_add_toro_bal = parse_token_account(&av_pair_toro_ata)?.amount;
+        let post_add_asset_bal = read_token_amount(&av_pair_asset_ata)?;
+        let post_add_toro_bal = read_token_amount(&av_pair_toro_ata)?;
         require!(
             post_add_asset_bal >= reserved_asset_post && post_add_toro_bal >= reserved_toro_post,
             ToroError::CustodyViolation
@@ -3558,14 +3904,8 @@ pub fn handle_crank_60_40(
     verify_zero_custody_token_account(&post_pos_ata, &pair_key, &pos.position_mint)?;
     require!(post_pos_ata.amount == 1, ToroError::Unauthorized);
 
-    // Reserve a tiny micro-bounty from the 40% residual dust (strictly from harvested fees, NEVER LP principal!)
-    // so permissionless `crank_adaptive_fee` / `manage_liq` keepers earn gas bounties on genuine transitions!
     let rem_add_asset = avail_add_asset.saturating_sub(actual_added_asset);
     let rem_add_toro = avail_add_torosol.saturating_sub(actual_added_torosol);
-    let bounty_cut_asset = bps_mul_floor(wf.add_liq_asset, ctx.accounts.managed_pair.keeper_bounty_bps)?
-        .min(rem_add_asset);
-    let bounty_cut_toro = bps_mul_floor(wf.add_liq_torosol, ctx.accounts.managed_pair.keeper_bounty_bps)?
-        .min(rem_add_toro);
 
     // 8. Update ManagedPair & global ProtocolConfig `burnt-toroSOL` sink accounting + TWAP observation
     let pair = &mut ctx.accounts.managed_pair;
@@ -3581,8 +3921,8 @@ pub fn handle_crank_60_40(
     pair.keeper_bounty_pool_torosol = pair
         .keeper_bounty_pool_torosol
         .saturating_add(bounty_cut_toro);
-    pair.pending_add_liq_asset = rem_add_asset.saturating_sub(bounty_cut_asset);
-    pair.pending_add_liq_torosol = rem_add_toro.saturating_sub(bounty_cut_toro);
+    pair.pending_add_liq_asset = rem_add_asset;
+    pair.pending_add_liq_torosol = rem_add_toro;
     pair.total_asset_burned = pair
         .total_asset_burned
         .saturating_add(wf.burn_asset);
@@ -3717,20 +4057,20 @@ fn resolve_live_floor_tick(
 ) -> Result<(i32, u128)> {
     // Audit #768 CRITICAL #3: ALWAYS pin asset_mint == pair.asset_mint & torosol_stake_pool == TOROSOL_STAKE_POOL!
     require!(
-        anchor_lang::address_eq(asset_mint.address(), &pair.asset_mint),
+        addr_eq(asset_mint.address(), &pair.asset_mint),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(backing_account.address(), &pair.backing_account),
+        addr_eq(backing_account.address(), &pair.backing_account),
         ToroError::Unauthorized
     );
     require!(
-        anchor_lang::address_eq(torosol_stake_pool.address(), &TOROSOL_STAKE_POOL),
+        addr_eq(torosol_stake_pool.address(), &TOROSOL_STAKE_POOL),
         ToroError::MustPairWithToroSol
     );
     let toro_nav = parse_stake_pool_nav(torosol_stake_pool)?;
     require!(
-        anchor_lang::address_eq(&toro_nav.pool_mint, &TOROSOL_MINT),
+        addr_eq(&toro_nav.pool_mint, &TOROSOL_MINT),
         ToroError::MustPairWithToroSol
     );
     let torosol_is_a = pair.is_torosol_a();
@@ -3738,7 +4078,7 @@ fn resolve_live_floor_tick(
         PairKind::StakePoolLst => {
             let asset_nav = parse_stake_pool_nav(backing_account)?;
             require!(
-                anchor_lang::address_eq(&asset_nav.pool_mint, &pair.asset_mint),
+                addr_eq(&asset_nav.pool_mint, &pair.asset_mint),
                 ToroError::MustPairWithToroSol
             );
             let (num, den) = compute_stake_pool_floor_ratio(
@@ -3752,16 +4092,16 @@ fn resolve_live_floor_tick(
             Ok((sqrt_price_x64_to_tick(sp)?, sp))
         }
         PairKind::WrappedAsset => {
-            let (expected_underlying, expected_escrow, _vault_creator) =
+            let (expected_underlying, expected_escrow, _vault_creator, _last_ratio) =
                 parse_verified_wrap_vault(backing_account, &pair.asset_mint)?;
             require!(
-                anchor_lang::address_eq(wrapped_escrow.address(), &expected_escrow)
-                    && anchor_lang::address_eq(wrapped_underlying_mint.address(), &expected_underlying),
+                addr_eq(wrapped_escrow.address(), &expected_escrow)
+                    && addr_eq(wrapped_underlying_mint.address(), &expected_underlying),
                 ToroError::CustodyViolation
             );
             let escrow = parse_token_account(wrapped_escrow)?;
             require!(
-                anchor_lang::address_eq(&escrow.mint, &expected_underlying),
+                addr_eq(&escrow.mint, &expected_underlying),
                 ToroError::InvalidMint
             );
             let (wrapped_supply, _, _, _) = parse_mint_supply_and_fee(asset_mint, current_epoch)?;
@@ -3779,92 +4119,314 @@ fn resolve_live_floor_tick(
     }
 }
 
+struct RangeMovePrep {
+    clock: Clock,
+    wp: ParsedWhirlpool,
+    old_pos: ParsedPosition,
+    floor_tick: i32,
+    new_ratio_x64: u128,
+    new_tl: i32,
+    new_tu: i32,
+    post_collect_asset: u64,
+    post_collect_toro: u64,
+    new_pending_slot_ref_asset: u64,
+    new_pending_slot_ref_toro: u64,
+    reserved_asset: u64,
+    reserved_toro: u64,
+}
+
+/// Packed inputs for `prepare_range_move` (fits in 1 pointer register, zero SBF stack spill!).
+struct RangeMoveAccounts<'a> {
+    pair: &'a AccountView,
+    backing: &'a AccountView,
+    toro_sp: &'a AccountView,
+    wrapped_escrow: &'a AccountView,
+    wrapped_underlying: &'a AccountView,
+    asset_mint: &'a AccountView,
+    toro_mint: &'a AccountView,
+    whirlpool: &'a AccountView,
+    old_pos: &'a AccountView,
+    old_pos_ata: &'a AccountView,
+    pair_asset_ata: &'a AccountView,
+    pair_toro_ata: &'a AccountView,
+    vault_a: &'a AccountView,
+    vault_b: &'a AccountView,
+    old_ta_lo: &'a AccountView,
+    old_ta_hi: &'a AccountView,
+    tok_a: &'a AccountView,
+    tok_b: &'a AccountView,
+    memo: &'a AccountView,
+    orca: &'a AccountView,
+    hook_accounts: &'a [AccountView],
+    hook_a_len: u8,
+    hook_b_len: u8,
+    require_range_changed: bool,
+}
+
+#[inline(never)]
+fn prepare_range_move(pair: &ManagedPair, a: &RangeMoveAccounts<'_>) -> Result<RangeMovePrep> {
+    let clock = Clock::get()?;
+    let torosol_is_a = pair.is_torosol_a();
+
+    // 1. Validate slot + timestamp cooldown & pinned addresses (Board #730 anti-grief/anti-JIT)
+    require!(
+        clock.slot >= pair.last_rebalance_slot.saturating_add(pair.min_rebalance_slots)
+            && clock.unix_timestamp >= pair.last_rebalance_ts.saturating_add(pair.min_crank_cooldown_secs),
+        ToroError::Unauthorized
+    );
+    require!(addr_eq(a.asset_mint.address(), &pair.asset_mint), ToroError::InvalidMint);
+    require!(addr_eq(a.toro_mint.address(), &TOROSOL_MINT), ToroError::MustPairWithToroSol);
+    require!(addr_eq(a.whirlpool.address(), &pair.whirlpool), ToroError::MustPairWithToroSol);
+    require!(addr_eq(a.old_pos.address(), &pair.position), ToroError::Unauthorized);
+    require!(addr_eq(a.old_pos_ata.address(), &pair.position_token_account), ToroError::Unauthorized);
+    require!(addr_eq(a.pair_asset_ata.address(), &pair.pair_asset_ata), ToroError::Unauthorized);
+    require!(addr_eq(a.pair_toro_ata.address(), &pair.pair_torosol_ata), ToroError::Unauthorized);
+    require!(addr_eq(a.vault_a.address(), &pair.token_vault_a), ToroError::Unauthorized);
+    require!(addr_eq(a.vault_b.address(), &pair.token_vault_b), ToroError::Unauthorized);
+    require!(addr_eq(a.memo.address(), &MEMO_PROGRAM_ID), ToroError::Unauthorized);
+    require!(addr_eq(a.orca.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
+
+    let wp = parse_whirlpool(a.whirlpool)?;
+    let old_pos = parse_position(a.old_pos)?;
+
+    // 2. Board #730 Anti-Flash-Loan / Anti-Sandwich TWAP Guard + Floor-Anchored Range!
+    let safe_anchor_tick = verify_spot_vs_twap_guard(
+        &pair.twap_ring,
+        pair.whirlpool_fee_lever.twap_window_secs,
+        wp.sqrt_price,
+        wp.tick_current_index,
+        pair.max_spot_twap_dev_bps,
+    )?;
+    let (floor_tick, new_ratio_x64) = resolve_live_floor_tick(
+        pair,
+        a.backing,
+        a.toro_sp,
+        a.asset_mint,
+        a.wrapped_escrow,
+        a.wrapped_underlying,
+        safe_anchor_tick,
+        clock.epoch,
+    )?;
+    let (new_tl, new_tu) = compute_floor_anchored_range(
+        floor_tick,
+        safe_anchor_tick,
+        pair.lower_width_ticks,
+        pair.upper_width_ticks,
+        wp.tick_spacing,
+        pair.is_floor_hard_bound(),
+        torosol_is_a,
+    )?;
+
+    let is_oor = wp.tick_current_index < old_pos.tick_lower_index || wp.tick_current_index >= old_pos.tick_upper_index;
+    let old_mid = (old_pos.tick_lower_index + old_pos.tick_upper_index) / 2;
+    let new_mid = (new_tl + new_tu) / 2;
+    require!(is_oor || (new_mid - old_mid).abs() >= pair.hysteresis_ticks, ToroError::InvalidBps);
+    if a.require_range_changed {
+        require!(new_tl != old_pos.tick_lower_index || new_tu != old_pos.tick_upper_index, ToroError::InvalidBps);
+    }
+
+    let (mint_a_view, mint_b_view, owner_a_view, owner_b_view) = if torosol_is_a {
+        (a.toro_mint, a.asset_mint, a.pair_toro_ata, a.pair_asset_ata)
+    } else {
+        (a.asset_mint, a.toro_mint, a.pair_asset_ata, a.pair_toro_ata)
+    };
+    validate_spl_token_program(a.tok_a, mint_a_view)?;
+    validate_spl_token_program(a.tok_b, mint_b_view)?;
+
+    // 3. Collect accrued LP fees first into PDA ATAs (isolating pure fees for 60/40!)
+    let bump_slice = [pair.bump];
+    let pda_seeds = [
+        Seed::from(MANAGED_PAIR_SEED),
+        Seed::from(pair.asset_mint.as_ref()),
+        Seed::from(bump_slice.as_ref()),
+    ];
+    let pda_signer = [PSigner::from(&pda_seeds)];
+
+    let pre_collect_asset = read_token_amount(a.pair_asset_ata)?;
+    let pre_collect_toro = read_token_amount(a.pair_toro_ata)?;
+
+    whirlpool_update_fees_and_rewards([a.whirlpool, a.old_pos, a.old_ta_lo, a.old_ta_hi])?;
+    whirlpool_collect_fees_v2(
+        [
+            a.whirlpool,
+            a.pair,
+            a.old_pos,
+            a.old_pos_ata,
+            mint_a_view,
+            mint_b_view,
+            owner_a_view,
+            a.vault_a,
+            owner_b_view,
+            a.vault_b,
+            a.tok_a,
+            a.tok_b,
+            a.memo,
+        ],
+        a.hook_a_len,
+        a.hook_b_len,
+        a.hook_accounts,
+        &pda_signer,
+    )?;
+
+    let post_collect_asset = read_token_amount(a.pair_asset_ata)?;
+    let post_collect_toro = read_token_amount(a.pair_toro_ata)?;
+    let collected_fee_asset = post_collect_asset.saturating_sub(pre_collect_asset);
+    let collected_fee_toro = post_collect_toro.saturating_sub(pre_collect_toro);
+
+    let new_pending_slot_ref_asset = pair
+        .pending_slot_ref_asset
+        .checked_add(collected_fee_asset)
+        .ok_or(ToroError::MathOverflow)?;
+    let new_pending_slot_ref_toro = pair
+        .pending_slot_ref_torosol
+        .checked_add(collected_fee_toro)
+        .ok_or(ToroError::MathOverflow)?;
+    let reserved_asset = pair
+        .pending_protocol_sink_asset
+        .saturating_add(new_pending_slot_ref_asset)
+        .saturating_add(pair.keeper_bounty_pool_asset);
+    let reserved_toro = new_pending_slot_ref_toro
+        .saturating_add(pair.keeper_bounty_pool_torosol);
+
+    Ok(RangeMovePrep {
+        clock,
+        wp,
+        old_pos,
+        floor_tick,
+        new_ratio_x64,
+        new_tl,
+        new_tu,
+        post_collect_asset,
+        post_collect_toro,
+        new_pending_slot_ref_asset,
+        new_pending_slot_ref_toro,
+        reserved_asset,
+        reserved_toro,
+    })
+}
+
+struct RangeMoveFinalize<'a> {
+    pair_key: &'a Address,
+    whirlpool_addr: &'a Address,
+    final_pos: &'a AccountView,
+    final_pos_ata: &'a AccountView,
+    owner_a: &'a AccountView,
+    owner_b: &'a AccountView,
+    event_authority: &'a AccountView,
+    prep: &'a RangeMovePrep,
+    new_liq: u128,
+    pre_total_asset: u64,
+    pre_total_toro: u64,
+    tol_asset: u64,
+    tol_toro: u64,
+    new_pos_addrs: Option<(Address, Address, Address)>,
+    event_authority_bump: u8,
+    mode: u8,
+}
+
+#[inline(never)]
+fn finalize_range_move(pair: &mut ManagedPair, f: &RangeMoveFinalize<'_>) -> Result<()> {
+    let torosol_is_a = pair.is_torosol_a();
+    let post_pos = parse_position(f.final_pos)?;
+    let nft_amt = verify_zero_custody_ata(f.final_pos_ata, f.pair_key, &post_pos.position_mint)?;
+    require!(nft_amt == 1, ToroError::Unauthorized);
+    require!(
+        addr_eq(&post_pos.whirlpool, f.whirlpool_addr)
+            && post_pos.tick_lower_index == f.prep.new_tl
+            && post_pos.tick_upper_index == f.prep.new_tu
+            && post_pos.liquidity == f.new_liq,
+        ToroError::Unauthorized
+    );
+    let (post_dep_a, post_dep_b) = compute_amounts_for_liquidity(
+        f.prep.wp.sqrt_price,
+        f.prep.new_tl,
+        f.prep.new_tu,
+        post_pos.liquidity,
+        false,
+    )?;
+    let post_ata_a = read_token_amount(f.owner_a)?;
+    let post_ata_b = read_token_amount(f.owner_b)?;
+    let (post_ata_asset, post_ata_toro, post_total_asset, post_total_toro) = if torosol_is_a {
+        (
+            post_ata_b,
+            post_ata_a,
+            post_dep_b.saturating_add(post_ata_b),
+            post_dep_a.saturating_add(post_ata_a),
+        )
+    } else {
+        (
+            post_ata_a,
+            post_ata_b,
+            post_dep_a.saturating_add(post_ata_a),
+            post_dep_b.saturating_add(post_ata_b),
+        )
+    };
+    // STRICT INVARIANT: Reserved protocol-sink, 60/40 pending fees & keeper bounties NEVER touched!
+    require!(
+        post_ata_asset >= f.prep.reserved_asset && post_ata_toro >= f.prep.reserved_toro,
+        ToroError::CustodyViolation
+    );
+    let floor_sp = tick_to_sqrt_price_x64(f.prep.floor_tick).unwrap_or(f.prep.wp.sqrt_price);
+    verify_pda_floor_value_conservation(
+        f.pre_total_asset,
+        f.pre_total_toro,
+        post_total_asset,
+        post_total_toro,
+        floor_sp,
+        torosol_is_a,
+        f.tol_asset,
+        f.tol_toro,
+    )?;
+
+    let old_tl = pair.tick_lower;
+    let old_tu = pair.tick_upper;
+    if let Some((pos_addr, mint_addr, ata_addr)) = f.new_pos_addrs {
+        pair.position = pos_addr;
+        pair.position_mint = mint_addr;
+        pair.position_token_account = ata_addr;
+    }
+    pair.tick_lower = f.prep.new_tl;
+    pair.tick_upper = f.prep.new_tu;
+    pair.last_floor_tick = f.prep.floor_tick;
+    pair.last_backing_ratio_x64 = u128_to_limbs(f.prep.new_ratio_x64);
+    pair.last_rebalance_slot = f.prep.clock.slot;
+    pair.last_rebalance_ts = f.prep.clock.unix_timestamp;
+    pair.rebalance_count = pair.rebalance_count.saturating_add(1);
+    pair.pending_slot_ref_asset = f.prep.new_pending_slot_ref_asset;
+    pair.pending_slot_ref_torosol = f.prep.new_pending_slot_ref_toro;
+    pair.pending_add_liq_asset = pair
+        .pending_add_liq_asset
+        .min(post_ata_asset.saturating_sub(f.prep.reserved_asset));
+    pair.pending_add_liq_torosol = pair
+        .pending_add_liq_torosol
+        .min(post_ata_toro.saturating_sub(f.prep.reserved_toro));
+
+    let div_bps = price_delta_bps(floor_sp, f.prep.wp.sqrt_price) as u64;
+    pair.twap_ring
+        .record(f.prep.clock.unix_timestamp, f.prep.clock.slot, f.prep.wp.sqrt_price, div_bps, 0);
+
+    let ev = RangeManaged {
+        managed_pair: *f.pair_key,
+        old_tick_lower: old_tl,
+        old_tick_upper: old_tu,
+        new_tick_lower: f.prep.new_tl,
+        new_tick_upper: f.prep.new_tu,
+        floor_tick: f.prep.floor_tick,
+        new_liquidity_lo: f.new_liq as u64,
+        mode: f.mode,
+    };
+    crate::cpi::emit_both(f.event_authority, f.event_authority_bump, &ev)
+}
+
 pub fn handle_rebalance_range(
     ctx: &mut Context<RebalanceRange>,
     hook_a_len: u8,
     hook_b_len: u8,
 ) -> Result<()> {
-    let clock = Clock::get()?;
     let pair_key = *ctx.accounts.managed_pair.account().address();
     let asset_mint_key = ctx.accounts.managed_pair.asset_mint;
     let pair_bump = ctx.accounts.managed_pair.bump;
     let torosol_is_a = ctx.accounts.managed_pair.is_torosol_a();
-
-    // 1. Validate slot + timestamp cooldown & pinned addresses (Board #730 anti-grief/anti-JIT)
-    require!(
-        clock.slot >= ctx.accounts.managed_pair.last_rebalance_slot.saturating_add(ctx.accounts.managed_pair.min_rebalance_slots)
-            && clock.unix_timestamp >= ctx.accounts.managed_pair.last_rebalance_ts.saturating_add(ctx.accounts.managed_pair.min_crank_cooldown_secs),
-        ToroError::Unauthorized
-    );
-    require!(anchor_lang::address_eq(ctx.accounts.asset_mint.address(), &asset_mint_key), ToroError::InvalidMint);
-    require!(anchor_lang::address_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.whirlpool.address(), &ctx.accounts.managed_pair.whirlpool), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.position.address(), &ctx.accounts.managed_pair.position), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.position_token_account.address(), &ctx.accounts.managed_pair.position_token_account), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.pair_asset_ata.address(), &ctx.accounts.managed_pair.pair_asset_ata), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.pair_torosol_ata.address(), &ctx.accounts.managed_pair.pair_torosol_ata), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_vault_a.address(), &ctx.accounts.managed_pair.token_vault_a), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_vault_b.address(), &ctx.accounts.managed_pair.token_vault_b), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
-
-    let wp = parse_whirlpool(ctx.accounts.whirlpool.account())?;
-    let pos = parse_position(ctx.accounts.position.account())?;
-
-    // 2. Board #730 Anti-Flash-Loan / Anti-Sandwich TWAP Guard!
-    // HARD REJECT if spot deviates from TWAP > `max_spot_twap_dev_bps`, and anchor to TWAP + Floor!
-    let safe_anchor_tick = verify_spot_vs_twap_guard(
-        &ctx.accounts.managed_pair.twap_ring,
-        ctx.accounts.managed_pair.whirlpool_fee_lever.twap_window_secs,
-        wp.sqrt_price,
-        wp.tick_current_index,
-        ctx.accounts.managed_pair.max_spot_twap_dev_bps,
-    )?;
-
-    // Compute true on-chain floor tick & target [new_tick_lower, new_tick_upper]
-    let (floor_tick, new_ratio_x64) = resolve_live_floor_tick(
-        &ctx.accounts.managed_pair,
-        ctx.accounts.backing_account.account(),
-        ctx.accounts.torosol_stake_pool.account(),
-        ctx.accounts.asset_mint.account(),
-        ctx.accounts.wrapped_escrow.account(),
-        ctx.accounts.wrapped_underlying_mint.account(),
-        safe_anchor_tick,
-        clock.epoch,
-    )?;
-
-    let (new_tl, new_tu) = compute_floor_anchored_range(
-        floor_tick,
-        safe_anchor_tick,
-        ctx.accounts.managed_pair.lower_width_ticks,
-        ctx.accounts.managed_pair.upper_width_ticks,
-        wp.tick_spacing,
-        ctx.accounts.managed_pair.is_floor_hard_bound(),
-        torosol_is_a,
-    )?;
-
-    // Enforce hysteresis: only trigger if out-of-range OR target midpoint drifted >= hysteresis_ticks
-    let is_oor = wp.tick_current_index < pos.tick_lower_index || wp.tick_current_index >= pos.tick_upper_index;
-    let old_mid = (pos.tick_lower_index + pos.tick_upper_index) / 2;
-    let new_mid = (new_tl + new_tu) / 2;
-    let drift = (new_mid - old_mid).abs();
-    require!(
-        is_oor || drift >= ctx.accounts.managed_pair.hysteresis_ticks,
-        ToroError::InvalidBps
-    );
-    require!(
-        new_tl != pos.tick_lower_index || new_tu != pos.tick_upper_index,
-        ToroError::InvalidBps
-    );
-
-    // 3. Collect accrued LP fees first into PDA ATAs (zero external token accounts!)
-    let bump_slice = [pair_bump];
-    let pda_seeds = [
-        Seed::from(MANAGED_PAIR_SEED),
-        Seed::from(asset_mint_key.as_ref()),
-        Seed::from(bump_slice.as_ref()),
-    ];
-    let pda_signer = [PSigner::from(&pda_seeds)];
 
     let av_whirlpool = *ctx.accounts.whirlpool.account();
     let av_pair = *ctx.accounts.managed_pair.account();
@@ -3885,108 +4447,81 @@ pub fn handle_rebalance_range(
     let av_tok_b = *ctx.accounts.token_program_b.account();
     let av_memo = *ctx.accounts.memo_program.account();
     let av_sys = *ctx.accounts.system_program.account();
+    let av_backing = *ctx.accounts.backing_account.account();
+    let av_toro_sp = *ctx.accounts.torosol_stake_pool.account();
+    let av_w_escrow = *ctx.accounts.wrapped_escrow.account();
+    let av_w_under = *ctx.accounts.wrapped_underlying_mint.account();
+    let av_orca = *ctx.accounts.orca_program.account();
+    let hook_accounts = ctx.remaining_accounts();
+
+    let prep = prepare_range_move(
+        &ctx.accounts.managed_pair,
+        &RangeMoveAccounts {
+            pair: &av_pair,
+            backing: &av_backing,
+            toro_sp: &av_toro_sp,
+            wrapped_escrow: &av_w_escrow,
+            wrapped_underlying: &av_w_under,
+            asset_mint: &av_asset_mint,
+            toro_mint: &av_toro_mint,
+            whirlpool: &av_whirlpool,
+            old_pos: &av_position,
+            old_pos_ata: &av_pos_ata,
+            pair_asset_ata: &av_pair_asset_ata,
+            pair_toro_ata: &av_pair_toro_ata,
+            vault_a: &av_vault_a,
+            vault_b: &av_vault_b,
+            old_ta_lo: &av_ex_ta_lo,
+            old_ta_hi: &av_ex_ta_hi,
+            tok_a: &av_tok_a,
+            tok_b: &av_tok_b,
+            memo: &av_memo,
+            orca: &av_orca,
+            hook_accounts,
+            hook_a_len,
+            hook_b_len,
+            require_range_changed: true,
+        },
+    )?;
 
     let (mint_a_view, mint_b_view, owner_a_view, owner_b_view) = if torosol_is_a {
         (&av_toro_mint, &av_asset_mint, &av_pair_toro_ata, &av_pair_asset_ata)
     } else {
         (&av_asset_mint, &av_toro_mint, &av_pair_asset_ata, &av_pair_toro_ata)
     };
-    // Audit #768 CRITICAL #1: strictly validate token_program_a/b against SPL/T22 AND mint owners!
-    validate_spl_token_program(&av_tok_a, mint_a_view)?;
-    validate_spl_token_program(&av_tok_b, mint_b_view)?;
-    let hook_accounts = ctx.remaining_accounts();
-
-    // Snapshot pre-collect PDA ATA balances so freshly collected LP fees are strictly routed to 60/40!
-    let pre_collect_asset = parse_token_account(&av_pair_asset_ata)?.amount;
-    let pre_collect_toro = parse_token_account(&av_pair_toro_ata)?.amount;
-
-    whirlpool_update_fees_and_rewards([&av_whirlpool, &av_position, &av_ex_ta_lo, &av_ex_ta_hi])?;
-    whirlpool_collect_fees_v2(
-        [
-            &av_whirlpool,
-            &av_pair,
-            &av_position,
-            &av_pos_ata,
-            mint_a_view,
-            mint_b_view,
-            owner_a_view,
-            &av_vault_a,
-            owner_b_view,
-            &av_vault_b,
-            &av_tok_a,
-            &av_tok_b,
-            &av_memo,
-        ],
-        hook_a_len,
-        hook_b_len,
-        hook_accounts,
-        &pda_signer,
-    )?;
-
-    // Audit #768 CRITICAL #2: Route freshly collected LP fees into `pending_slot_ref_*` so
-    // `crank_60_40` ALWAYS runs 60% BURN + `burnt-toroSOL` sink on them, AND NEVER sweep reserved
-    // balances (`pending_protocol_sink_asset`, `pending_slot_ref_*`, `keeper_bounty_pool_*`) into LP!
-    let post_collect_asset = parse_token_account(&av_pair_asset_ata)?.amount;
-    let post_collect_toro = parse_token_account(&av_pair_toro_ata)?.amount;
-    let collected_fee_asset = post_collect_asset.saturating_sub(pre_collect_asset);
-    let collected_fee_toro = post_collect_toro.saturating_sub(pre_collect_toro);
-
-    let new_pending_slot_ref_asset = ctx
-        .accounts
-        .managed_pair
-        .pending_slot_ref_asset
-        .checked_add(collected_fee_asset)
-        .ok_or(ToroError::MathOverflow)?;
-    let new_pending_slot_ref_toro = ctx
-        .accounts
-        .managed_pair
-        .pending_slot_ref_torosol
-        .checked_add(collected_fee_toro)
-        .ok_or(ToroError::MathOverflow)?;
-
-    let reserved_asset = ctx
-        .accounts
-        .managed_pair
-        .pending_protocol_sink_asset
-        .saturating_add(new_pending_slot_ref_asset)
-        .saturating_add(ctx.accounts.managed_pair.keeper_bounty_pool_asset);
-    let reserved_toro = new_pending_slot_ref_toro
-        .saturating_add(ctx.accounts.managed_pair.keeper_bounty_pool_torosol);
-
-    // 4. Compute exact LP-eligible PDA-controlled tokens (released old range + UNRESERVED ATA balances!)
     let (rel_a, rel_b) = compute_amounts_for_liquidity(
-        wp.sqrt_price,
-        pos.tick_lower_index,
-        pos.tick_upper_index,
-        pos.liquidity,
+        prep.wp.sqrt_price,
+        prep.old_pos.tick_lower_index,
+        prep.old_pos.tick_upper_index,
+        prep.old_pos.liquidity,
         false,
     )?;
     let (ata_a_bal, ata_b_bal, lp_elig_ata_a, lp_elig_ata_b) = if torosol_is_a {
         (
-            post_collect_toro,
-            post_collect_asset,
-            post_collect_toro.saturating_sub(reserved_toro),
-            post_collect_asset.saturating_sub(reserved_asset),
+            prep.post_collect_toro,
+            prep.post_collect_asset,
+            prep.post_collect_toro.saturating_sub(prep.reserved_toro),
+            prep.post_collect_asset.saturating_sub(prep.reserved_asset),
         )
     } else {
         (
-            post_collect_asset,
-            post_collect_toro,
-            post_collect_asset.saturating_sub(reserved_asset),
-            post_collect_toro.saturating_sub(reserved_toro),
+            prep.post_collect_asset,
+            prep.post_collect_toro,
+            prep.post_collect_asset.saturating_sub(prep.reserved_asset),
+            prep.post_collect_toro.saturating_sub(prep.reserved_toro),
         )
     };
-    let (_, _, bps_a, max_a) = parse_mint_supply_and_fee(mint_a_view, clock.epoch)?;
-    let (_, _, bps_b, max_b) = parse_mint_supply_and_fee(mint_b_view, clock.epoch)?;
-
-    // Net-delta T22 fee adjustment strictly on LP-eligible unreserved balances!
+    let (_, _, bps_a, max_a) = parse_mint_supply_and_fee(mint_a_view, prep.clock.epoch)?;
+    let (_, _, bps_b, max_b) = parse_mint_supply_and_fee(mint_b_view, prep.clock.epoch)?;
     let extra_a_net = net_deposit_cap_after_t22_fee(lp_elig_ata_a, bps_a, max_a);
     let extra_b_net = net_deposit_cap_after_t22_fee(lp_elig_ata_b, bps_b, max_b);
-    let total_avail_a = rel_a.saturating_add(extra_a_net);
-    let total_avail_b = rel_b.saturating_add(extra_b_net);
-
-    let (new_liq, _, _) =
-        compute_liquidity_for_amounts(wp.sqrt_price, new_tl, new_tu, total_avail_a, total_avail_b)?;
+    let (new_liq, _, _) = compute_liquidity_for_amounts(
+        prep.wp.sqrt_price,
+        prep.new_tl,
+        prep.new_tu,
+        rel_a.saturating_add(extra_a_net),
+        rel_b.saturating_add(extra_b_net),
+    )?;
     require!(new_liq > 0, ToroError::ZeroOutput);
 
     let (pre_total_asset, pre_total_toro) = if torosol_is_a {
@@ -3995,7 +4530,14 @@ pub fn handle_rebalance_range(
         (rel_a.saturating_add(ata_a_bal), rel_b.saturating_add(ata_b_bal))
     };
 
-    // 5. CPI `reposition_liquidity_v2` signed by ManagedPair PDA (strictly capped to unreserved balances!)
+    let bump_slice = [pair_bump];
+    let pda_seeds = [
+        Seed::from(MANAGED_PAIR_SEED),
+        Seed::from(asset_mint_key.as_ref()),
+        Seed::from(bump_slice.as_ref()),
+    ];
+    let pda_signer = [PSigner::from(&pda_seeds)];
+
     whirlpool_reposition_liquidity_v2(
         [
             &av_whirlpool,
@@ -4018,8 +4560,8 @@ pub fn handle_rebalance_range(
             &av_new_ta_hi,
             &av_sys,
         ],
-        new_tl,
-        new_tu,
+        prep.new_tl,
+        prep.new_tu,
         new_liq,
         0,
         0,
@@ -4031,97 +4573,32 @@ pub fn handle_rebalance_range(
         &pda_signer,
     )?;
 
-    // 6. Strict Post-CPI 0-Custody + Reserved-Balance + Floor-Value Conservation Verification!
-    let post_pos = parse_position(&av_position)?;
-    let post_pos_ata = parse_token_account(&av_pos_ata)?;
-    verify_zero_custody_token_account(&post_pos_ata, &pair_key, &post_pos.position_mint)?;
-    require!(post_pos_ata.amount == 1, ToroError::Unauthorized);
-    require!(
-        anchor_lang::address_eq(&post_pos.whirlpool, av_whirlpool.address())
-            && post_pos.tick_lower_index == new_tl
-            && post_pos.tick_upper_index == new_tu
-            && post_pos.liquidity == new_liq,
-        ToroError::Unauthorized
-    );
-    let (post_dep_a, post_dep_b) =
-        compute_amounts_for_liquidity(wp.sqrt_price, new_tl, new_tu, post_pos.liquidity, false)?;
-    let post_ata_a = parse_token_account(owner_a_view)?.amount;
-    let post_ata_b = parse_token_account(owner_b_view)?.amount;
-    let (post_ata_asset, post_ata_toro, post_total_asset, post_total_toro) = if torosol_is_a {
-        (
-            post_ata_b,
-            post_ata_a,
-            post_dep_b.saturating_add(post_ata_b),
-            post_dep_a.saturating_add(post_ata_a),
-        )
-    } else {
-        (
-            post_ata_a,
-            post_ata_b,
-            post_dep_a.saturating_add(post_ata_a),
-            post_dep_b.saturating_add(post_ata_b),
-        )
-    };
-    // STRICT INVARIANT: Reserved protocol-sink, 60/40 pending fees & keeper bounties NEVER touched!
-    require!(
-        post_ata_asset >= reserved_asset && post_ata_toro >= reserved_toro,
-        ToroError::CustodyViolation
-    );
-    let floor_sp = tick_to_sqrt_price_x64(floor_tick).unwrap_or(wp.sqrt_price);
     let tol_a = lp_elig_ata_a.saturating_sub(extra_a_net).saturating_add(16);
     let tol_b = lp_elig_ata_b.saturating_sub(extra_b_net).saturating_add(16);
     let (tol_asset, tol_toro) = if torosol_is_a { (tol_b, tol_a) } else { (tol_a, tol_b) };
-    verify_pda_floor_value_conservation(
-        pre_total_asset,
-        pre_total_toro,
-        post_total_asset,
-        post_total_toro,
-        floor_sp,
-        torosol_is_a,
-        tol_asset,
-        tol_toro,
-    )?;
-
-    // 7. Update state, credit collected LP fees to 60/40, reconcile pending_add_liq & record TWAP
-    let pair = &mut ctx.accounts.managed_pair;
-    let old_tl = pair.tick_lower;
-    let old_tu = pair.tick_upper;
-    pair.tick_lower = new_tl;
-    pair.tick_upper = new_tu;
-    pair.last_floor_tick = floor_tick;
-    pair.last_backing_ratio_x64 = u128_to_limbs(new_ratio_x64);
-    pair.last_rebalance_slot = clock.slot;
-    pair.last_rebalance_ts = clock.unix_timestamp;
-    pair.rebalance_count = pair.rebalance_count.saturating_add(1);
-    pair.pending_slot_ref_asset = new_pending_slot_ref_asset;
-    pair.pending_slot_ref_torosol = new_pending_slot_ref_toro;
-    pair.pending_add_liq_asset = pair
-        .pending_add_liq_asset
-        .min(post_ata_asset.saturating_sub(reserved_asset));
-    pair.pending_add_liq_torosol = pair
-        .pending_add_liq_torosol
-        .min(post_ata_toro.saturating_sub(reserved_toro));
-
-    let div_bps = price_delta_bps(floor_sp, wp.sqrt_price) as u64;
-    pair.twap_ring
-        .record(clock.unix_timestamp, clock.slot, wp.sqrt_price, div_bps, 0);
-
-    let ev = RangeManaged {
-        managed_pair: pair_key,
-        old_tick_lower: old_tl,
-        old_tick_upper: old_tu,
-        new_tick_lower: new_tl,
-        new_tick_upper: new_tu,
-        floor_tick,
-        new_liquidity_lo: new_liq as u64,
-        mode: 0,
-    };
-    crate::cpi::emit_both(
-        ctx.accounts.event_authority.account(),
-        ctx.bumps.event_authority,
-        &ev,
-    )?;
-    Ok(())
+    let ev_auth = *ctx.accounts.event_authority.account();
+    let ev_bump = ctx.bumps.event_authority;
+    finalize_range_move(
+        &mut ctx.accounts.managed_pair,
+        &RangeMoveFinalize {
+            pair_key: &pair_key,
+            whirlpool_addr: av_whirlpool.address(),
+            final_pos: &av_position,
+            final_pos_ata: &av_pos_ata,
+            owner_a: owner_a_view,
+            owner_b: owner_b_view,
+            event_authority: &ev_auth,
+            prep: &prep,
+            new_liq,
+            pre_total_asset,
+            pre_total_toro,
+            tol_asset,
+            tol_toro,
+            new_pos_addrs: None,
+            event_authority_bump: ev_bump,
+            mode: 0,
+        },
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -4193,90 +4670,20 @@ pub fn handle_recenter_to_floor(
     hook_a_len: u8,
     hook_b_len: u8,
 ) -> Result<()> {
-    let clock = Clock::get()?;
     let pair_key = *ctx.accounts.managed_pair.account().address();
     let asset_mint_key = ctx.accounts.managed_pair.asset_mint;
     let pair_bump = ctx.accounts.managed_pair.bump;
     let torosol_is_a = ctx.accounts.managed_pair.is_torosol_a();
 
-    // 1. Validate slot + timestamp cooldown, pinned addresses & distinct position guards (Board #730)
-    require!(
-        clock.slot >= ctx.accounts.managed_pair.last_rebalance_slot.saturating_add(ctx.accounts.managed_pair.min_rebalance_slots)
-            && clock.unix_timestamp >= ctx.accounts.managed_pair.last_rebalance_ts.saturating_add(ctx.accounts.managed_pair.min_crank_cooldown_secs),
-        ToroError::Unauthorized
-    );
-    require!(anchor_lang::address_eq(ctx.accounts.asset_mint.address(), &asset_mint_key), ToroError::InvalidMint);
-    require!(anchor_lang::address_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.whirlpool.address(), &ctx.accounts.managed_pair.whirlpool), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.old_position.address(), &ctx.accounts.managed_pair.position), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.old_position_mint.address(), &ctx.accounts.managed_pair.position_mint), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.old_position_token_account.address(), &ctx.accounts.managed_pair.position_token_account), ToroError::Unauthorized);
-    require!(
-        !anchor_lang::address_eq(ctx.accounts.old_position.address(), ctx.accounts.new_position.address())
-            && !anchor_lang::address_eq(ctx.accounts.old_position_mint.address(), ctx.accounts.new_position_mint.address())
-            && !anchor_lang::address_eq(ctx.accounts.old_position_token_account.address(), ctx.accounts.new_position_token_account.address()),
-        ToroError::Unauthorized
-    );
-    require!(anchor_lang::address_eq(ctx.accounts.pair_asset_ata.address(), &ctx.accounts.managed_pair.pair_asset_ata), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.pair_torosol_ata.address(), &ctx.accounts.managed_pair.pair_torosol_ata), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_vault_a.address(), &ctx.accounts.managed_pair.token_vault_a), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_vault_b.address(), &ctx.accounts.managed_pair.token_vault_b), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_2022_program.address(), &TOKEN_2022_PROGRAM_ID), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.associated_token_program.address(), &ATA_PROGRAM_ID), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.metadata_update_auth.address(), &ORCA_NFT_UPDATE_AUTH), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
+    // RecenterToFloor-specific pinned & distinct-position guards (checked before any CPI!)
+    require!(addr_eq(ctx.accounts.old_position_mint.address(), &ctx.accounts.managed_pair.position_mint), ToroError::Unauthorized);
+    require!(!addr_eq(ctx.accounts.old_position.address(), ctx.accounts.new_position.address()), ToroError::Unauthorized);
+    require!(!addr_eq(ctx.accounts.old_position_mint.address(), ctx.accounts.new_position_mint.address()), ToroError::Unauthorized);
+    require!(!addr_eq(ctx.accounts.old_position_token_account.address(), ctx.accounts.new_position_token_account.address()), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.token_2022_program.address(), &TOKEN_2022_PROGRAM_ID), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.associated_token_program.address(), &ATA_PROGRAM_ID), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.metadata_update_auth.address(), &ORCA_NFT_UPDATE_AUTH), ToroError::Unauthorized);
 
-    let wp = parse_whirlpool(ctx.accounts.whirlpool.account())?;
-    let old_pos = parse_position(ctx.accounts.old_position.account())?;
-
-    // 2. Board #730 Anti-Flash-Loan / Anti-Sandwich TWAP Guard!
-    let safe_anchor_tick = verify_spot_vs_twap_guard(
-        &ctx.accounts.managed_pair.twap_ring,
-        ctx.accounts.managed_pair.whirlpool_fee_lever.twap_window_secs,
-        wp.sqrt_price,
-        wp.tick_current_index,
-        ctx.accounts.managed_pair.max_spot_twap_dev_bps,
-    )?;
-
-    // Compute true on-chain floor tick & target range anchored strictly to Floor + TWAP
-    let (floor_tick, new_ratio_x64) = resolve_live_floor_tick(
-        &ctx.accounts.managed_pair,
-        ctx.accounts.backing_account.account(),
-        ctx.accounts.torosol_stake_pool.account(),
-        ctx.accounts.asset_mint.account(),
-        ctx.accounts.wrapped_escrow.account(),
-        ctx.accounts.wrapped_underlying_mint.account(),
-        safe_anchor_tick,
-        clock.epoch,
-    )?;
-    let (new_tl, new_tu) = compute_floor_anchored_range(
-        floor_tick,
-        safe_anchor_tick,
-        ctx.accounts.managed_pair.lower_width_ticks,
-        ctx.accounts.managed_pair.upper_width_ticks,
-        wp.tick_spacing,
-        ctx.accounts.managed_pair.is_floor_hard_bound(),
-        torosol_is_a,
-    )?;
-
-    let is_oor = wp.tick_current_index < old_pos.tick_lower_index || wp.tick_current_index >= old_pos.tick_upper_index;
-    let old_mid = (old_pos.tick_lower_index + old_pos.tick_upper_index) / 2;
-    let new_mid = (new_tl + new_tu) / 2;
-    require!(
-        is_oor || (new_mid - old_mid).abs() >= ctx.accounts.managed_pair.hysteresis_ticks,
-        ToroError::InvalidBps
-    );
-
-    let bump_slice = [pair_bump];
-    let pda_seeds = [
-        Seed::from(MANAGED_PAIR_SEED),
-        Seed::from(asset_mint_key.as_ref()),
-        Seed::from(bump_slice.as_ref()),
-    ];
-    let pda_signer = [PSigner::from(&pda_seeds)];
-
-    // Copy Pinocchio AccountViews so `ctx.remaining_accounts()` never collides with borrows
     let av_funder = *ctx.accounts.funder.account();
     let av_new_pos_mint = *ctx.accounts.new_position_mint.account();
     let av_pair = *ctx.accounts.managed_pair.account();
@@ -4303,79 +4710,63 @@ pub fn handle_recenter_to_floor(
     let av_meta_auth = *ctx.accounts.metadata_update_auth.account();
     let av_memo = *ctx.accounts.memo_program.account();
     let av_sys = *ctx.accounts.system_program.account();
+    let av_backing = *ctx.accounts.backing_account.account();
+    let av_toro_sp = *ctx.accounts.torosol_stake_pool.account();
+    let av_w_escrow = *ctx.accounts.wrapped_escrow.account();
+    let av_w_under = *ctx.accounts.wrapped_underlying_mint.account();
+    let av_orca = *ctx.accounts.orca_program.account();
+    let hook_accounts = ctx.remaining_accounts();
+
+    let prep = prepare_range_move(
+        &ctx.accounts.managed_pair,
+        &RangeMoveAccounts {
+            pair: &av_pair,
+            backing: &av_backing,
+            toro_sp: &av_toro_sp,
+            wrapped_escrow: &av_w_escrow,
+            wrapped_underlying: &av_w_under,
+            asset_mint: &av_asset_mint,
+            toro_mint: &av_toro_mint,
+            whirlpool: &av_whirlpool,
+            old_pos: &av_old_pos,
+            old_pos_ata: &av_old_pos_ata,
+            pair_asset_ata: &av_pair_asset_ata,
+            pair_toro_ata: &av_pair_toro_ata,
+            vault_a: &av_vault_a,
+            vault_b: &av_vault_b,
+            old_ta_lo: &av_old_ta_lo,
+            old_ta_hi: &av_old_ta_hi,
+            tok_a: &av_tok_a,
+            tok_b: &av_tok_b,
+            memo: &av_memo,
+            orca: &av_orca,
+            hook_accounts,
+            hook_a_len,
+            hook_b_len,
+            require_range_changed: false,
+        },
+    )?;
 
     let (mint_a_view, mint_b_view, owner_a_view, owner_b_view) = if torosol_is_a {
         (&av_toro_mint, &av_asset_mint, &av_pair_toro_ata, &av_pair_asset_ata)
     } else {
         (&av_asset_mint, &av_toro_mint, &av_pair_asset_ata, &av_pair_toro_ata)
     };
-    // Audit #768 CRITICAL #1: strictly validate token_program_a/b against SPL/T22 AND mint owners!
-    validate_spl_token_program(&av_tok_a, mint_a_view)?;
-    validate_spl_token_program(&av_tok_b, mint_b_view)?;
-    let hook_accounts = ctx.remaining_accounts();
-
-    // 3. Step A: Collect 100% accrued LP fees FIRST (isolating pure fees for 60/40!), THEN pull 100% liquidity!
-    let pre_collect_asset = parse_token_account(&av_pair_asset_ata)?.amount;
-    let pre_collect_toro = parse_token_account(&av_pair_toro_ata)?.amount;
-
-    whirlpool_update_fees_and_rewards([&av_whirlpool, &av_old_pos, &av_old_ta_lo, &av_old_ta_hi])?;
-    whirlpool_collect_fees_v2(
-        [
-            &av_whirlpool,
-            &av_pair,
-            &av_old_pos,
-            &av_old_pos_ata,
-            mint_a_view,
-            mint_b_view,
-            owner_a_view,
-            &av_vault_a,
-            owner_b_view,
-            &av_vault_b,
-            &av_tok_a,
-            &av_tok_b,
-            &av_memo,
-        ],
-        hook_a_len,
-        hook_b_len,
-        hook_accounts,
-        &pda_signer,
-    )?;
-
-    // Audit #768 CRITICAL #2: Credit collected LP fees into `pending_slot_ref_*` for mandatory
-    // 60/40 burn + `burnt-toroSOL` sink, and strictly reserve ALL sink/fee/bounty balances!
-    let post_collect_asset = parse_token_account(&av_pair_asset_ata)?.amount;
-    let post_collect_toro = parse_token_account(&av_pair_toro_ata)?.amount;
-    let collected_fee_asset = post_collect_asset.saturating_sub(pre_collect_asset);
-    let collected_fee_toro = post_collect_toro.saturating_sub(pre_collect_toro);
-
-    let new_pending_slot_ref_asset = ctx
-        .accounts
-        .managed_pair
-        .pending_slot_ref_asset
-        .checked_add(collected_fee_asset)
-        .ok_or(ToroError::MathOverflow)?;
-    let new_pending_slot_ref_toro = ctx
-        .accounts
-        .managed_pair
-        .pending_slot_ref_torosol
-        .checked_add(collected_fee_toro)
-        .ok_or(ToroError::MathOverflow)?;
-
-    let reserved_asset = ctx
-        .accounts
-        .managed_pair
-        .pending_protocol_sink_asset
-        .saturating_add(new_pending_slot_ref_asset)
-        .saturating_add(ctx.accounts.managed_pair.keeper_bounty_pool_asset);
-    let reserved_toro = new_pending_slot_ref_toro
-        .saturating_add(ctx.accounts.managed_pair.keeper_bounty_pool_torosol);
     let (reserved_a, reserved_b) = if torosol_is_a {
-        (reserved_toro, reserved_asset)
+        (prep.reserved_toro, prep.reserved_asset)
     } else {
-        (reserved_asset, reserved_toro)
+        (prep.reserved_asset, prep.reserved_toro)
     };
 
-    if old_pos.liquidity > 0 {
+    let bump_slice = [pair_bump];
+    let pda_seeds = [
+        Seed::from(MANAGED_PAIR_SEED),
+        Seed::from(asset_mint_key.as_ref()),
+        Seed::from(bump_slice.as_ref()),
+    ];
+    let pda_signer = [PSigner::from(&pda_seeds)];
+
+    if prep.old_pos.liquidity > 0 {
         whirlpool_decrease_liquidity_v2(
             [
                 &av_whirlpool,
@@ -4394,7 +4785,7 @@ pub fn handle_recenter_to_floor(
                 &av_old_ta_lo,
                 &av_old_ta_hi,
             ],
-            old_pos.liquidity,
+            prep.old_pos.liquidity,
             0,
             0,
             hook_a_len,
@@ -4404,24 +4795,13 @@ pub fn handle_recenter_to_floor(
         )?;
     }
 
-    // Snapshot 100% pulled PDA custody balances BEFORE close/open/redeposit!
-    let pre_redeposit_a = parse_token_account(owner_a_view)?.amount;
-    let pre_redeposit_b = parse_token_account(owner_b_view)?.amount;
+    let pre_redeposit_a = read_token_amount(owner_a_view)?;
+    let pre_redeposit_b = read_token_amount(owner_b_view)?;
 
-    // 4. Step B: Close old position (rent refunded to funder who pays new position rent)
     whirlpool_close_position_with_token_extensions(
-        [
-            &av_pair,
-            &av_funder,
-            &av_old_pos,
-            &av_old_pos_mint,
-            &av_old_pos_ata,
-            &av_tok22,
-        ],
+        [&av_pair, &av_funder, &av_old_pos, &av_old_pos_mint, &av_old_pos_ata, &av_tok22],
         &pda_signer,
     )?;
-
-    // 5. Step C: Open replacement Position NFT strictly owned by `managed_pair` PDA!
     whirlpool_open_position_with_token_extensions(
         [
             &av_funder,
@@ -4435,27 +4815,25 @@ pub fn handle_recenter_to_floor(
             &av_ata_prog,
             &av_meta_auth,
         ],
-        new_tl,
-        new_tu,
+        prep.new_tl,
+        prep.new_tu,
         true,
         &[],
     )?;
 
-    // 6. Step D: Redeposit ONLY unreserved LP-eligible PDA balances into new floor-anchored position!
-    let avail_a = parse_token_account(owner_a_view)?.amount;
-    let avail_b = parse_token_account(owner_b_view)?.amount;
-    // Assert zero leak across close/open!
+    let avail_a = read_token_amount(owner_a_view)?;
+    let avail_b = read_token_amount(owner_b_view)?;
     require!(avail_a >= pre_redeposit_a && avail_b >= pre_redeposit_b, ToroError::Unauthorized);
 
     let lp_elig_a = avail_a.saturating_sub(reserved_a);
     let lp_elig_b = avail_b.saturating_sub(reserved_b);
-    let (_, _, bps_a, max_a) = parse_mint_supply_and_fee(mint_a_view, clock.epoch)?;
-    let (_, _, bps_b, max_b) = parse_mint_supply_and_fee(mint_b_view, clock.epoch)?;
+    let (_, _, bps_a, max_a) = parse_mint_supply_and_fee(mint_a_view, prep.clock.epoch)?;
+    let (_, _, bps_b, max_b) = parse_mint_supply_and_fee(mint_b_view, prep.clock.epoch)?;
     let net_a = net_deposit_cap_after_t22_fee(lp_elig_a, bps_a, max_a);
     let net_b = net_deposit_cap_after_t22_fee(lp_elig_b, bps_b, max_b);
 
     let (new_liq, _, _) =
-        compute_liquidity_for_amounts(wp.sqrt_price, new_tl, new_tu, net_a, net_b)?;
+        compute_liquidity_for_amounts(prep.wp.sqrt_price, prep.new_tl, prep.new_tu, net_a, net_b)?;
     require!(new_liq > 0, ToroError::ZeroOutput);
 
     whirlpool_increase_liquidity_v2(
@@ -4485,104 +4863,44 @@ pub fn handle_recenter_to_floor(
         &pda_signer,
     )?;
 
-    // 7. Strict Post-CPI 0-Custody + Reserved-Balance + Floor-Value Conservation Verification!
-    let new_pos = parse_position(&av_new_pos)?;
-    let new_pos_ata = parse_token_account(&av_new_pos_ata)?;
-    verify_zero_custody_token_account(&new_pos_ata, &pair_key, &new_pos.position_mint)?;
-    require!(new_pos_ata.amount == 1, ToroError::Unauthorized);
-    require!(
-        anchor_lang::address_eq(&new_pos.whirlpool, av_whirlpool.address())
-            && new_pos.tick_lower_index == new_tl
-            && new_pos.tick_upper_index == new_tu
-            && new_pos.liquidity == new_liq,
-        ToroError::Unauthorized
-    );
-    let (post_dep_a, post_dep_b) =
-        compute_amounts_for_liquidity(wp.sqrt_price, new_tl, new_tu, new_pos.liquidity, false)?;
-    let post_ata_a = parse_token_account(owner_a_view)?.amount;
-    let post_ata_b = parse_token_account(owner_b_view)?.amount;
-    let (post_ata_asset, post_ata_toro, pre_asset, pre_toro, post_asset, post_toro, tol_asset, tol_toro) = if torosol_is_a {
+    let (pre_asset, pre_toro, tol_asset, tol_toro) = if torosol_is_a {
         (
-            post_ata_b,
-            post_ata_a,
             pre_redeposit_b,
             pre_redeposit_a,
-            post_dep_b.saturating_add(post_ata_b),
-            post_dep_a.saturating_add(post_ata_a),
             lp_elig_b.saturating_sub(net_b).saturating_add(16),
             lp_elig_a.saturating_sub(net_a).saturating_add(16),
         )
     } else {
         (
-            post_ata_a,
-            post_ata_b,
             pre_redeposit_a,
             pre_redeposit_b,
-            post_dep_a.saturating_add(post_ata_a),
-            post_dep_b.saturating_add(post_ata_b),
             lp_elig_a.saturating_sub(net_a).saturating_add(16),
             lp_elig_b.saturating_sub(net_b).saturating_add(16),
         )
     };
-    require!(
-        post_ata_asset >= reserved_asset && post_ata_toro >= reserved_toro,
-        ToroError::CustodyViolation
-    );
-    let floor_sp = tick_to_sqrt_price_x64(floor_tick).unwrap_or(wp.sqrt_price);
-    verify_pda_floor_value_conservation(
-        pre_asset,
-        pre_toro,
-        post_asset,
-        post_toro,
-        floor_sp,
-        torosol_is_a,
-        tol_asset,
-        tol_toro,
-    )?;
-
-    // 8. Update ManagedPair state, credit collected LP fees to 60/40 & reconcile pending_add_liq!
-    let pair = &mut ctx.accounts.managed_pair;
-    let old_tl = pair.tick_lower;
-    let old_tu = pair.tick_upper;
-    pair.position = *av_new_pos.address();
-    pair.position_mint = *av_new_pos_mint.address();
-    pair.position_token_account = *av_new_pos_ata.address();
-    pair.tick_lower = new_tl;
-    pair.tick_upper = new_tu;
-    pair.last_floor_tick = floor_tick;
-    pair.last_backing_ratio_x64 = u128_to_limbs(new_ratio_x64);
-    pair.last_rebalance_slot = clock.slot;
-    pair.last_rebalance_ts = clock.unix_timestamp;
-    pair.rebalance_count = pair.rebalance_count.saturating_add(1);
-    pair.pending_slot_ref_asset = new_pending_slot_ref_asset;
-    pair.pending_slot_ref_torosol = new_pending_slot_ref_toro;
-    pair.pending_add_liq_asset = pair
-        .pending_add_liq_asset
-        .min(post_ata_asset.saturating_sub(reserved_asset));
-    pair.pending_add_liq_torosol = pair
-        .pending_add_liq_torosol
-        .min(post_ata_toro.saturating_sub(reserved_toro));
-
-    let div_bps = price_delta_bps(floor_sp, wp.sqrt_price) as u64;
-    pair.twap_ring
-        .record(clock.unix_timestamp, clock.slot, wp.sqrt_price, div_bps, 0);
-
-    let ev = RangeManaged {
-        managed_pair: pair_key,
-        old_tick_lower: old_tl,
-        old_tick_upper: old_tu,
-        new_tick_lower: new_tl,
-        new_tick_upper: new_tu,
-        floor_tick,
-        new_liquidity_lo: new_liq as u64,
-        mode: 1,
-    };
-    crate::cpi::emit_both(
-        ctx.accounts.event_authority.account(),
-        ctx.bumps.event_authority,
-        &ev,
-    )?;
-    Ok(())
+    let ev_auth = *ctx.accounts.event_authority.account();
+    let ev_bump = ctx.bumps.event_authority;
+    finalize_range_move(
+        &mut ctx.accounts.managed_pair,
+        &RangeMoveFinalize {
+            pair_key: &pair_key,
+            whirlpool_addr: av_whirlpool.address(),
+            final_pos: &av_new_pos,
+            final_pos_ata: &av_new_pos_ata,
+            owner_a: owner_a_view,
+            owner_b: owner_b_view,
+            event_authority: &ev_auth,
+            prep: &prep,
+            new_liq,
+            pre_total_asset: pre_asset,
+            pre_total_toro: pre_toro,
+            tol_asset,
+            tol_toro,
+            new_pos_addrs: Some((*av_new_pos.address(), *av_new_pos_mint.address(), *av_new_pos_ata.address())),
+            event_authority_bump: ev_bump,
+            mode: 1,
+        },
+    )
 }
 
 // -----------------------------------------------------------------------------
@@ -4616,10 +4934,10 @@ pub fn handle_crank_adaptive_fee(ctx: &mut Context<CrankAdaptiveFee>) -> Result<
     let asset_mint_key = ctx.accounts.managed_pair.asset_mint;
     let pair_bump = ctx.accounts.managed_pair.bump;
 
-    require!(anchor_lang::address_eq(ctx.accounts.asset_mint.address(), &asset_mint_key), ToroError::InvalidMint);
-    require!(anchor_lang::address_eq(ctx.accounts.whirlpool.address(), &ctx.accounts.managed_pair.whirlpool), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.whirlpools_config.address(), &ctx.accounts.managed_pair.whirlpools_config), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.asset_mint.address(), &asset_mint_key), ToroError::InvalidMint);
+    require!(addr_eq(ctx.accounts.whirlpool.address(), &ctx.accounts.managed_pair.whirlpool), ToroError::MustPairWithToroSol);
+    require!(addr_eq(ctx.accounts.whirlpools_config.address(), &ctx.accounts.managed_pair.whirlpools_config), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
 
     let wp = parse_whirlpool(ctx.accounts.whirlpool.account())?;
     let (floor_tick, new_ratio_x64) = resolve_live_floor_tick(
@@ -4645,33 +4963,40 @@ pub fn handle_crank_adaptive_fee(ctx: &mut Context<CrankAdaptiveFee>) -> Result<
         .twap_ring
         .twap_vol_bps(pair.whirlpool_fee_lever.twap_window_secs);
 
-    let next_fee_bps = pair.whirlpool_fee_lever.evaluate_twap(&pair.twap_ring, div_bps);
-    let next_burn_bps = pair.burn_split_lever.evaluate_twap(&pair.twap_ring, div_bps);
+    let next_fee_bps = pair
+        .whirlpool_fee_lever
+        .evaluate_twap_with_step_gate(&pair.twap_ring, div_bps, recorded);
+    let next_burn_bps = pair
+        .burn_split_lever
+        .evaluate_twap_with_step_gate(&pair.twap_ring, div_bps, recorded);
     pair.last_floor_tick = floor_tick;
     pair.last_backing_ratio_x64 = u128_to_limbs(new_ratio_x64);
     let has_fee_auth = pair.has_fee_authority();
 
-    // If `managed_pair` PDA holds Whirlpool fee authority, CPI `Whirlpool::set_fee_rate`!
+    // If `managed_pair` PDA holds Whirlpool fee authority, CPI `Whirlpool::set_fee_rate` in real time
+    // whenever Orca's live `fee_rate` differs (deadzone flash-down to 2 bp OR surge-up)!
     if has_fee_auth {
         let orca_fee_rate = next_fee_bps
             .saturating_mul(100)
             .min(MAX_WHIRLPOOL_FEE_RATE);
-        let bump_slice = [pair_bump];
-        let pda_seeds = [
-            Seed::from(MANAGED_PAIR_SEED),
-            Seed::from(asset_mint_key.as_ref()),
-            Seed::from(bump_slice.as_ref()),
-        ];
-        let pda_signer = [PSigner::from(&pda_seeds)];
-        whirlpool_set_fee_rate(
-            [
-                ctx.accounts.whirlpools_config.account(),
-                ctx.accounts.whirlpool.account(),
-                ctx.accounts.managed_pair.account(),
-            ],
-            orca_fee_rate,
-            &pda_signer,
-        )?;
+        if wp.fee_rate != orca_fee_rate {
+            let bump_slice = [pair_bump];
+            let pda_seeds = [
+                Seed::from(MANAGED_PAIR_SEED),
+                Seed::from(asset_mint_key.as_ref()),
+                Seed::from(bump_slice.as_ref()),
+            ];
+            let pda_signer = [PSigner::from(&pda_seeds)];
+            whirlpool_set_fee_rate(
+                [
+                    ctx.accounts.whirlpools_config.account(),
+                    ctx.accounts.whirlpool.account(),
+                    ctx.accounts.managed_pair.account(),
+                ],
+                orca_fee_rate,
+                &pda_signer,
+            )?;
+        }
     }
 
     let ev = AdaptiveFeeCranked {
@@ -4712,8 +5037,8 @@ pub fn handle_creator_tune_pair_levers(
     let pair = &mut ctx.accounts.managed_pair;
     // Reject if creator was permanently renounced OR wrong signer
     require!(
-        !anchor_lang::address_eq(&pair.creator, &Address::default())
-            && anchor_lang::address_eq(&pair.creator, ctx.accounts.creator.address()),
+        !addr_eq(&pair.creator, &Address::default())
+            && addr_eq(&pair.creator, ctx.accounts.creator.address()),
         ToroError::Unauthorized
     );
 
@@ -4741,10 +5066,10 @@ pub fn handle_creator_tune_pair_levers(
         require!(new_harvest <= MAX_CREATOR_HARVEST_BPS, ToroError::InvalidBps);
         if new_harvest > 0 {
             require!(
-                !anchor_lang::address_eq(&pair.creator_fee_asset_ata, &pair.pair_asset_ata)
-                    && !anchor_lang::address_eq(&pair.creator_fee_torosol_ata, &pair.pair_torosol_ata)
-                    && !anchor_lang::address_eq(&pair.creator_fee_asset_ata, &Address::default())
-                    && !anchor_lang::address_eq(&pair.creator_fee_torosol_ata, &Address::default()),
+                !addr_eq(&pair.creator_fee_asset_ata, &pair.pair_asset_ata)
+                    && !addr_eq(&pair.creator_fee_torosol_ata, &pair.pair_torosol_ata)
+                    && !addr_eq(&pair.creator_fee_asset_ata, &Address::default())
+                    && !addr_eq(&pair.creator_fee_torosol_ata, &Address::default()),
                 ToroError::InvalidTokenAccount
             );
         }
@@ -4789,8 +5114,8 @@ pub fn handle_renounce_pair_creator(ctx: &mut Context<RenouncePairCreator>) -> R
     let pair_key = *ctx.accounts.managed_pair.account().address();
     let pair = &mut ctx.accounts.managed_pair;
     require!(
-        !anchor_lang::address_eq(&pair.creator, &Address::default())
-            && anchor_lang::address_eq(&pair.creator, ctx.accounts.creator.address()),
+        !addr_eq(&pair.creator, &Address::default())
+            && addr_eq(&pair.creator, ctx.accounts.creator.address()),
         ToroError::Unauthorized
     );
     pair.creator = Address::default();
@@ -4879,15 +5204,15 @@ pub fn handle_swap_managed_pair(
     let torosol_is_a = ctx.accounts.managed_pair.is_torosol_a();
     let asset_decimals = ctx.accounts.managed_pair.asset_decimals;
 
-    require!(anchor_lang::address_eq(ctx.accounts.asset_mint.address(), &asset_mint_key), ToroError::InvalidMint);
-    require!(anchor_lang::address_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.whirlpool.address(), &ctx.accounts.managed_pair.whirlpool), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.pair_asset_ata.address(), &ctx.accounts.managed_pair.pair_asset_ata), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.pair_torosol_ata.address(), &ctx.accounts.managed_pair.pair_torosol_ata), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_vault_a.address(), &ctx.accounts.managed_pair.token_vault_a), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_vault_b.address(), &ctx.accounts.managed_pair.token_vault_b), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.asset_mint.address(), &asset_mint_key), ToroError::InvalidMint);
+    require!(addr_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT), ToroError::MustPairWithToroSol);
+    require!(addr_eq(ctx.accounts.whirlpool.address(), &ctx.accounts.managed_pair.whirlpool), ToroError::MustPairWithToroSol);
+    require!(addr_eq(ctx.accounts.pair_asset_ata.address(), &ctx.accounts.managed_pair.pair_asset_ata), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.pair_torosol_ata.address(), &ctx.accounts.managed_pair.pair_torosol_ata), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.token_vault_a.address(), &ctx.accounts.managed_pair.token_vault_a), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.token_vault_b.address(), &ctx.accounts.managed_pair.token_vault_b), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
     // Audit #768 CRITICAL #1: validate token_program_a/b against SPL/T22 and exact mint owners!
     if torosol_is_a {
         validate_spl_token_program(ctx.accounts.token_program_a.account(), ctx.accounts.torosol_mint.account())?;
@@ -4898,7 +5223,7 @@ pub fn handle_swap_managed_pair(
     }
 
     // Initialize PairActorRef metadata on first touch
-    if anchor_lang::address_eq(&ctx.accounts.actor_ref.actor, &Address::default()) {
+    if addr_eq(&ctx.accounts.actor_ref.actor, &Address::default()) {
         ctx.accounts.actor_ref.managed_pair = pair_key;
         ctx.accounts.actor_ref.actor = trader_key;
         ctx.accounts.actor_ref.bump = ctx.bumps.actor_ref;
@@ -4978,7 +5303,7 @@ pub fn handle_swap_managed_pair(
                 if torosol_is_a { asset_decimals } else { 9 },
             )
         };
-        let pre_pda = parse_token_account(dst_ata)?.amount;
+        let pre_pda = read_token_amount(dst_ata)?;
         token_transfer_checked_raw(
             &tok_prog,
             src_ata,
@@ -4989,7 +5314,7 @@ pub fn handle_swap_managed_pair(
             dec,
             &[],
         )?;
-        let actual_ref_fee = parse_token_account(dst_ata)?.amount.saturating_sub(pre_pda);
+        let actual_ref_fee = read_token_amount(dst_ata)?.saturating_sub(pre_pda);
         if input_is_torosol {
             ctx.accounts.managed_pair.pending_slot_ref_torosol = ctx
                 .accounts
@@ -5028,6 +5353,10 @@ pub fn handle_swap_managed_pair(
     }
 
     // 3. Measure post-CPI destination balance delta against `min_amount_out` (100% T22 transfer-fee safe!)
+    let pair_bump = ctx.accounts.managed_pair.bump;
+    let wp_config_key = ctx.accounts.managed_pair.whirlpools_config;
+    let has_fee_auth = ctx.accounts.managed_pair.has_fee_authority();
+    let av_pair = *ctx.accounts.managed_pair.account();
     let av_tok_a = *ctx.accounts.token_program_a.account();
     let av_tok_b = *ctx.accounts.token_program_b.account();
     let av_memo = *ctx.accounts.memo_program.account();
@@ -5044,8 +5373,14 @@ pub fn handle_swap_managed_pair(
     let av_ta2 = *ctx.accounts.tick_array_2.account();
     let av_oracle = *ctx.accounts.oracle.account();
 
+    let hook_n = usize::from(hook_a_len) + usize::from(hook_b_len);
+    let rem = ctx.remaining_accounts();
+    require!(rem.len() >= hook_n, ToroError::Unauthorized);
+    let hook_accounts = &rem[..hook_n];
+    let opt_wp_config = rem.get(hook_n).copied();
+
     let out_ata = if a_to_b { &av_trader_b } else { &av_trader_a };
-    let pre_out = parse_token_account(out_ata)?.amount;
+    let pre_out = read_token_amount(out_ata)?;
     let (mint_a_view, mint_b_view) = if torosol_is_a {
         (&av_toro_mint, &av_asset_mint)
     } else {
@@ -5077,26 +5412,53 @@ pub fn handle_swap_managed_pair(
         a_to_b,
         hook_a_len,
         hook_b_len,
-        ctx.remaining_accounts(),
+        hook_accounts,
         &[],
     )?;
 
-    let post_out = parse_token_account(out_ata)?.amount;
+    let post_out = read_token_amount(out_ata)?;
     let actual_out = post_out.saturating_sub(pre_out);
     require!(actual_out >= min_amount_out, ToroError::SlippageExceeded);
 
-    // Record TWAP observation
+    // 4. Record lag-integrated TWAP & compose realtime Orca `fee_rate` lever (deadzone flash-down
+    //    to `2 bp` + surge-up) WITH PR #1508 quadratic ratchet (#999)!
     let wp_after = parse_whirlpool(&av_whirlpool)?;
     let floor_sp = tick_to_sqrt_price_x64(ctx.accounts.managed_pair.last_floor_tick)
         .unwrap_or(wp_after.sqrt_price);
     let div_bps = price_delta_bps(floor_sp, wp_after.sqrt_price) as u64;
-    ctx.accounts.managed_pair.twap_ring.record(
+    let pair = &mut *ctx.accounts.managed_pair;
+    let recorded = pair.twap_ring.record(
         clock.unix_timestamp,
         clock.slot,
         wp_after.sqrt_price,
         div_bps,
         amount_in,
     );
+    let next_fee_bps = pair
+        .whirlpool_fee_lever
+        .evaluate_twap_with_step_gate(&pair.twap_ring, div_bps, recorded);
+    if has_fee_auth {
+        if let Some(cfg_view) = opt_wp_config {
+            require!(addr_eq(cfg_view.address(), &wp_config_key), ToroError::Unauthorized);
+            let orca_fee_rate = next_fee_bps
+                .saturating_mul(100)
+                .min(MAX_WHIRLPOOL_FEE_RATE);
+            if wp_after.fee_rate != orca_fee_rate {
+                let bump_slice = [pair_bump];
+                let pda_seeds = [
+                    Seed::from(MANAGED_PAIR_SEED),
+                    Seed::from(asset_mint_key.as_ref()),
+                    Seed::from(bump_slice.as_ref()),
+                ];
+                let pda_signer = [PSigner::from(&pda_seeds)];
+                whirlpool_set_fee_rate(
+                    [&cfg_view, &av_whirlpool, &av_pair],
+                    orca_fee_rate,
+                    &pda_signer,
+                )?;
+            }
+        }
+    }
 
     let ev = ManagedSwapExecuted {
         managed_pair: pair_key,
@@ -5176,15 +5538,15 @@ pub fn handle_flush_protocol_sink(
     let torosol_is_a = ctx.accounts.managed_pair.is_torosol_a();
 
     let clock = Clock::get()?;
-    require!(anchor_lang::address_eq(ctx.accounts.asset_mint.address(), &asset_mint_key), ToroError::InvalidMint);
-    require!(anchor_lang::address_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.whirlpool.address(), &ctx.accounts.managed_pair.whirlpool), ToroError::MustPairWithToroSol);
-    require!(anchor_lang::address_eq(ctx.accounts.pair_asset_ata.address(), &ctx.accounts.managed_pair.pair_asset_ata), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.pair_torosol_ata.address(), &ctx.accounts.managed_pair.pair_torosol_ata), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_vault_a.address(), &ctx.accounts.managed_pair.token_vault_a), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.token_vault_b.address(), &ctx.accounts.managed_pair.token_vault_b), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID), ToroError::Unauthorized);
-    require!(anchor_lang::address_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.asset_mint.address(), &asset_mint_key), ToroError::InvalidMint);
+    require!(addr_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT), ToroError::MustPairWithToroSol);
+    require!(addr_eq(ctx.accounts.whirlpool.address(), &ctx.accounts.managed_pair.whirlpool), ToroError::MustPairWithToroSol);
+    require!(addr_eq(ctx.accounts.pair_asset_ata.address(), &ctx.accounts.managed_pair.pair_asset_ata), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.pair_torosol_ata.address(), &ctx.accounts.managed_pair.pair_torosol_ata), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.token_vault_a.address(), &ctx.accounts.managed_pair.token_vault_a), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.token_vault_b.address(), &ctx.accounts.managed_pair.token_vault_b), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID), ToroError::Unauthorized);
+    require!(addr_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID), ToroError::Unauthorized);
 
     // Audit #768 CRITICAL #4: Anti-MEV Sandwich TWAP + Floor Guard on permissionless flush!
     let wp = parse_whirlpool(ctx.accounts.whirlpool.account())?;
@@ -5299,9 +5661,9 @@ pub fn handle_flush_protocol_sink(
         &pda_signer,
     )?;
 
-    let post_asset = parse_token_account(&av_pair_asset_ata)?.amount;
+    let post_asset = read_token_amount(&av_pair_asset_ata)?;
     require!(post_asset >= other_reserved_asset, ToroError::CustodyViolation);
-    let post_toro = parse_token_account(&av_pair_toro_ata)?.amount;
+    let post_toro = read_token_amount(&av_pair_toro_ata)?;
     let received_toro = post_toro.saturating_sub(pre_toro);
     require!(
         u128::from(received_toro) >= eff_min_toro && received_toro > 0,
@@ -5416,8 +5778,10 @@ pub struct RebalanceInventory {
     pub torosol_stake_pool_program: UncheckedAccount,
 }
 
-/// Permissionlessly balances idle PDA `pending_add_liq_asset` <-> `pending_add_liq_torosol`
-/// on `PairKind::StakePoolLst` via atomic `WithdrawSol -> sol_bridge PDA -> DepositSol`
+/// Permissionlessly balances idle PDA `pending_add_liq_asset` <-> `pending_add_liq_torosol`:
+/// - `PairKind::StakePoolLst`: atomic `WithdrawSol -> sol_bridge PDA -> DepositSol(toroSOL)`
+/// - `PairKind::WrappedAsset` (Wave A P2-6 #924): atomic TWAP+floor-guarded core Whirlpool `swap_v2`
+///   via 10-account `remaining_accounts` tail (`[vault_a, vault_b, ta0, ta1, ta2, oracle, tok_a, tok_b, memo, orca]`)
 /// (ZERO EOA custody, strict pre/post floor-value conservation, fee-surplus-only keeper bounty!).
 pub fn handle_rebalance_inventory(
     ctx: &mut Context<RebalanceInventory>,
@@ -5429,65 +5793,32 @@ pub fn handle_rebalance_inventory(
     let pair_bump = ctx.accounts.managed_pair.bump;
     let bridge_bump = ctx.accounts.managed_pair.sol_bridge_bump;
     let torosol_is_a = ctx.accounts.managed_pair.is_torosol_a();
+    let pair_kind = PairKind::from_u8(ctx.accounts.managed_pair.pair_kind)?;
 
     require!(
-        ctx.accounts.managed_pair.pair_kind == PairKind::StakePoolLst as u8,
-        ToroError::InvalidStakePoolProgram
-    );
-    require!(
-        anchor_lang::address_eq(ctx.accounts.asset_stake_pool.address(), &ctx.accounts.managed_pair.backing_account)
-            && anchor_lang::address_eq(ctx.accounts.asset_stake_pool_program.address(), &ctx.accounts.managed_pair.backing_program),
-        ToroError::InvalidStakePoolProgram
-    );
-    require!(
-        is_pinned_stake_pool_program(ctx.accounts.torosol_stake_pool_program.address())
-            && anchor_lang::address_eq(ctx.accounts.torosol_stake_pool.address(), &TOROSOL_STAKE_POOL)
-            && anchor_lang::address_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT)
-            && anchor_lang::address_eq(ctx.accounts.asset_mint.address(), &asset_mint_key)
+        addr_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT)
+            && addr_eq(ctx.accounts.asset_mint.address(), &asset_mint_key)
             && ctx.accounts.asset_mint.account().owned_by(&TOKEN_2022_PROGRAM_ID)
             && ctx.accounts.torosol_mint.account().owned_by(&TOKEN_2022_PROGRAM_ID)
-            && anchor_lang::address_eq(ctx.accounts.whirlpool.address(), &ctx.accounts.managed_pair.whirlpool)
-            && anchor_lang::address_eq(ctx.accounts.position.address(), &ctx.accounts.managed_pair.position)
-            && anchor_lang::address_eq(ctx.accounts.pair_asset_ata.address(), &ctx.accounts.managed_pair.pair_asset_ata)
-            && anchor_lang::address_eq(ctx.accounts.pair_torosol_ata.address(), &ctx.accounts.managed_pair.pair_torosol_ata)
-            && anchor_lang::address_eq(ctx.accounts.stake_program.address(), &STAKE_PROGRAM_ID)
-            && anchor_lang::address_eq(ctx.accounts.token_2022_program.address(), &TOKEN_2022_PROGRAM_ID)
-            && anchor_lang::address_eq(ctx.accounts.clock_sysvar.address(), &SYSVAR_CLOCK_ID)
-            && anchor_lang::address_eq(ctx.accounts.stake_history_sysvar.address(), &SYSVAR_STAKE_HISTORY_ID),
+            && addr_eq(ctx.accounts.whirlpool.address(), &ctx.accounts.managed_pair.whirlpool)
+            && addr_eq(ctx.accounts.position.address(), &ctx.accounts.managed_pair.position)
+            && addr_eq(ctx.accounts.pair_asset_ata.address(), &ctx.accounts.managed_pair.pair_asset_ata)
+            && addr_eq(ctx.accounts.pair_torosol_ata.address(), &ctx.accounts.managed_pair.pair_torosol_ata)
+            && addr_eq(ctx.accounts.token_2022_program.address(), &TOKEN_2022_PROGRAM_ID),
         ToroError::Unauthorized
     );
     require!(
-        !anchor_lang::address_eq(
+        !addr_eq(
             ctx.accounts.caller_bounty_torosol_ata.address(),
             ctx.accounts.pair_torosol_ata.address()
         ),
         ToroError::Unauthorized
     );
 
-    // Re-derive sol_bridge PDA on-chain to prevent any EOA interception of intermediate SOL!
-    let (expected_bridge, expected_bridge_bump) = Address::find_program_address(
-        &[SOL_BRIDGE_SEED, pair_key.as_ref()],
-        &crate::ID,
-    );
-    require!(
-        anchor_lang::address_eq(ctx.accounts.sol_bridge.address(), &expected_bridge)
-            && expected_bridge_bump == bridge_bump,
-        ToroError::Unauthorized
-    );
-
-    // Validate StakePool headers & withdraw authorities
-    let asset_nav = parse_stake_pool_nav(ctx.accounts.asset_stake_pool.account())?;
-    let toro_nav = parse_stake_pool_nav(ctx.accounts.torosol_stake_pool.account())?;
-    require!(
-        anchor_lang::address_eq(&asset_nav.pool_mint, &asset_mint_key)
-            && anchor_lang::address_eq(&toro_nav.pool_mint, &TOROSOL_MINT),
-        ToroError::MustPairWithToroSol
-    );
-
     let wp = parse_whirlpool(ctx.accounts.whirlpool.account())?;
     let pos = parse_position(ctx.accounts.position.account())?;
 
-    // Anti-flash-loan TWAP guard
+    // Anti-flash-loan TWAP guard (applies to BOTH StakePoolLst & WrappedAsset!)
     let _safe_tick = verify_spot_vs_twap_guard(
         &ctx.accounts.managed_pair.twap_ring,
         ctx.accounts.managed_pair.whirlpool_fee_lever.twap_window_secs,
@@ -5500,7 +5831,6 @@ pub fn handle_rebalance_inventory(
     let reserved_toro = ctx.accounts.managed_pair.reserved_torosol_balance();
     let pre_asset = parse_token_account(ctx.accounts.pair_asset_ata.account())?.amount;
     let pre_toro = parse_token_account(ctx.accounts.pair_torosol_ata.account())?.amount;
-    let pre_sol = ctx.accounts.sol_bridge.account().lamports();
 
     let avail_asset = ctx
         .accounts
@@ -5513,42 +5843,6 @@ pub fn handle_rebalance_inventory(
         .pending_add_liq_torosol
         .min(pre_toro.saturating_sub(reserved_toro));
 
-    // Audit #768 MEDIUM #6: Enforce `inventory_imbalance_bps` before triggering rebalance & bounty!
-    let (f_num, f_den) = compute_stake_pool_floor_ratio(
-        asset_nav.total_lamports,
-        asset_nav.pool_token_supply,
-        toro_nav.total_lamports,
-        toro_nav.pool_token_supply,
-        torosol_is_a,
-    )?;
-    let floor_sp = ratio_to_sqrt_price_x64(f_num, f_den)?;
-    let asset_val_in_toro =
-        compute_pda_floor_value_in_torosol(avail_asset, 0, floor_sp, torosol_is_a)?;
-    let total_val = asset_val_in_toro.saturating_add(u128::from(avail_torosol));
-    require!(total_val > 0, ToroError::ZeroOutput);
-    let imbalance_bps = asset_val_in_toro
-        .abs_diff(u128::from(avail_torosol))
-        .saturating_mul(BPS_DENOM)
-        / total_val;
-    require!(
-        imbalance_bps >= u128::from(ctx.accounts.managed_pair.inventory_imbalance_bps),
-        ToroError::InvalidBps
-    );
-
-    let convert_asset = compute_lst_balancing_convert_amount(
-        wp.sqrt_price,
-        pos.tick_lower_index,
-        pos.tick_upper_index,
-        avail_asset,
-        avail_torosol,
-        torosol_is_a,
-    )?;
-    require!(convert_asset > 0, ToroError::ZeroOutput);
-    require!(
-        pre_asset >= reserved_asset.saturating_add(convert_asset),
-        ToroError::CustodyViolation
-    );
-
     let pair_bump_slice = [pair_bump];
     let pda_seeds = [
         Seed::from(MANAGED_PAIR_SEED),
@@ -5557,57 +5851,300 @@ pub fn handle_rebalance_inventory(
     ];
     let pda_signer = [PSigner::from(&pda_seeds)];
 
-    let bridge_bump_slice = [bridge_bump];
-    let bridge_seeds = [
-        Seed::from(SOL_BRIDGE_SEED),
-        Seed::from(pair_key.as_ref()),
-        Seed::from(bridge_bump_slice.as_ref()),
-    ];
-    let bridge_signer = [PSigner::from(&bridge_seeds)];
+    let direction: u8;
+    match pair_kind {
+        PairKind::StakePoolLst => {
+            direction = 0;
+            require!(
+                addr_eq(ctx.accounts.asset_stake_pool.address(), &ctx.accounts.managed_pair.backing_account)
+                    && addr_eq(ctx.accounts.asset_stake_pool_program.address(), &ctx.accounts.managed_pair.backing_program)
+                    && is_pinned_stake_pool_program(ctx.accounts.torosol_stake_pool_program.address())
+                    && addr_eq(ctx.accounts.torosol_stake_pool.address(), &TOROSOL_STAKE_POOL)
+                    && addr_eq(ctx.accounts.stake_program.address(), &STAKE_PROGRAM_ID)
+                    && addr_eq(ctx.accounts.clock_sysvar.address(), &SYSVAR_CLOCK_ID)
+                    && addr_eq(ctx.accounts.stake_history_sysvar.address(), &SYSVAR_STAKE_HISTORY_ID),
+                ToroError::InvalidStakePoolProgram
+            );
+            // Re-derive sol_bridge PDA on-chain to prevent any EOA interception of intermediate SOL!
+            let (expected_bridge, expected_bridge_bump) = Address::find_program_address(
+                &[SOL_BRIDGE_SEED, pair_key.as_ref()],
+                &crate::ID,
+            );
+            require!(
+                addr_eq(ctx.accounts.sol_bridge.address(), &expected_bridge)
+                    && expected_bridge_bump == bridge_bump,
+                ToroError::Unauthorized
+            );
+            let asset_nav = parse_stake_pool_nav(ctx.accounts.asset_stake_pool.account())?;
+            let toro_nav = parse_stake_pool_nav(ctx.accounts.torosol_stake_pool.account())?;
+            require!(
+                addr_eq(&asset_nav.pool_mint, &asset_mint_key)
+                    && addr_eq(&toro_nav.pool_mint, &TOROSOL_MINT),
+                ToroError::MustPairWithToroSol
+            );
 
-    // 1. Atomic WithdrawSol(asset_stake_pool) -> sol_bridge PDA (0 EOA custody!)
-    stake_pool_withdraw_sol_raw(
-        ctx.accounts.asset_stake_pool_program.address(),
-        [
-            ctx.accounts.asset_stake_pool.account(),
-            ctx.accounts.asset_withdraw_authority.account(),
-            ctx.accounts.managed_pair.account(),
-            ctx.accounts.pair_asset_ata.account(),
-            ctx.accounts.asset_reserve_stake.account(),
-            ctx.accounts.sol_bridge.account(),
-            ctx.accounts.asset_manager_fee_account.account(),
-            ctx.accounts.asset_mint.account(),
-            ctx.accounts.clock_sysvar.account(),
-            ctx.accounts.stake_history_sysvar.account(),
-            ctx.accounts.stake_program.account(),
-            ctx.accounts.token_2022_program.account(),
-        ],
-        convert_asset,
-        &pda_signer,
-    )?;
+            // Enforce `inventory_imbalance_bps` before triggering rebalance & bounty!
+            let (f_num, f_den) = compute_stake_pool_floor_ratio(
+                asset_nav.total_lamports,
+                asset_nav.pool_token_supply,
+                toro_nav.total_lamports,
+                toro_nav.pool_token_supply,
+                torosol_is_a,
+            )?;
+            let floor_sp = ratio_to_sqrt_price_x64(f_num, f_den)?;
+            let asset_val_in_toro =
+                compute_pda_floor_value_in_torosol(avail_asset, 0, floor_sp, torosol_is_a)?;
+            let total_val = asset_val_in_toro.saturating_add(u128::from(avail_torosol));
+            require!(total_val > 0, ToroError::ZeroOutput);
+            let imbalance_bps = asset_val_in_toro
+                .abs_diff(u128::from(avail_torosol))
+                .saturating_mul(BPS_DENOM)
+                / total_val;
+            require!(
+                imbalance_bps >= u128::from(ctx.accounts.managed_pair.inventory_imbalance_bps),
+                ToroError::InvalidBps
+            );
 
-    let post_sol = ctx.accounts.sol_bridge.account().lamports();
-    let sol_received = post_sol.saturating_sub(pre_sol);
-    require!(sol_received > 0, ToroError::ZeroOutput);
+            let convert_asset = compute_lst_balancing_convert_amount(
+                wp.sqrt_price,
+                pos.tick_lower_index,
+                pos.tick_upper_index,
+                avail_asset,
+                avail_torosol,
+                torosol_is_a,
+            )?;
+            require!(convert_asset > 0, ToroError::ZeroOutput);
+            require!(
+                pre_asset >= reserved_asset.saturating_add(convert_asset),
+                ToroError::CustodyViolation
+            );
 
-    // 2. Atomic DepositSol(toroSOL_stake_pool) from sol_bridge PDA -> pair_torosol_ata!
-    stake_pool_deposit_sol_raw(
-        ctx.accounts.torosol_stake_pool_program.address(),
-        [
-            ctx.accounts.torosol_stake_pool.account(),
-            ctx.accounts.torosol_withdraw_authority.account(),
-            ctx.accounts.torosol_reserve_stake.account(),
-            ctx.accounts.sol_bridge.account(),
-            ctx.accounts.pair_torosol_ata.account(),
-            ctx.accounts.torosol_manager_fee_account.account(),
-            ctx.accounts.pair_torosol_ata.account(),
-            ctx.accounts.torosol_mint.account(),
-            ctx.accounts.system_program.account(),
-            ctx.accounts.token_2022_program.account(),
-        ],
-        sol_received,
-        &bridge_signer,
-    )?;
+            let pre_sol = ctx.accounts.sol_bridge.account().lamports();
+            let bridge_bump_slice = [bridge_bump];
+            let bridge_seeds = [
+                Seed::from(SOL_BRIDGE_SEED),
+                Seed::from(pair_key.as_ref()),
+                Seed::from(bridge_bump_slice.as_ref()),
+            ];
+            let bridge_signer = [PSigner::from(&bridge_seeds)];
+
+            // 1. Atomic WithdrawSol(asset_stake_pool) -> sol_bridge PDA (0 EOA custody!)
+            stake_pool_withdraw_sol_raw(
+                ctx.accounts.asset_stake_pool_program.address(),
+                [
+                    ctx.accounts.asset_stake_pool.account(),
+                    ctx.accounts.asset_withdraw_authority.account(),
+                    ctx.accounts.managed_pair.account(),
+                    ctx.accounts.pair_asset_ata.account(),
+                    ctx.accounts.asset_reserve_stake.account(),
+                    ctx.accounts.sol_bridge.account(),
+                    ctx.accounts.asset_manager_fee_account.account(),
+                    ctx.accounts.asset_mint.account(),
+                    ctx.accounts.clock_sysvar.account(),
+                    ctx.accounts.stake_history_sysvar.account(),
+                    ctx.accounts.stake_program.account(),
+                    ctx.accounts.token_2022_program.account(),
+                ],
+                convert_asset,
+                &pda_signer,
+            )?;
+
+            let post_sol = ctx.accounts.sol_bridge.account().lamports();
+            let sol_received = post_sol.saturating_sub(pre_sol);
+            require!(sol_received > 0, ToroError::ZeroOutput);
+
+            // 2. Atomic DepositSol(toroSOL_stake_pool) from sol_bridge PDA -> pair_torosol_ata!
+            stake_pool_deposit_sol_raw(
+                ctx.accounts.torosol_stake_pool_program.address(),
+                [
+                    ctx.accounts.torosol_stake_pool.account(),
+                    ctx.accounts.torosol_withdraw_authority.account(),
+                    ctx.accounts.torosol_reserve_stake.account(),
+                    ctx.accounts.sol_bridge.account(),
+                    ctx.accounts.pair_torosol_ata.account(),
+                    ctx.accounts.torosol_manager_fee_account.account(),
+                    ctx.accounts.pair_torosol_ata.account(),
+                    ctx.accounts.torosol_mint.account(),
+                    ctx.accounts.system_program.account(),
+                    ctx.accounts.token_2022_program.account(),
+                ],
+                sol_received,
+                &bridge_signer,
+            )?;
+        }
+        PairKind::WrappedAsset => {
+            // Wave A P2-6 (#924): Full WrappedAsset inventory rebalance via core Whirlpool `swap_v2`
+            // with strict TWAP + floor-value conservation guard!
+            direction = 1;
+            require!(
+                addr_eq(ctx.accounts.asset_stake_pool.address(), &ctx.accounts.managed_pair.backing_account)
+                    && ctx.accounts.whirlpool.account().is_writable(),
+                ToroError::Unauthorized
+            );
+            let _ = parse_verified_wrap_vault(ctx.accounts.asset_stake_pool.account(), &asset_mint_key)?;
+
+            // Audit #972/#969: Fail closed on cold/stale TWAP (< 3 distinct-slot time-spaced obs) —
+            // NEVER fall back to manipulable spot price!
+            require!(
+                ctx.accounts.managed_pair.twap_ring.count >= 3,
+                ToroError::SpotTwapDeviationExceeded
+            );
+            let ref_sp = ctx
+                .accounts
+                .managed_pair
+                .twap_ring
+                .twap_price_x64(ctx.accounts.managed_pair.whirlpool_fee_lever.twap_window_secs)
+                .ok_or(ToroError::SpotTwapDeviationExceeded)?;
+            let asset_val_in_toro =
+                compute_pda_floor_value_in_torosol(avail_asset, 0, ref_sp, torosol_is_a)?;
+            let total_val = asset_val_in_toro.saturating_add(u128::from(avail_torosol));
+            require!(total_val > 0, ToroError::ZeroOutput);
+            let imbalance_bps = asset_val_in_toro
+                .abs_diff(u128::from(avail_torosol))
+                .saturating_mul(BPS_DENOM)
+                / total_val;
+            require!(
+                imbalance_bps >= u128::from(ctx.accounts.managed_pair.inventory_imbalance_bps),
+                ToroError::InvalidBps
+            );
+
+            // Audit #972/#969: Cap single-crank swap strictly <= 10% of active in-range pool depth
+            // (`±1000` ticks around spot) to mathematically kill single-tx sandwiching!
+            let depth_tl = wp.tick_current_index.saturating_sub(1_000).max(MIN_TICK_INDEX);
+            let depth_tu = wp.tick_current_index.saturating_add(1_000).min(MAX_TICK_INDEX);
+            let (depth_a, depth_b) = compute_amounts_for_liquidity(
+                wp.sqrt_price,
+                depth_tl,
+                depth_tu,
+                wp.liquidity,
+                false,
+            )?;
+            let active_asset_depth = if torosol_is_a { depth_b } else { depth_a };
+            let max_convert_asset = active_asset_depth / 10;
+            let convert_asset = compute_lst_balancing_convert_amount(
+                wp.sqrt_price,
+                pos.tick_lower_index,
+                pos.tick_upper_index,
+                avail_asset,
+                avail_torosol,
+                torosol_is_a,
+            )?
+            .min(max_convert_asset);
+            require!(convert_asset > 0, ToroError::ZeroOutput);
+            require!(
+                pre_asset >= reserved_asset.saturating_add(convert_asset),
+                ToroError::CustodyViolation
+            );
+
+            let (_, _, asset_t22_bps, _) =
+                parse_mint_supply_and_fee(ctx.accounts.asset_mint.account(), clock.epoch)?;
+            let (_, _, toro_t22_bps, _) =
+                parse_mint_supply_and_fee(ctx.accounts.torosol_mint.account(), clock.epoch)?;
+            let expected_toro =
+                compute_pda_floor_value_in_torosol(convert_asset, 0, ref_sp, torosol_is_a)?;
+            let allowance_bps = u128::from(wp.fee_rate / 100)
+                .saturating_add(u128::from(asset_t22_bps))
+                .saturating_add(u128::from(toro_t22_bps))
+                .saturating_add(150)
+                .min(1_000);
+            let min_guard_toro = expected_toro
+                .saturating_mul(BPS_DENOM.saturating_sub(allowance_bps))
+                / BPS_DENOM;
+            let eff_min_toro = core::cmp::max(u128::from(min_torosol_out), min_guard_toro);
+            let eff_min_toro_u64 = u64::try_from(eff_min_toro).unwrap_or(u64::MAX);
+
+            let vault_a_key = ctx.accounts.managed_pair.token_vault_a;
+            let vault_b_key = ctx.accounts.managed_pair.token_vault_b;
+            let av_pair = *ctx.accounts.managed_pair.account();
+            let av_wp = *ctx.accounts.whirlpool.account();
+            let av_asset_mint = *ctx.accounts.asset_mint.account();
+            let av_toro_mint = *ctx.accounts.torosol_mint.account();
+            let av_pair_asset_ata = *ctx.accounts.pair_asset_ata.account();
+            let av_pair_toro_ata = *ctx.accounts.pair_torosol_ata.account();
+
+            let (mint_a_view, mint_b_view, owner_a_view, owner_b_view) = if torosol_is_a {
+                (&av_toro_mint, &av_asset_mint, &av_pair_toro_ata, &av_pair_asset_ata)
+            } else {
+                (&av_asset_mint, &av_toro_mint, &av_pair_asset_ata, &av_pair_toro_ata)
+            };
+
+            let rem = ctx.remaining_accounts();
+            require!(rem.len() >= 10, ToroError::Unauthorized);
+            let av_vault_a = &rem[0];
+            let av_vault_b = &rem[1];
+            let av_ta0 = &rem[2];
+            let av_ta1 = &rem[3];
+            let av_ta2 = &rem[4];
+            let av_oracle = &rem[5];
+            let av_tok_a = &rem[6];
+            let av_tok_b = &rem[7];
+            let av_memo = &rem[8];
+            let av_orca = &rem[9];
+            require!(
+                addr_eq(av_vault_a.address(), &vault_a_key)
+                    && addr_eq(av_vault_b.address(), &vault_b_key)
+                    && addr_eq(av_memo.address(), &MEMO_PROGRAM_ID)
+                    && addr_eq(av_orca.address(), &ORCA_WHIRLPOOL_PROGRAM_ID),
+                ToroError::Unauthorized
+            );
+            validate_spl_token_program(av_tok_a, mint_a_view)?;
+            validate_spl_token_program(av_tok_b, mint_b_view)?;
+
+            let a_to_b = !torosol_is_a;
+            let sqrt_limit = if a_to_b {
+                MIN_SQRT_PRICE_X64
+            } else {
+                MAX_SQRT_PRICE_X64
+            };
+            whirlpool_swap_v2(
+                [
+                    av_tok_a,
+                    av_tok_b,
+                    av_memo,
+                    &av_pair,
+                    &av_wp,
+                    mint_a_view,
+                    mint_b_view,
+                    owner_a_view,
+                    av_vault_a,
+                    owner_b_view,
+                    av_vault_b,
+                    av_ta0,
+                    av_ta1,
+                    av_ta2,
+                    av_oracle,
+                ],
+                convert_asset,
+                eff_min_toro_u64,
+                sqrt_limit,
+                true,
+                a_to_b,
+                0,
+                0,
+                &rem[10..],
+                &pda_signer,
+            )?;
+
+            let post_asset_chk = read_token_amount(&av_pair_asset_ata)?;
+            let post_toro_chk = read_token_amount(&av_pair_toro_ata)?;
+            let toro_delta = post_toro_chk.saturating_sub(pre_toro);
+            require!(
+                u128::from(toro_delta) >= eff_min_toro && toro_delta > 0,
+                ToroError::SlippageExceeded
+            );
+            let tol_asset = bps_mul_floor(convert_asset, allowance_bps as u16)?.saturating_add(16);
+            verify_pda_floor_value_conservation(
+                pre_asset,
+                pre_toro,
+                post_asset_chk,
+                post_toro_chk,
+                ref_sp,
+                torosol_is_a,
+                tol_asset,
+                16,
+            )?;
+        }
+    }
 
     let post_asset = parse_token_account(ctx.accounts.pair_asset_ata.account())?.amount;
     let post_toro = parse_token_account(ctx.accounts.pair_torosol_ata.account())?.amount;
@@ -5624,7 +6161,7 @@ pub fn handle_rebalance_inventory(
     );
     if bounty_paid > 0 {
         let caller_acc = parse_token_account(ctx.accounts.caller_bounty_torosol_ata.account())?;
-        require!(anchor_lang::address_eq(&caller_acc.mint, &TOROSOL_MINT), ToroError::MustPairWithToroSol);
+        require!(addr_eq(&caller_acc.mint, &TOROSOL_MINT), ToroError::MustPairWithToroSol);
         token_transfer_checked_raw(
             &TOKEN_2022_PROGRAM_ID,
             ctx.accounts.pair_torosol_ata.account(),
@@ -5660,7 +6197,7 @@ pub fn handle_rebalance_inventory(
         asset_converted: actual_asset_spent,
         torosol_received: toro_received,
         keeper_bounty_paid: bounty_paid,
-        direction: 0,
+        direction,
     };
     crate::cpi::emit_both(
         ctx.accounts.event_authority.account(),
@@ -5754,7 +6291,7 @@ pub fn is_verified_protocol_member(
     member_account: &AccountView,
     counterparty_mint: &Address,
 ) -> bool {
-    if anchor_lang::address_eq(counterparty_mint, &TOROSOL_MINT) {
+    if addr_eq(counterparty_mint, &TOROSOL_MINT) {
         return true;
     }
     if !member_account.owned_by(&crate::ID) {
@@ -5771,17 +6308,17 @@ pub fn is_verified_protocol_member(
         && data.len() == 8 + core::mem::size_of::<crate::state::LaunchedLst>()
     {
         let lst: &crate::state::LaunchedLst = bytemuck::from_bytes(&data[8..]);
-        return anchor_lang::address_eq(&lst.mint, counterparty_mint);
+        return addr_eq(&lst.mint, counterparty_mint);
     }
     if disc == crate::wrap::WrapVault::DISCRIMINATOR
         && data.len() == 8 + core::mem::size_of::<crate::wrap::WrapVault>()
     {
         let vault: &crate::wrap::WrapVault = bytemuck::from_bytes(&data[8..]);
-        return anchor_lang::address_eq(&vault.wrapped_mint, counterparty_mint);
+        return addr_eq(&vault.wrapped_mint, counterparty_mint);
     }
     if disc == ManagedPair::DISCRIMINATOR && data.len() == 8 + core::mem::size_of::<ManagedPair>() {
         let pair: &ManagedPair = bytemuck::from_bytes(&data[8..]);
-        return anchor_lang::address_eq(&pair.asset_mint, counterparty_mint);
+        return addr_eq(&pair.asset_mint, counterparty_mint);
     }
     false
 }
@@ -5789,7 +6326,7 @@ pub fn is_verified_protocol_member(
 /// Checks if an Orca `WhirlpoolsConfig` account belongs to Stacc's `$263K+` `12Nqk2jy` `proto25` empire.
 #[inline(never)]
 pub fn is_empire_12nq_whirlpools_config(config_account: &AccountView) -> bool {
-    if anchor_lang::address_eq(config_account.address(), &EMPIRE_DEFAULT_ORCA_CONFIG) {
+    if addr_eq(config_account.address(), &EMPIRE_DEFAULT_ORCA_CONFIG) {
         return true;
     }
     if !config_account.owned_by(&ORCA_WHIRLPOOL_PROGRAM_ID) {
@@ -5802,7 +6339,7 @@ pub fn is_empire_12nq_whirlpools_config(config_account: &AccountView) -> bool {
         return false;
     }
     let fee_auth = read_addr(&d, 8);
-    anchor_lang::address_eq(&fee_auth, &EMPIRE_CONFIG_AUTHORITY_12NQ)
+    addr_eq(&fee_auth, &EMPIRE_CONFIG_AUTHORITY_12NQ)
 }
 
 /// Classifies a target `handle_graph` Whirlpool into Board #761/#763's strict 3-tier hierarchy:
@@ -5819,7 +6356,7 @@ pub fn classify_graph_edge_tier(
     max_oracle_age_secs: i64,
 ) -> Result<u8> {
     require!(
-        anchor_lang::address_eq(target_whirlpools_config.address(), &target_wp.whirlpools_config),
+        addr_eq(target_whirlpools_config.address(), &target_wp.whirlpools_config),
         ToroError::InvalidPool
     );
     // Tier 0: Ecosystem member strictly preferred!
@@ -5831,7 +6368,7 @@ pub fn classify_graph_edge_tier(
         return Ok(EDGE_TIER_EMPIRE_263K);
     }
     // Tier 2: Permissionless Pyth PriceUpdateV2 on canonical Orca mainnet config!
-    if anchor_lang::address_eq(&target_wp.whirlpools_config, &ORCA_MAINNET_WHIRLPOOLS_CONFIG) {
+    if addr_eq(&target_wp.whirlpools_config, &ORCA_MAINNET_WHIRLPOOLS_CONFIG) {
         let _pyth = parse_and_verify_pyth_price_update_v2(
             pyth_price_update,
             now_ts,
@@ -5956,28 +6493,28 @@ pub fn handle_handle_graph(
     let pair_position_key = ctx.accounts.managed_pair.position;
 
     require!(
-        anchor_lang::address_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID)
-            && anchor_lang::address_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID)
-            && anchor_lang::address_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT)
-            && anchor_lang::address_eq(ctx.accounts.pair_torosol_ata.address(), &ctx.accounts.managed_pair.pair_torosol_ata),
+        addr_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID)
+            && addr_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID)
+            && addr_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT)
+            && addr_eq(ctx.accounts.pair_torosol_ata.address(), &ctx.accounts.managed_pair.pair_torosol_ata),
         ToroError::Unauthorized
     );
     require!(
-        !anchor_lang::address_eq(
+        !addr_eq(
             ctx.accounts.caller_bounty_torosol_ata.address(),
             ctx.accounts.pair_torosol_ata.address()
-        ) && !anchor_lang::address_eq(ctx.accounts.pda_ata_a.address(), ctx.accounts.pda_ata_b.address())
-            && !anchor_lang::address_eq(ctx.accounts.target_vault_a.address(), ctx.accounts.target_vault_b.address()),
+        ) && !addr_eq(ctx.accounts.pda_ata_a.address(), ctx.accounts.pda_ata_b.address())
+            && !addr_eq(ctx.accounts.target_vault_a.address(), ctx.accounts.target_vault_b.address()),
         ToroError::DuplicateAccount
     );
 
     // 1. Parse & verify target Whirlpool + token programs + strict 0-custody PDA ownership!
     let target_wp = parse_whirlpool(ctx.accounts.target_whirlpool.account())?;
     require!(
-        anchor_lang::address_eq(ctx.accounts.target_mint_a.address(), &target_wp.token_mint_a)
-            && anchor_lang::address_eq(ctx.accounts.target_mint_b.address(), &target_wp.token_mint_b)
-            && anchor_lang::address_eq(ctx.accounts.target_vault_a.address(), &target_wp.token_vault_a)
-            && anchor_lang::address_eq(ctx.accounts.target_vault_b.address(), &target_wp.token_vault_b),
+        addr_eq(ctx.accounts.target_mint_a.address(), &target_wp.token_mint_a)
+            && addr_eq(ctx.accounts.target_mint_b.address(), &target_wp.token_mint_b)
+            && addr_eq(ctx.accounts.target_vault_a.address(), &target_wp.token_vault_a)
+            && addr_eq(ctx.accounts.target_vault_b.address(), &target_wp.token_vault_b),
         ToroError::InvalidPool
     );
     // Audit #768 CRITICAL #1: strictly validate token_program_a/b against SPL/T22 AND mint owners!
@@ -5993,26 +6530,26 @@ pub fn handle_handle_graph(
     // Pin canonical pair ATAs whenever side A/B is `asset_mint` or `TOROSOL_MINT` so reserved accounting can NEVER be bypassed!
     let pair_asset_ata_key = ctx.accounts.managed_pair.pair_asset_ata;
     let pair_toro_ata_key = ctx.accounts.managed_pair.pair_torosol_ata;
-    if anchor_lang::address_eq(&target_wp.token_mint_a, &asset_mint_key) {
-        require!(anchor_lang::address_eq(ctx.accounts.pda_ata_a.address(), &pair_asset_ata_key), ToroError::Unauthorized);
-    } else if anchor_lang::address_eq(&target_wp.token_mint_a, &TOROSOL_MINT) {
-        require!(anchor_lang::address_eq(ctx.accounts.pda_ata_a.address(), &pair_toro_ata_key), ToroError::Unauthorized);
+    if addr_eq(&target_wp.token_mint_a, &asset_mint_key) {
+        require!(addr_eq(ctx.accounts.pda_ata_a.address(), &pair_asset_ata_key), ToroError::Unauthorized);
+    } else if addr_eq(&target_wp.token_mint_a, &TOROSOL_MINT) {
+        require!(addr_eq(ctx.accounts.pda_ata_a.address(), &pair_toro_ata_key), ToroError::Unauthorized);
     }
-    if anchor_lang::address_eq(&target_wp.token_mint_b, &asset_mint_key) {
-        require!(anchor_lang::address_eq(ctx.accounts.pda_ata_b.address(), &pair_asset_ata_key), ToroError::Unauthorized);
-    } else if anchor_lang::address_eq(&target_wp.token_mint_b, &TOROSOL_MINT) {
-        require!(anchor_lang::address_eq(ctx.accounts.pda_ata_b.address(), &pair_toro_ata_key), ToroError::Unauthorized);
+    if addr_eq(&target_wp.token_mint_b, &asset_mint_key) {
+        require!(addr_eq(ctx.accounts.pda_ata_b.address(), &pair_asset_ata_key), ToroError::Unauthorized);
+    } else if addr_eq(&target_wp.token_mint_b, &TOROSOL_MINT) {
+        require!(addr_eq(ctx.accounts.pda_ata_b.address(), &pair_toro_ata_key), ToroError::Unauthorized);
     }
 
     // Target Whirlpool MUST involve EITHER `pair.asset_mint` OR `TOROSOL_MINT`!
-    let a_is_ours = anchor_lang::address_eq(&target_wp.token_mint_a, &asset_mint_key)
-        || anchor_lang::address_eq(&target_wp.token_mint_a, &TOROSOL_MINT);
-    let b_is_ours = anchor_lang::address_eq(&target_wp.token_mint_b, &asset_mint_key)
-        || anchor_lang::address_eq(&target_wp.token_mint_b, &TOROSOL_MINT);
+    let a_is_ours = addr_eq(&target_wp.token_mint_a, &asset_mint_key)
+        || addr_eq(&target_wp.token_mint_a, &TOROSOL_MINT);
+    let b_is_ours = addr_eq(&target_wp.token_mint_b, &asset_mint_key)
+        || addr_eq(&target_wp.token_mint_b, &TOROSOL_MINT);
     require!(a_is_ours || b_is_ours, ToroError::MustPairWithToroSol);
 
-    let counterparty_mint = if anchor_lang::address_eq(&target_wp.token_mint_a, &TOROSOL_MINT)
-        || anchor_lang::address_eq(&target_wp.token_mint_a, &asset_mint_key)
+    let counterparty_mint = if addr_eq(&target_wp.token_mint_a, &TOROSOL_MINT)
+        || addr_eq(&target_wp.token_mint_a, &asset_mint_key)
     {
         target_wp.token_mint_b
     } else {
@@ -6022,7 +6559,7 @@ pub fn handle_handle_graph(
     // Strict 0-custody verification on target Position NFT + both PDA ATAs!
     let target_pos = parse_position(ctx.accounts.target_position.account())?;
     require!(
-        anchor_lang::address_eq(&target_pos.whirlpool, ctx.accounts.target_whirlpool.address()),
+        addr_eq(&target_pos.whirlpool, ctx.accounts.target_whirlpool.address()),
         ToroError::InvalidPosition
     );
     let target_pos_ata = parse_token_account(ctx.accounts.target_position_token_account.account())?;
@@ -6035,7 +6572,7 @@ pub fn handle_handle_graph(
     verify_zero_custody_token_account(&pda_ata_b_parsed, &pair_key, &target_wp.token_mint_b)?;
 
     // 2. Anti-Flash-Loan TWAP Guard (Board #730/#760)!
-    if anchor_lang::address_eq(ctx.accounts.target_whirlpool.address(), &pair_whirlpool_key) {
+    if addr_eq(ctx.accounts.target_whirlpool.address(), &pair_whirlpool_key) {
         let _safe_tick = verify_spot_vs_twap_guard(
             &ctx.accounts.managed_pair.twap_ring,
             ctx.accounts.managed_pair.whirlpool_fee_lever.twap_window_secs,
@@ -6046,7 +6583,7 @@ pub fn handle_handle_graph(
     }
 
     // 3. Classify 3-Tier Edge Priority (Tier 0 Member -> Tier 1 $263K 12Nqk2jy -> Tier 2 Pyth!)
-    let edge_tier = if anchor_lang::address_eq(ctx.accounts.target_whirlpool.address(), &pair_whirlpool_key) {
+    let edge_tier = if addr_eq(ctx.accounts.target_whirlpool.address(), &pair_whirlpool_key) {
         EDGE_TIER_MEMBER
     } else {
         classify_graph_edge_tier(
@@ -6060,12 +6597,28 @@ pub fn handle_handle_graph(
         )?
     };
 
-    // 4. Strict 50/50 Width-vs-Depth Decision strictly from accumulated LP surplus (NEVER LP principal!)
+    // 4. Strict 50/50 Width-vs-Depth Decision normalized into canonical `toroSOL` atoms!
+    //    (Wave A P2-4 #924: eliminates 6-dec vs 9-dec 1000x skew across toroUSDC / wBTC / toroSOL!)
+    let torosol_is_a = ctx.accounts.managed_pair.is_torosol_a();
+    let pair_ref_sp = ctx
+        .accounts
+        .managed_pair
+        .twap_ring
+        .reference_price_x64(ctx.accounts.managed_pair.whirlpool_fee_lever.twap_window_secs)
+        .unwrap_or_else(|| {
+            tick_to_sqrt_price_x64(ctx.accounts.managed_pair.last_floor_tick).unwrap_or(Q64)
+        });
     let surplus_asset = ctx.accounts.managed_pair.pending_add_liq_asset;
     let surplus_toro = ctx.accounts.managed_pair.pending_add_liq_torosol;
-    let total_surplus = surplus_asset.saturating_add(surplus_toro);
+    let total_surplus = u64::try_from(compute_pda_floor_value_in_torosol(
+        surplus_asset,
+        surplus_toro,
+        pair_ref_sp,
+        torosol_is_a,
+    )?)
+    .unwrap_or(u64::MAX);
 
-    let (mode, max_budget, eff_bounty_bps) = decide_graph_leg(
+    let (mode, max_budget_toro, eff_bounty_bps) = decide_graph_leg(
         expand_width,
         ctx.accounts.managed_pair.graph_expand_enabled != 0,
         total_surplus,
@@ -6078,15 +6631,15 @@ pub fn handle_handle_graph(
 
     if mode == GRAPH_MODE_DEPTH {
         require!(
-            anchor_lang::address_eq(ctx.accounts.target_whirlpool.address(), &pair_whirlpool_key)
-                && anchor_lang::address_eq(ctx.accounts.target_position.address(), &pair_position_key),
+            addr_eq(ctx.accounts.target_whirlpool.address(), &pair_whirlpool_key)
+                && addr_eq(ctx.accounts.target_position.address(), &pair_position_key),
             ToroError::InvalidPool
         );
     } else {
         // Audit #785 MEDIUM #2: Width expansion MUST target a distinct active pool (`liquidity > 0`),
         // NEVER the core Depth pool (blocks gaming Tier-0 +50bp bonus or empty fake Pyth pools)!
         require!(
-            !anchor_lang::address_eq(ctx.accounts.target_whirlpool.address(), &pair_whirlpool_key)
+            !addr_eq(ctx.accounts.target_whirlpool.address(), &pair_whirlpool_key)
                 && target_wp.liquidity > 0,
             ToroError::InvalidPool
         );
@@ -6096,22 +6649,38 @@ pub fn handle_handle_graph(
     let reserved_asset = ctx.accounts.managed_pair.reserved_asset_balance();
     let reserved_toro = ctx.accounts.managed_pair.reserved_torosol_balance();
 
-    // Bound side budgets strictly to UNRESERVED PDA harvested surplus (or existing PDA bridge balance for quote mint)
-    let budget_for_mint = |mint: &Address, ata_bal: u64| -> u64 {
-        if anchor_lang::address_eq(mint, &asset_mint_key) {
+    // Bound side budgets strictly to UNRESERVED PDA harvested surplus converted from `max_budget_toro`
+    let max_a_for_budget = convert_torosol_budget_to_side(
+        &target_wp.token_mint_a,
+        max_budget_toro,
+        &asset_mint_key,
+        pair_ref_sp,
+        torosol_is_a,
+        &target_wp,
+    )?;
+    let max_b_for_budget = convert_torosol_budget_to_side(
+        &target_wp.token_mint_b,
+        max_budget_toro,
+        &asset_mint_key,
+        pair_ref_sp,
+        torosol_is_a,
+        &target_wp,
+    )?;
+    let budget_for_mint = |mint: &Address, ata_bal: u64, side_budget: u64| -> u64 {
+        if addr_eq(mint, &asset_mint_key) {
             surplus_asset
                 .min(ata_bal.saturating_sub(reserved_asset))
-                .min(max_budget)
-        } else if anchor_lang::address_eq(mint, &TOROSOL_MINT) {
+                .min(side_budget)
+        } else if addr_eq(mint, &TOROSOL_MINT) {
             surplus_toro
                 .min(ata_bal.saturating_sub(reserved_toro))
-                .min(max_budget)
+                .min(side_budget)
         } else {
-            ata_bal.min(max_budget)
+            ata_bal.min(side_budget)
         }
     };
-    let gross_a = budget_for_mint(&target_wp.token_mint_a, pda_ata_a_parsed.amount);
-    let gross_b = budget_for_mint(&target_wp.token_mint_b, pda_ata_b_parsed.amount);
+    let gross_a = budget_for_mint(&target_wp.token_mint_a, pda_ata_a_parsed.amount, max_a_for_budget);
+    let gross_b = budget_for_mint(&target_wp.token_mint_b, pda_ata_b_parsed.amount, max_b_for_budget);
 
     let (_, _, bps_a, max_a) = parse_mint_supply_and_fee(ctx.accounts.target_mint_a.account(), clock.epoch)?;
     let (_, _, bps_b, max_b) = parse_mint_supply_and_fee(ctx.accounts.target_mint_b.account(), clock.epoch)?;
@@ -6171,33 +6740,55 @@ pub fn handle_handle_graph(
     )?;
 
     // 6. Measure exact routed amounts & verify post-CPI 0-custody + Reserved-Balance invariants!
-    let post_ata_a = parse_token_account(&av_ata_a)?.amount;
-    let post_ata_b = parse_token_account(&av_ata_b)?.amount;
-    if anchor_lang::address_eq(&target_wp.token_mint_a, &asset_mint_key) {
+    let post_ata_a = read_token_amount(&av_ata_a)?;
+    let post_ata_b = read_token_amount(&av_ata_b)?;
+    if addr_eq(&target_wp.token_mint_a, &asset_mint_key) {
         require!(post_ata_a >= reserved_asset, ToroError::CustodyViolation);
-    } else if anchor_lang::address_eq(&target_wp.token_mint_a, &TOROSOL_MINT) {
+    } else if addr_eq(&target_wp.token_mint_a, &TOROSOL_MINT) {
         require!(post_ata_a >= reserved_toro, ToroError::CustodyViolation);
     }
-    if anchor_lang::address_eq(&target_wp.token_mint_b, &asset_mint_key) {
+    if addr_eq(&target_wp.token_mint_b, &asset_mint_key) {
         require!(post_ata_b >= reserved_asset, ToroError::CustodyViolation);
-    } else if anchor_lang::address_eq(&target_wp.token_mint_b, &TOROSOL_MINT) {
+    } else if addr_eq(&target_wp.token_mint_b, &TOROSOL_MINT) {
         require!(post_ata_b >= reserved_toro, ToroError::CustodyViolation);
     }
     let spent_a = pda_ata_a_parsed.amount.saturating_sub(post_ata_a);
     let spent_b = pda_ata_b_parsed.amount.saturating_sub(post_ata_b);
-    let amount_routed = spent_a.saturating_add(spent_b);
-    require!(amount_routed > 0, ToroError::ZeroOutput);
+    let mut spent_asset = 0u64;
+    let mut spent_toro = 0u64;
+    if addr_eq(&target_wp.token_mint_a, &asset_mint_key) {
+        spent_asset = spent_asset.saturating_add(spent_a);
+    } else if addr_eq(&target_wp.token_mint_a, &TOROSOL_MINT) {
+        spent_toro = spent_toro.saturating_add(spent_a);
+    }
+    if addr_eq(&target_wp.token_mint_b, &asset_mint_key) {
+        spent_asset = spent_asset.saturating_add(spent_b);
+    } else if addr_eq(&target_wp.token_mint_b, &TOROSOL_MINT) {
+        spent_toro = spent_toro.saturating_add(spent_b);
+    }
+    // Audit #955 HIGH fix: require actual `asset_mint` or `toroSOL` spend (rejects single-sided
+    // external-mint dust donations!) and value STRICTLY via ManagedPair's own core TWAP/floor
+    // (`pair_ref_sp`) — NEVER trusting `target_wp.sqrt_price` on an external quote!
+    require!(spent_asset > 0 || spent_toro > 0, ToroError::ZeroOutput);
+    let known_routed_toro = compute_pda_floor_value_in_torosol(
+        spent_asset,
+        spent_toro,
+        pair_ref_sp,
+        torosol_is_a,
+    )?
+    .min(u64::MAX as u128) as u64;
+    let amount_routed = known_routed_toro.max(1);
 
     let post_pos_ata = parse_token_account(&av_pos_ata)?;
     verify_zero_custody_token_account(&post_pos_ata, &pair_key, &target_pos.position_mint)?;
     require!(post_pos_ata.amount == 1, ToroError::CustodyViolation);
 
-    // 7. Pay capped fee-surplus keeper bounty (NEVER LP principal, `<= 250 bps` w/ Tier-0 Member bonus!)
-    let bounty_cap = bps_mul_floor(amount_routed, eff_bounty_bps)?;
+    // 7. Pay capped fee-surplus keeper bounty (strictly bounded to verified `known_routed_toro`!)
+    let bounty_cap = bps_mul_floor(known_routed_toro, eff_bounty_bps)?;
     let keeper_bounty = ctx.accounts.managed_pair.keeper_bounty_pool_torosol.min(bounty_cap);
     if keeper_bounty > 0 {
         let b_acc = parse_token_account(&av_caller_bounty_ata)?;
-        require!(anchor_lang::address_eq(&b_acc.mint, &TOROSOL_MINT), ToroError::MustPairWithToroSol);
+        require!(addr_eq(&b_acc.mint, &TOROSOL_MINT), ToroError::MustPairWithToroSol);
         token_transfer_checked_raw(
             &TOKEN_2022_PROGRAM_ID,
             &av_pair_toro_ata,
@@ -6217,19 +6808,13 @@ pub fn handle_handle_graph(
 
     // 8. Debit surplus & update 50/50 Depth / Width ledger counters
     let pair = &mut ctx.accounts.managed_pair;
-    if anchor_lang::address_eq(&target_wp.token_mint_a, &asset_mint_key) {
-        pair.pending_add_liq_asset = pair.pending_add_liq_asset.saturating_sub(spent_a);
-        pair.total_liq_added_asset = pair.total_liq_added_asset.saturating_add(spent_a);
-    } else if anchor_lang::address_eq(&target_wp.token_mint_a, &TOROSOL_MINT) {
-        pair.pending_add_liq_torosol = pair.pending_add_liq_torosol.saturating_sub(spent_a);
-        pair.total_liq_added_torosol = pair.total_liq_added_torosol.saturating_add(spent_a);
+    if spent_asset > 0 {
+        pair.pending_add_liq_asset = pair.pending_add_liq_asset.saturating_sub(spent_asset);
+        pair.total_liq_added_asset = pair.total_liq_added_asset.saturating_add(spent_asset);
     }
-    if anchor_lang::address_eq(&target_wp.token_mint_b, &asset_mint_key) {
-        pair.pending_add_liq_asset = pair.pending_add_liq_asset.saturating_sub(spent_b);
-        pair.total_liq_added_asset = pair.total_liq_added_asset.saturating_add(spent_b);
-    } else if anchor_lang::address_eq(&target_wp.token_mint_b, &TOROSOL_MINT) {
-        pair.pending_add_liq_torosol = pair.pending_add_liq_torosol.saturating_sub(spent_b);
-        pair.total_liq_added_torosol = pair.total_liq_added_torosol.saturating_add(spent_b);
+    if spent_toro > 0 {
+        pair.pending_add_liq_torosol = pair.pending_add_liq_torosol.saturating_sub(spent_toro);
+        pair.total_liq_added_torosol = pair.total_liq_added_torosol.saturating_add(spent_toro);
     }
 
     // Audit #785 MEDIUM #1: Derive new-edge strictly on-chain from pre-CPI `target_pos.liquidity == 0`!
@@ -6253,6 +6838,286 @@ pub fn handle_handle_graph(
         depth_total: pair.depth_allocated_total,
         width_total: pair.width_allocated_total,
         bridge_edges_count: pair.bridge_edges_count,
+        keeper_bounty,
+    };
+    crate::cpi::emit_both(
+        ctx.accounts.event_authority.account(),
+        ctx.bumps.event_authority,
+        &ev,
+    )?;
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// [31] collect_graph_edge_fees — Permissionless Width-Edge Fee Collection (#924 P2-4)
+// -----------------------------------------------------------------------------
+
+#[event_cpi]
+#[derive(Accounts)]
+pub struct CollectGraphEdgeFees {
+    /// Any permissionless keeper.
+    pub caller: Signer,
+    #[account(
+        mut,
+        seeds = [MANAGED_PAIR_SEED, managed_pair.asset_mint.as_ref()],
+        bump = managed_pair.bump,
+    )]
+    pub managed_pair: Account<ManagedPair>,
+    /// Width bridge Whirlpool (distinct from core `managed_pair.whirlpool`; involves `asset_mint` or `TOROSOL_MINT`).
+    #[account(mut)]
+    pub bridge_whirlpool: UncheckedAccount,
+    /// PDA-owned Position on `bridge_whirlpool`.
+    #[account(mut)]
+    pub bridge_position: UncheckedAccount,
+    /// Position Token-2022 ATA — MUST be 0-custody owned by `managed_pair` PDA (`amount == 1`)!
+    pub bridge_position_token_account: UncheckedAccount,
+    pub mint_a: UncheckedAccount,
+    pub mint_b: UncheckedAccount,
+    /// `managed_pair` PDA's 0-custody ATA for `mint_a` (pinned to `pair_asset_ata`/`pair_torosol_ata` when mint matches!).
+    #[account(mut)]
+    pub pda_ata_a: UncheckedAccount,
+    /// `managed_pair` PDA's 0-custody ATA for `mint_b` (pinned to `pair_asset_ata`/`pair_torosol_ata` when mint matches!).
+    #[account(mut)]
+    pub pda_ata_b: UncheckedAccount,
+    #[account(mut)]
+    pub vault_a: UncheckedAccount,
+    #[account(mut)]
+    pub vault_b: UncheckedAccount,
+    #[account(mut)]
+    pub tick_array_lower: UncheckedAccount,
+    #[account(mut)]
+    pub tick_array_upper: UncheckedAccount,
+    /// Caller's optional fee-surplus bounty ATA (`toroSOL`, paid ONLY from `keeper_bounty_pool_torosol`!).
+    #[account(mut)]
+    pub caller_bounty_torosol_ata: UncheckedAccount,
+    #[account(mut)]
+    pub pair_torosol_ata: UncheckedAccount,
+    pub torosol_mint: UncheckedAccount,
+    pub token_program_a: UncheckedAccount,
+    pub token_program_b: UncheckedAccount,
+    pub memo_program: UncheckedAccount,
+    pub orca_program: UncheckedAccount,
+}
+
+/// Permissionlessly collects accrued Orca LP fees from ANY verified 0-custody PDA-owned Position
+/// on a Width-expanded bridge Whirlpool and feeds collected `asset_mint` / `toroSOL` fees into
+/// `pending_slot_ref_*` so `crank_60_40` immediately runs the full `10%` sink + `60%` Burn + `40%` LP
+/// flywheel (external bridge quote stays 0-custody in `pda_ata_*` for Width compounding!).
+pub fn handle_collect_graph_edge_fees(
+    ctx: &mut Context<CollectGraphEdgeFees>,
+    hook_a_len: u8,
+    hook_b_len: u8,
+) -> Result<()> {
+    let pair_key = *ctx.accounts.managed_pair.account().address();
+    let asset_mint_key = ctx.accounts.managed_pair.asset_mint;
+    let pair_bump = ctx.accounts.managed_pair.bump;
+    let pair_whirlpool_key = ctx.accounts.managed_pair.whirlpool;
+    let pair_asset_ata_key = ctx.accounts.managed_pair.pair_asset_ata;
+    let pair_toro_ata_key = ctx.accounts.managed_pair.pair_torosol_ata;
+    let torosol_is_a = ctx.accounts.managed_pair.is_torosol_a();
+
+    require!(
+        addr_eq(ctx.accounts.memo_program.address(), &MEMO_PROGRAM_ID)
+            && addr_eq(ctx.accounts.orca_program.address(), &ORCA_WHIRLPOOL_PROGRAM_ID)
+            && addr_eq(ctx.accounts.torosol_mint.address(), &TOROSOL_MINT)
+            && addr_eq(ctx.accounts.pair_torosol_ata.address(), &pair_toro_ata_key),
+        ToroError::Unauthorized
+    );
+    require!(
+        !addr_eq(ctx.accounts.bridge_whirlpool.address(), &pair_whirlpool_key),
+        ToroError::InvalidPool
+    );
+    require!(
+        !addr_eq(
+            ctx.accounts.caller_bounty_torosol_ata.address(),
+            ctx.accounts.pair_torosol_ata.address()
+        ) && !addr_eq(ctx.accounts.pda_ata_a.address(), ctx.accounts.pda_ata_b.address())
+            && !addr_eq(ctx.accounts.vault_a.address(), ctx.accounts.vault_b.address()),
+        ToroError::DuplicateAccount
+    );
+
+    // 1. Parse & verify bridge Whirlpool + token programs + 0-custody Position NFT & PDA ATAs
+    let bridge_wp = parse_whirlpool(ctx.accounts.bridge_whirlpool.account())?;
+    require!(
+        addr_eq(ctx.accounts.mint_a.address(), &bridge_wp.token_mint_a)
+            && addr_eq(ctx.accounts.mint_b.address(), &bridge_wp.token_mint_b)
+            && addr_eq(ctx.accounts.vault_a.address(), &bridge_wp.token_vault_a)
+            && addr_eq(ctx.accounts.vault_b.address(), &bridge_wp.token_vault_b),
+        ToroError::InvalidPool
+    );
+    validate_spl_token_program(ctx.accounts.token_program_a.account(), ctx.accounts.mint_a.account())?;
+    validate_spl_token_program(ctx.accounts.token_program_b.account(), ctx.accounts.mint_b.account())?;
+
+    let a_is_asset = addr_eq(&bridge_wp.token_mint_a, &asset_mint_key);
+    let a_is_toro = addr_eq(&bridge_wp.token_mint_a, &TOROSOL_MINT);
+    let b_is_asset = addr_eq(&bridge_wp.token_mint_b, &asset_mint_key);
+    let b_is_toro = addr_eq(&bridge_wp.token_mint_b, &TOROSOL_MINT);
+    require!(a_is_asset || a_is_toro || b_is_asset || b_is_toro, ToroError::MustPairWithToroSol);
+
+    if a_is_asset {
+        require!(addr_eq(ctx.accounts.pda_ata_a.address(), &pair_asset_ata_key), ToroError::Unauthorized);
+    } else if a_is_toro {
+        require!(addr_eq(ctx.accounts.pda_ata_a.address(), &pair_toro_ata_key), ToroError::Unauthorized);
+    }
+    if b_is_asset {
+        require!(addr_eq(ctx.accounts.pda_ata_b.address(), &pair_asset_ata_key), ToroError::Unauthorized);
+    } else if b_is_toro {
+        require!(addr_eq(ctx.accounts.pda_ata_b.address(), &pair_toro_ata_key), ToroError::Unauthorized);
+    }
+
+    let bridge_pos = parse_position(ctx.accounts.bridge_position.account())?;
+    require!(
+        addr_eq(&bridge_pos.whirlpool, ctx.accounts.bridge_whirlpool.address()),
+        ToroError::InvalidPosition
+    );
+    let pos_ata_parsed = parse_token_account(ctx.accounts.bridge_position_token_account.account())?;
+    verify_zero_custody_token_account(&pos_ata_parsed, &pair_key, &bridge_pos.position_mint)?;
+    require!(pos_ata_parsed.amount == 1, ToroError::CustodyViolation);
+
+    let pda_ata_a_parsed = parse_token_account(ctx.accounts.pda_ata_a.account())?;
+    verify_zero_custody_token_account(&pda_ata_a_parsed, &pair_key, &bridge_wp.token_mint_a)?;
+    let pda_ata_b_parsed = parse_token_account(ctx.accounts.pda_ata_b.account())?;
+    verify_zero_custody_token_account(&pda_ata_b_parsed, &pair_key, &bridge_wp.token_mint_b)?;
+
+    // 2. Collect accrued LP fees on the Width bridge position strictly into PDA ATAs!
+    let bump_slice = [pair_bump];
+    let pda_seeds = [
+        Seed::from(MANAGED_PAIR_SEED),
+        Seed::from(asset_mint_key.as_ref()),
+        Seed::from(bump_slice.as_ref()),
+    ];
+    let pda_signer = [PSigner::from(&pda_seeds)];
+
+    let av_wp = *ctx.accounts.bridge_whirlpool.account();
+    let av_pair = *ctx.accounts.managed_pair.account();
+    let av_pos = *ctx.accounts.bridge_position.account();
+    let av_pos_ata = *ctx.accounts.bridge_position_token_account.account();
+    let av_mint_a = *ctx.accounts.mint_a.account();
+    let av_mint_b = *ctx.accounts.mint_b.account();
+    let av_ata_a = *ctx.accounts.pda_ata_a.account();
+    let av_ata_b = *ctx.accounts.pda_ata_b.account();
+    let av_vault_a = *ctx.accounts.vault_a.account();
+    let av_vault_b = *ctx.accounts.vault_b.account();
+    let av_ta_lo = *ctx.accounts.tick_array_lower.account();
+    let av_ta_hi = *ctx.accounts.tick_array_upper.account();
+    let av_tok_a = *ctx.accounts.token_program_a.account();
+    let av_tok_b = *ctx.accounts.token_program_b.account();
+    let av_memo = *ctx.accounts.memo_program.account();
+    let av_toro_mint = *ctx.accounts.torosol_mint.account();
+    let av_pair_toro_ata = *ctx.accounts.pair_torosol_ata.account();
+    let av_caller_bounty_ata = *ctx.accounts.caller_bounty_torosol_ata.account();
+
+    let hook_n = usize::from(hook_a_len) + usize::from(hook_b_len);
+    let rem = ctx.remaining_accounts();
+    require!(rem.len() >= hook_n, ToroError::Unauthorized);
+    let hook_accounts = &rem[..hook_n];
+
+    whirlpool_update_fees_and_rewards([&av_wp, &av_pos, &av_ta_lo, &av_ta_hi])?;
+    whirlpool_collect_fees_v2(
+        [
+            &av_wp, &av_pair, &av_pos, &av_pos_ata, &av_mint_a, &av_mint_b, &av_ata_a,
+            &av_vault_a, &av_ata_b, &av_vault_b, &av_tok_a, &av_tok_b, &av_memo,
+        ],
+        hook_a_len,
+        hook_b_len,
+        hook_accounts,
+        &pda_signer,
+    )?;
+
+    // 3. Measure exact collected fees & route Asset/toroSOL directly into 60/40 flywheel!
+    let post_a = read_token_amount(&av_ata_a)?;
+    let post_b = read_token_amount(&av_ata_b)?;
+    let collected_a = post_a.saturating_sub(pda_ata_a_parsed.amount);
+    let collected_b = post_b.saturating_sub(pda_ata_b_parsed.amount);
+    require!(collected_a > 0 || collected_b > 0, ToroError::ZeroOutput);
+
+    let post_pos_ata = parse_token_account(&av_pos_ata)?;
+    verify_zero_custody_token_account(&post_pos_ata, &pair_key, &bridge_pos.position_mint)?;
+    require!(post_pos_ata.amount == 1, ToroError::CustodyViolation);
+
+    let mut queued_asset = 0u64;
+    let mut queued_toro = 0u64;
+    if a_is_asset {
+        queued_asset = queued_asset.saturating_add(collected_a);
+    } else if a_is_toro {
+        queued_toro = queued_toro.saturating_add(collected_a);
+    }
+    if b_is_asset {
+        queued_asset = queued_asset.saturating_add(collected_b);
+    } else if b_is_toro {
+        queued_toro = queued_toro.saturating_add(collected_b);
+    }
+
+    // 4. Audit #955 HIGH fix: Value collected fees STRICTLY from verified `asset_mint` / `toroSOL`
+    //    using ManagedPair's own core TWAP/floor (`pair_ref_sp`) — NEVER trusting `bridge_wp.sqrt_price`
+    //    on an unverified external mint (eliminates fake-pool `keeper_bounty_pool_torosol` drain!).
+    let pair_ref_sp = ctx
+        .accounts
+        .managed_pair
+        .twap_ring
+        .reference_price_x64(ctx.accounts.managed_pair.whirlpool_fee_lever.twap_window_secs)
+        .unwrap_or_else(|| {
+            tick_to_sqrt_price_x64(ctx.accounts.managed_pair.last_floor_tick).unwrap_or(Q64)
+        });
+    let total_val_toro = compute_pda_floor_value_in_torosol(
+        queued_asset,
+        queued_toro,
+        pair_ref_sp,
+        torosol_is_a,
+    )?
+    .min(u64::MAX as u128) as u64;
+    let bounty_cap = bps_mul_floor(total_val_toro, ctx.accounts.managed_pair.crank_tip_bps)?;
+    let keeper_bounty = ctx
+        .accounts
+        .managed_pair
+        .keeper_bounty_pool_torosol
+        .min(bounty_cap);
+
+    if keeper_bounty > 0 {
+        let b_acc = parse_token_account(&av_caller_bounty_ata)?;
+        require!(addr_eq(&b_acc.mint, &TOROSOL_MINT), ToroError::MustPairWithToroSol);
+        token_transfer_checked_raw(
+            &TOKEN_2022_PROGRAM_ID,
+            &av_pair_toro_ata,
+            &av_toro_mint,
+            &av_caller_bounty_ata,
+            &av_pair,
+            keeper_bounty,
+            9,
+            &pda_signer,
+        )?;
+        ctx.accounts.managed_pair.keeper_bounty_pool_torosol = ctx
+            .accounts
+            .managed_pair
+            .keeper_bounty_pool_torosol
+            .saturating_sub(keeper_bounty);
+    }
+
+    // 5. Credit collected Asset/toroSOL into `pending_slot_ref_*` (strictly processed by `crank_60_40`)
+    //    and verify reserved toroSOL balance invariant holds post-bounty!
+    let pair = &mut ctx.accounts.managed_pair;
+    pair.pending_slot_ref_asset = pair
+        .pending_slot_ref_asset
+        .checked_add(queued_asset)
+        .ok_or(ToroError::MathOverflow)?;
+    pair.pending_slot_ref_torosol = pair
+        .pending_slot_ref_torosol
+        .checked_add(queued_toro)
+        .ok_or(ToroError::MathOverflow)?;
+    let post_pair_toro = read_token_amount(&av_pair_toro_ata)?;
+    require!(
+        post_pair_toro >= pair.reserved_torosol_balance(),
+        ToroError::CustodyViolation
+    );
+
+    let ev = GraphEdgeFeesCollected {
+        managed_pair: pair_key,
+        bridge_whirlpool: *av_wp.address(),
+        bridge_position: *av_pos.address(),
+        collected_a,
+        collected_b,
+        queued_asset_for_60_40: queued_asset,
+        queued_torosol_for_60_40: queued_toro,
         keeper_bounty,
     };
     crate::cpi::emit_both(
@@ -6707,5 +7572,99 @@ mod tests {
         p.keeper_bounty_pool_torosol = 3_000;
         assert_eq!(p.reserved_asset_balance(), 40_000);
         assert_eq!(p.reserved_torosol_balance(), 15_000);
+    }
+
+    #[test]
+    fn test_v21_frozen_layouts_decimal_normalization_and_sync_surplus() {
+        // 1. Hard #930 layout-freeze assertion: ZERO byte drift on live mainnet structs!
+        assert_eq!(core::mem::size_of::<ManagedPair>(), 1_976); // +8 disc = 1,984 B
+        assert_eq!(core::mem::size_of::<PairActorRef>(), 120); // +8 disc = 128 B
+
+        // 2. Wave A P2-4: 6-decimal toroUSDC vs 9-decimal toroSOL normalization!
+        // Suppose 1.0 toroUSDC (1_000_000 raw atoms) == 0.00625 toroSOL (6_250_000 raw atoms),
+        // so price = toroSOL/toroUSDC = 6.25 -> sqrt_price = 2.5 * Q64 (torosol_is_a = false).
+        let toro_usdc = Address::from([0x04u8; 32]);
+        let ext_usdc = Address::from([0xDDu8; 32]);
+        let pair_sp = (Q64 * 5) / 2; // 2.5 * Q64 -> price = 6.25
+        let core_wp = sample_whirlpool(toro_usdc, TOROSOL_MINT, pair_sp, 18_326);
+        let toro_val = convert_pool_side_to_torosol(
+            &toro_usdc,
+            1_000_000,
+            &toro_usdc,
+            pair_sp,
+            false,
+            &core_wp,
+        )
+        .unwrap();
+        assert_eq!(toro_val, 6_250_000);
+        // Exact inverse budget conversion: 6_250_000 toroSOL atoms -> 1_000_000 toroUSDC atoms!
+        let asset_budget = convert_torosol_budget_to_side(
+            &toro_usdc,
+            6_250_000,
+            &toro_usdc,
+            pair_sp,
+            false,
+            &core_wp,
+        )
+        .unwrap();
+        assert_eq!(asset_budget, 1_000_000);
+
+        // External 6-dec quote paired with toroUSDC at 1:1 (sqrt_price = Q64) also normalizes to 6_250_000 toroSOL atoms!
+        let bridge_wp = sample_whirlpool(toro_usdc, ext_usdc, Q64, 0);
+        let ext_toro_val = convert_pool_side_to_torosol(
+            &ext_usdc,
+            1_000_000,
+            &toro_usdc,
+            pair_sp,
+            false,
+            &bridge_wp,
+        )
+        .unwrap();
+        assert_eq!(ext_toro_val, 6_250_000);
+
+        // 3. Wave A P2-2: `compute_stranded_surplus` recovers stranded unreserved 40% Auto-LP tokens cleanly!
+        assert_eq!(compute_stranded_surplus(500_000, 100_000, 50_000), 350_000);
+        assert_eq!(compute_stranded_surplus(150_000, 100_000, 50_000), 0);
+        assert_eq!(compute_stranded_surplus(80_000, 100_000, 50_000), 0);
+    }
+
+    #[test]
+    fn test_v22_lag_integrated_twap_flash_down_surge_up_and_pr1508_ratchet() {
+        // 1. True lag-integrated TWAP (`sum(prev_price * dt) / window_dt`):
+        //    After 300s idle at price = Q64 (1.00), a sudden 5x flash spike MUST NOT hijack the 300s TWAP!
+        let mut ring = PairTwapRing::default();
+        ring.init(1_000, 100, Q64);
+        let flash_5x = Q64.saturating_mul(2); // 4x price (sqrt = 2x)
+        assert!(ring.record(1_300, 750, flash_5x, 300, 10_000));
+        let twap_after_flash = ring.twap_price_x64(300).unwrap();
+        assert_eq!(twap_after_flash, Q64, "lag-integrated TWAP must hold prev_price across idle gap!");
+        assert_eq!(price_delta_bps(Q64, twap_after_flash), 0);
+
+        // 2. Step-gated realtime Orca `fee_rate` lever:
+        //    - Deadzone dislocation >= 150 bp flashes DOWN to `2 bp` (200 Orca fee_rate) even when `allow_step == false`!
+        //    - Clearing dislocation snaps back immediately to `min_bps` (30 bp) even when `allow_step == false`!
+        //    - Same-slot spam (`allow_step == false`) CANNOT bypass `max_step_bps` (75 bp)!
+        //    - Spaced high-vol obs (`allow_step == true`) surges smoothly up to `max_bps` (250 bp = 25_000)!
+        let mut lever = PairFeeLever::lp_from_preset(PairAggroPreset::MostAggro, FeeLeverMode::AutoTwap);
+        // Same-slot spam does not step current_bps (80 -> stays 80)
+        assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 50, false), 80);
+        // Deadzone dislocation (200 bp >= 150 bp trigger) flashes instantly to 2 bp!
+        assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 200, false), 2);
+        // Dislocation clears -> immediately snaps back to min_bps (30 bp) even same-slot!
+        assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 20, false), 30);
+        // Spaced high-vol ticks surge smoothly by `max_step_bps = 75` per obs -> 30 -> 105 -> 180 -> 250!
+        assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 20, true), 105);
+        assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 20, true), 180);
+        assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 20, true), 250);
+
+        // 3. PR #1508 quadratic ratchet (`floor * n^2`) composes cleanly on top:
+        let mut cfg = PairSlotRefConfig::from_preset(PairAggroPreset::MostAggro, 1_000);
+        let (mut v_s, mut v_sc, mut v_w, mut v_wc) = (500u64, 10u64, 0u64, 10u64);
+        let (mut a_s, mut a_sc, mut a_w, mut a_wc) = (0u64, 0u64, 0u64, 0u64);
+        let r1 = evaluate_slot_ref_fee(&mut cfg, &mut a_s, &mut a_sc, &mut a_w, &mut a_wc, &mut v_s, &mut v_sc, &mut v_w, &mut v_wc, 500, 100_000).unwrap();
+        let r2 = evaluate_slot_ref_fee(&mut cfg, &mut a_s, &mut a_sc, &mut a_w, &mut a_wc, &mut v_s, &mut v_sc, &mut v_w, &mut v_wc, 500, 100_000).unwrap();
+        let r3 = evaluate_slot_ref_fee(&mut cfg, &mut a_s, &mut a_sc, &mut a_w, &mut a_wc, &mut v_s, &mut v_sc, &mut v_w, &mut v_wc, 500, 100_000).unwrap();
+        let r4 = evaluate_slot_ref_fee(&mut cfg, &mut a_s, &mut a_sc, &mut a_w, &mut a_wc, &mut v_s, &mut v_sc, &mut v_w, &mut v_wc, 500, 100_000).unwrap();
+        assert_eq!((r1.0, r2.0, r3.0, r4.0), (0, 0, 135, 240));
     }
 }

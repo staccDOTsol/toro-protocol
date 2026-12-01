@@ -810,10 +810,9 @@ fn liq_manager_end_to_end_lean_svm_jit_suite() {
         assert_eq!(pair_after.total_asset_burned, 477_000);
         assert_eq!(pair_after.pending_protocol_sink_asset, 100_000);
         assert_eq!(pair_after.total_creator_harvested_asset, 100_000);
-        assert_eq!(
-            pair_after.pending_add_liq_asset + pair_after.keeper_bounty_pool_asset,
-            318_000
-        );
+        // Wave A P2-8 (#924): 50 bps keeper bounty carved BEFORE LP add (`318_000 * 50 / 10_000 = 1_590`)!
+        assert_eq!(pair_after.keeper_bounty_pool_asset, 1_590);
+        assert_eq!(pair_after.pending_add_liq_asset, 316_410);
         assert_eq!(pair_after.crank_count, 1);
 
         // ADVERSARIAL IDEMPOTENCY: Calling crank_60_40 again with 0 new fees MUST drain ZERO!
@@ -832,6 +831,42 @@ fn liq_manager_end_to_end_lean_svm_jit_suite() {
         assert_eq!(
             bal_after_repeat, bal_before_repeat,
             "0-custody invariant: repeat crank with 0 fees MUST NEVER touch PDA balances!"
+        );
+
+        // Wave A P2-2 (#924) `sync_surplus`: Stranded unreserved 40% tokens sitting in `pair_asset_ata`
+        // are automatically recovered into `pending_add_liq_asset` with ZERO tip/creator extraction!
+        svm.set_account(
+            addr(&pair_asset_ata_pk),
+            make_t22_token_account(
+                asset_mint,
+                managed_pair_pda,
+                bal_after_repeat + 250_000,
+                0,
+                false,
+                false,
+                true,
+            ),
+        )
+        .unwrap();
+        send_ix(&mut svm, make_crank_ix(cranker_asset_ata_pk, token_2022_id()), &cranker, &[])
+            .expect("sync_surplus crank ok");
+        let pair_synced_acc = svm.get_account(&addr(&managed_pair_pda)).unwrap();
+        let pair_synced: &ManagedPair = bytemuck::from_bytes(&pair_synced_acc.data[8..]);
+        assert_eq!(
+            pair_synced.pending_add_liq_asset,
+            316_410 + 250_000,
+            "sync_surplus MUST recover stranded 40% Auto-LP balance into pending_add_liq_asset!"
+        );
+        assert_eq!(pair_synced.pending_protocol_sink_asset, 100_000);
+        assert_eq!(pair_synced.total_creator_harvested_asset, 100_000);
+        assert_eq!(
+            u64::from_le_bytes(
+                svm.get_account(&addr(&pair_asset_ata_pk)).unwrap().data[64..72]
+                    .try_into()
+                    .unwrap()
+            ),
+            bal_after_repeat + 250_000,
+            "sync_surplus MUST leak 0 tokens out of PDA custody!"
         );
 
         // ---------------------------------------------------------------------

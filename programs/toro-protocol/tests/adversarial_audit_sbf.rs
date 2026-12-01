@@ -1091,8 +1091,7 @@ fn audit_769_router_rent_oracle_and_pr1508_wrap_route_regressions() {
         9_999_999_999,
         1,
     );
-    let mut crank_rc_data = vec![43u8];
-    crank_rc_data.extend_from_slice(&[0u8; 40]); // ignored legacy args
+    let crank_rc_data = vec![43u8]; // v2.1: 0 dead args!
     let spoof_crank_ix = Instruction::new_with_bytes(
         pid(),
         &crank_rc_data,

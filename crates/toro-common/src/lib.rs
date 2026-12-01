@@ -465,4 +465,56 @@ mod tests {
         assert_eq!(core::mem::size_of::<ActorRefState>(), 40);
         assert_eq!(core::mem::align_of::<ActorRefState>(), 8);
     }
+
+    #[test]
+    fn v22_realtime_pool_fees_deadband_and_twap_lag_integration() {
+        // 1. Upstream SPL StakePool <= 1.5x withdrawal step-up cap + 10bp zero-baseline
+        assert_eq!(clamp_stake_pool_withdrawal_fee_bps(0, 50), 15);
+        assert_eq!(clamp_stake_pool_withdrawal_fee_bps(0, 12), 12);
+        assert_eq!(clamp_stake_pool_withdrawal_fee_bps(5, 50), 7);
+        assert_eq!(clamp_stake_pool_withdrawal_fee_bps(15, 50), 22);
+        assert_eq!(clamp_stake_pool_withdrawal_fee_bps(50, 100), 75);
+        assert_eq!(clamp_stake_pool_withdrawal_fee_bps(75, 20), 20); // unrestricted down-step
+
+        // 2. Realtime deadzone-down vs surge-up + shock flash
+        assert_eq!(step_realtime_fee_bps(100, 50, 200, 35, 200, 400, 300, true), 65);  // deadzone-down
+        assert_eq!(step_realtime_fee_bps(65, 50, 200, 35, 200, 400, 0, false), 50);    // calm -> min
+        assert_eq!(step_realtime_fee_bps(75, 50, 200, 35, 200, 400, 100, false), 110); // surge-up bounded
+        assert_eq!(step_realtime_fee_bps(75, 50, 200, 35, 200, 400, 450, false), 200); // shock -> max
+
+        // 3. T22 >= 10bp deadband suppresses tiny noise while allowing >= 10bp & boundary hits
+        let mut t22 = FeeLever::from_preset_t22(AggroPreset::Balanced, FeeLeverMode::AutoTwap, ZERO_CREATOR);
+        t22.current_bps = 100;
+        let tiny_snap = TwapSnapshot {
+            observed: true,
+            twap_price_x64: Q64,
+            twap_vol_bps: 70, // target = 50 + 200*70/250 = 106 -> delta=6 < 10 -> suppressed!
+            window_fee_volume: 0,
+        };
+        let out_tiny = t22.apply_twap_snapshot_with_deadband(&tiny_snap, T22_SET_FEE_DEADBAND_BPS).unwrap();
+        assert!(!out_tiny.fee_changed);
+        assert_eq!(out_tiny.new_bps, 100);
+        let big_snap = TwapSnapshot {
+            observed: true,
+            twap_price_x64: Q64,
+            twap_vol_bps: 100, // target = 50 + 80 = 130 -> delta=30 >= 10 -> applied!
+            window_fee_volume: 0,
+        };
+        let out_big = t22.apply_twap_snapshot_with_deadband(&big_snap, T22_SET_FEE_DEADBAND_BPS).unwrap();
+        assert!(out_big.fee_changed);
+        assert_eq!(out_big.new_bps, 130);
+
+        // 4. Exact lag-integrated TWAP price & vol over uneven dt intervals
+        let mut ring = TwapRingBuffer::default();
+        ring.init(15, 120, Q64, 1_000, 100).unwrap();
+        // t=1020 (+20s): prev=1.0*Q64, prev_vol=0 -> spike spot to 1.125*Q64 (exact 1250bp), zero immediate weight!
+        let s1 = ring.record_observation(Q64 + (Q64 >> 3), Q64, 0, 1_020, 140).unwrap();
+        assert_eq!(s1.twap_price_x64, Q64);
+        assert_eq!(s1.twap_vol_bps, 0);
+        // t=1040 (+20s): prev=1.125*Q64, prev_vol=1250bp -> 40s integral = (1.0*20 + 1.125*20)/40 = 1.0625*Q64, vol=625bp!
+        let s2 = ring.record_observation(Q64, Q64, 0, 1_040, 180).unwrap();
+        assert_eq!(s2.twap_price_x64, Q64 + (Q64 >> 4));
+        assert_eq!(s2.twap_vol_bps, 625);
+        assert_eq!(ring.current_twap_vol_bps(1_040), 625);
+    }
 }

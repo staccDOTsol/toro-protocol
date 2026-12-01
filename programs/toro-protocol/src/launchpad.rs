@@ -9,12 +9,15 @@
 use anchor_lang::prelude::*;
 use pinocchio::AccountView;
 use toro_common::{
-    calc_nav_x64, calc_relative_price_x64, compute_fee_waterfall,
-    inspect_t22_mint_extensions, is_pinned_stake_pool_program, is_t22_account_transferring,
-    mul_div_ceil, validate_dex_safe_t22_mint, FeeLever, FeeLeverMode, ParsedMint, PodU128,
-    SlotReferenceFeeConfig, TwapRingBuffer, DEFAULT_MAX_SPOT_TWAP_DEV_BPS, MAX_CRANK_TIP_BPS,
+    calc_nav_x64, calc_relative_price_x64, clamp_stake_pool_withdrawal_fee_bps,
+    compute_fee_waterfall, inspect_t22_mint_extensions, is_pinned_stake_pool_program,
+    is_t22_account_transferring, mul_div_ceil, step_realtime_fee_bps, validate_dex_safe_t22_mint,
+    FeeLever, FeeLeverMode, FeeWaterfall, ParsedMint, PodU128, SlotReferenceFeeConfig,
+    StakePoolFee, TwapRingBuffer, ATA_PROGRAM_ID, DEFAULT_MAX_SPOT_TWAP_DEV_BPS,
+    FEE_TYPE_SOL_DEPOSIT, FEE_TYPE_SOL_REFERRAL, FEE_TYPE_SOL_WITHDRAWAL, FEE_TYPE_STAKE_DEPOSIT,
+    FEE_TYPE_STAKE_REFERRAL, FEE_TYPE_STAKE_WITHDRAWAL, MAX_CRANK_TIP_BPS,
     MAX_CREATOR_HARVEST_BPS, MAX_PROTOCOL_FEE_BPS, MAX_ROUTER_FEE_BPS, MIN_BURN_SHARE_BPS, Q64,
-    TOKEN_2022_PROGRAM_ID, TOROSOL_MINT, WSOL_MINT,
+    SYSTEM_PROGRAM_ID, T22_SET_FEE_DEADBAND_BPS, TOKEN_2022_PROGRAM_ID, TOROSOL_MINT, WSOL_MINT,
 };
 
 use crate::{
@@ -25,7 +28,8 @@ use crate::{
         ActorRefCounter, CreatorRenounced, FeeLeverCranked, LaunchedLst, LstCrankHarvested,
         LstLaunched, ProtocolConfig, ProtocolInitialized, SlotRefFeeAssessed, ToroError,
         ToroSolBurnedToSink, ACTOR_REF_SEED, LAUNCHED_LST_SEED, MANAGED_PAIR_SEED,
-        PROTOCOL_CONFIG_SEED, SINK_SOURCE_DIRECT, SINK_SOURCE_LAUNCH_FEE, SINK_SOURCE_LST_CRANK,
+        POOL_FEE_FLAG_INITIALIZED, POOL_FEE_FLAG_PDA_MANAGER, PROTOCOL_CONFIG_SEED,
+        SINK_SOURCE_DIRECT, SINK_SOURCE_LAUNCH_FEE, SINK_SOURCE_LST_CRANK,
         SINK_SOURCE_SLOT_REF_FEE, TOROSOL_SINK_VAULT_SEED,
     },
 };
@@ -223,31 +227,59 @@ pub fn burn_torosol_sink_inner(
 /// Alias requested by `@wrap-dev` / `@liq-manager-dev`.
 pub use burn_torosol_sink_inner as burn_torosol_direct;
 
-/// Direct zero-CPI hook for `liq_manager.rs` (`crank_60_40`): harvests withheld T22
-/// transfer fees from a `LaunchedLst` mint (and optional passed accounts) directly into
-/// the verified 0-custody `ManagedPair` PDA's asset vault ATA (0% T22 fee loss!).
+/// Borrow-safe zero-CPI hook for `liq_manager.rs` (`crank_60_40`, `#932`):
+/// verifies `LaunchedLst` owner/writable/discriminator/canonical PDA + `mint` &
+/// `managed_pair_pda`, drops borrow BEFORE T22 CPIs (zero `AccountBorrowFailed`),
+/// withdraws withheld fees directly into the verified 0-custody `ManagedPair` asset
+/// vault ATA (0% T22 fee loss!), and updates `total_harvested` & `has_managed_pair = 1`.
 pub fn harvest_launched_lst_fees_for_liq_manager(
-    launched_lst: &mut LaunchedLst,
     launched_lst_view: &AccountView,
     lst_mint: &AccountView,
     managed_pair_asset_vault: &AccountView,
+    expected_managed_pair: &Address,
     source_accounts: &[AccountView],
 ) -> Result<u64> {
     require!(
-        anchor_lang::address_eq(lst_mint.address(), &launched_lst.mint),
+        launched_lst_view.owned_by(&crate::ID) && launched_lst_view.is_writable(),
+        ToroError::InvalidAccountOwner
+    );
+    let (mint_key, bump, stored_mp) = {
+        let data = launched_lst_view.try_borrow()?;
+        require!(
+            data.len() == 8 + core::mem::size_of::<LaunchedLst>()
+                && &data[0..8] == LaunchedLst::DISCRIMINATOR,
+            ToroError::InvalidAccountOwner
+        );
+        let lst: &LaunchedLst =
+            bytemuck::try_from_bytes(&data[8..]).map_err(|_| ToroError::InvalidAccountOwner)?;
+        (lst.mint, lst.bump, lst.managed_pair_pda)
+    };
+    require!(
+        anchor_lang::address_eq(lst_mint.address(), &mint_key),
         ToroError::InvalidMint
+    );
+    require!(
+        anchor_lang::address_eq(&stored_mp, expected_managed_pair),
+        ToroError::Unauthorized
+    );
+    let (expected_lst_pda, expected_bump) =
+        Address::find_program_address(&[LAUNCHED_LST_SEED, mint_key.as_ref()], &crate::ID);
+    require!(
+        anchor_lang::address_eq(launched_lst_view.address(), &expected_lst_pda)
+            && bump == expected_bump,
+        ToroError::InvalidAccountOwner
     );
     let before = cpi::verify_pda_token_account(
         managed_pair_asset_vault,
-        &launched_lst.mint,
-        &launched_lst.managed_pair_pda,
+        &mint_key,
+        expected_managed_pair,
         &TOKEN_2022_PROGRAM_ID,
     )?;
     if !source_accounts.is_empty() {
         cpi::harvest_withheld_tokens_to_mint(lst_mint, source_accounts)?;
     }
-    let bump = [launched_lst.bump];
-    let lst_seeds: &[&[u8]] = &[LAUNCHED_LST_SEED, launched_lst.mint.as_ref(), &bump];
+    let bump_slice = [bump];
+    let lst_seeds: &[&[u8]] = &[LAUNCHED_LST_SEED, mint_key.as_ref(), &bump_slice];
     cpi::withdraw_withheld_tokens_from_mint(
         lst_mint,
         managed_pair_asset_vault,
@@ -256,10 +288,17 @@ pub fn harvest_launched_lst_fees_for_liq_manager(
     )?;
     let after = cpi::read_token_balance(managed_pair_asset_vault)?;
     let harvested = after.checked_sub(before).ok_or(ToroError::MathOverflow)?;
-    launched_lst.total_harvested = launched_lst
-        .total_harvested
-        .checked_add(harvested)
-        .ok_or(ToroError::MathOverflow)?;
+    {
+        let mut view = *launched_lst_view;
+        let mut data = view.try_borrow_mut()?;
+        let lst: &mut LaunchedLst =
+            bytemuck::try_from_bytes_mut(&mut data[8..]).map_err(|_| ToroError::InvalidAccountOwner)?;
+        lst.total_harvested = lst
+            .total_harvested
+            .checked_add(harvested)
+            .ok_or(ToroError::MathOverflow)?;
+        lst.has_managed_pair = 1;
+    }
     Ok(harvested)
 }
 
@@ -408,8 +447,9 @@ pub fn handle_register_or_launch_lst(
         creator_harvest_bps <= MAX_CREATOR_HARVEST_BPS,
         ToroError::InvalidBps
     );
+    // Enforce mandatory Auto-LP share >= 10% (`burn_share_bps <= 9_000`, default 6000/4000; #924 P2-5).
     require!(
-        burn_share_bps >= MIN_BURN_SHARE_BPS && burn_share_bps <= 10_000,
+        burn_share_bps >= MIN_BURN_SHARE_BPS && burn_share_bps <= 9_000,
         ToroError::InvalidBps
     );
     let add_liq_share_bps = 10_000u16 - burn_share_bps;
@@ -634,6 +674,8 @@ pub fn handle_register_or_launch_lst(
     ring.init_from_preset(preset, initial_rel_price_x64, clock.unix_timestamp, clock.slot)
         .map_err(map_lever_err)?;
 
+    let launched_lst_key = *ctx.accounts.launched_lst.account().address();
+    let is_pda_manager = anchor_lang::address_eq(&parsed_sp.manager, &launched_lst_key);
     let lst = &mut ctx.accounts.launched_lst;
     lst.mint = *ctx.accounts.lst_mint.address();
     lst.stake_pool = *ctx.accounts.stake_pool.address();
@@ -670,7 +712,16 @@ pub fn handle_register_or_launch_lst(
     lst.bump = ctx.bumps.launched_lst;
     lst.has_managed_pair = 0;
     lst.transfer_hook_enabled = hook_enabled;
-    lst._pad = [0u8; 5];
+    lst.pool_fee_flags = POOL_FEE_FLAG_INITIALIZED
+        | if is_pda_manager {
+            POOL_FEE_FLAG_PDA_MANAGER
+        } else {
+            0
+        };
+    lst.sol_deposit_fee_bps =
+        core::cmp::min(parsed_sp.sol_deposit_fee.approx_bps(), 10_000) as u16;
+    lst.sol_withdrawal_fee_bps =
+        core::cmp::min(parsed_sp.sol_withdrawal_fee.approx_bps(), 10_000) as u16;
     lst.transfer_fee_lever = lever;
     lst.slot_ref_config = SlotReferenceFeeConfig::from_preset(preset);
     lst.twap_ring = ring;
@@ -875,10 +926,45 @@ pub fn handle_crank_harvest_and_burn(
         )?;
     }
 
-    // 2. Harvest withheld fees from optional remaining_accounts -> mint -> lst_fee_ata.
+    // 2. Separate optional trailing `ManagedPair` PDA (canonical `[MANAGED_PAIR_SEED, lst_mint]`)
+    //    from withheld T22 source accounts in `remaining_accounts`, preserving 100% backwards
+    //    compatibility when trailing `ManagedPair` is omitted (#924 P2-2).
     let remaining = ctx.remaining_accounts();
-    if !remaining.is_empty() {
-        cpi::harvest_withheld_tokens_to_mint(ctx.accounts.lst_mint.account(), remaining)?;
+    let (harvest_sources, opt_managed_pair) = match remaining.last() {
+        Some(last) if anchor_lang::address_eq(last.address(), &managed_pair_key) => {
+            if last.owned_by(&crate::ID) {
+                (&remaining[..remaining.len() - 1], Some(last))
+            } else {
+                (&remaining[..remaining.len() - 1], None)
+            }
+        }
+        _ => (remaining, None),
+    };
+    if let Some(mp_view) = opt_managed_pair {
+        require!(mp_view.is_writable(), ToroError::Unauthorized);
+        let mp_data = mp_view.try_borrow()?;
+        require!(
+            mp_data.len() == 8 + core::mem::size_of::<crate::liq_manager::ManagedPair>()
+                && &mp_data[0..8] == crate::liq_manager::ManagedPair::DISCRIMINATOR,
+            ToroError::InvalidAccountOwner
+        );
+        let mp: &crate::liq_manager::ManagedPair =
+            bytemuck::try_from_bytes(&mp_data[8..]).map_err(|_| ToroError::InvalidAccountOwner)?;
+        require!(
+            anchor_lang::address_eq(&mp.asset_mint, &lst_mint_key),
+            ToroError::InvalidMint
+        );
+        if add_liq_share_bps > 0 {
+            require!(
+                anchor_lang::address_eq(&mp.pair_asset_ata, &pair_ata_key),
+                ToroError::InvalidTokenAccount
+            );
+        }
+    }
+
+    // Harvest withheld fees from optional source accounts -> mint -> lst_fee_ata.
+    if !harvest_sources.is_empty() {
+        cpi::harvest_withheld_tokens_to_mint(ctx.accounts.lst_mint.account(), harvest_sources)?;
     }
 
     let bump_slice = [lst_bump];
@@ -891,40 +977,79 @@ pub fn handle_crank_harvest_and_burn(
     )?;
 
     let total_harvested = cpi::read_token_balance(ctx.accounts.lst_fee_ata.account())?;
-    require!(total_harvested > 0, ToroError::ZeroAmount);
-
-    // 3. Enforce #709 + #730 waterfall (bounty ONLY if >= min_harvest_threshold; creator share verified).
-    let effective_tip_bps = if total_harvested >= min_harvest {
-        ctx.accounts.config.crank_tip_bps
+    // #999: Also detect 0-custody PDA-owned `lst_manager_fee_ata` (when distinct from `lst_fee_ata`)
+    // so `SolDeposit` / `StakeDeposit` mint fees accumulated there are burned in the same crank!
+    let mgr_fee_owned_by_pda = !anchor_lang::address_eq(&lst_mgr_fee_key, &fee_ata_key)
+        && cpi::verify_pda_token_account(
+            ctx.accounts.lst_manager_fee_ata.account(),
+            &lst_mint_key,
+            &launched_lst_key,
+            &TOKEN_2022_PROGRAM_ID,
+        )
+        .is_ok();
+    let pre_mgr_fee_bal = if mgr_fee_owned_by_pda {
+        cpi::read_token_balance(ctx.accounts.lst_manager_fee_ata.account())?
     } else {
         0
     };
-    let effective_creator_bps =
-        if raw_creator_harvest_bps > 0 && !anchor_lang::address_eq(&creator_key, &Address::default())
+    require!(total_harvested > 0 || pre_mgr_fee_bal > 0, ToroError::ZeroAmount);
+
+    // 3. Enforce #709 + #730 waterfall (bounty ONLY if >= min_harvest_threshold; creator share verified).
+    let wf = if total_harvested > 0 {
+        let effective_tip_bps = if total_harvested >= min_harvest {
+            ctx.accounts.config.crank_tip_bps
+        } else {
+            0
+        };
+        let effective_creator_bps = if raw_creator_harvest_bps > 0
+            && !anchor_lang::address_eq(&creator_key, &Address::default())
         {
-            let creator_acc = cpi::verify_token_account_of(
-                ctx.accounts.creator_lst_ata.account(),
-                &lst_mint_key,
-                &TOKEN_2022_PROGRAM_ID,
-            )?;
-            require!(
-                anchor_lang::address_eq(&creator_acc.owner, &creator_key),
-                ToroError::Unauthorized
-            );
-            raw_creator_harvest_bps
+            let creator_view = ctx.accounts.creator_lst_ata.account();
+            if creator_view.owned_by(&SYSTEM_PROGRAM_ID) || creator_view.data_len() == 0 {
+                // Anti-DoS + anti-bypass (#972): degrade to 0 ONLY when the creator's canonical
+                // T22 ATA is closed/uninitialized (prevents creator-ATA closure from bricking
+                // burns while blocking malicious crankers from passing random empty pubkeys!).
+                let (expected_creator_ata, _) = Address::find_program_address(
+                    &[
+                        creator_key.as_ref(),
+                        TOKEN_2022_PROGRAM_ID.as_ref(),
+                        lst_mint_key.as_ref(),
+                    ],
+                    &ATA_PROGRAM_ID,
+                );
+                require!(
+                    anchor_lang::address_eq(&creator_ata_key, &expected_creator_ata),
+                    ToroError::Unauthorized
+                );
+                0
+            } else {
+                let creator_acc = cpi::verify_token_account_of(
+                    creator_view,
+                    &lst_mint_key,
+                    &TOKEN_2022_PROGRAM_ID,
+                )?;
+                require!(
+                    anchor_lang::address_eq(&creator_acc.owner, &creator_key),
+                    ToroError::Unauthorized
+                );
+                raw_creator_harvest_bps
+            }
         } else {
             0
         };
 
-    let wf = compute_fee_waterfall(
-        total_harvested,
-        ctx.accounts.config.protocol_fee_bps,
-        effective_tip_bps,
-        effective_creator_bps,
-        burn_share_bps,
-        add_liq_share_bps,
-    )
-    .map_err(|_| ToroError::InvalidBps)?;
+        compute_fee_waterfall(
+            total_harvested,
+            ctx.accounts.config.protocol_fee_bps,
+            effective_tip_bps,
+            effective_creator_bps,
+            burn_share_bps,
+            add_liq_share_bps,
+        )
+        .map_err(|_| ToroError::InvalidBps)?
+    } else {
+        FeeWaterfall::default()
+    };
 
     // 4. Protocol fee share -> WithdrawSol from launched LST -> DepositSol(toroSOL) -> Burn toroSOL!
     let mut torosol_burned = 0u64;
@@ -1016,7 +1141,11 @@ pub fn handle_crank_harvest_and_burn(
     }
 
     // 7. 40% ADD LIQ share -> strictly PDA-to-PDA into 0-custody ManagedPair vault!
+    //    Measure exact net-of-T22-transfer-fee delta received and atomically credit
+    //    `ManagedPair.pending_add_liq_asset` when trailing `ManagedPair` is passed (#924 P2-2).
+    let mut actual_add_liq_received = 0u64;
     if wf.add_liq_amount > 0 {
+        let pair_ata_before = cpi::read_token_balance(ctx.accounts.managed_pair_lst_ata.account())?;
         cpi::token_transfer_checked(
             &TOKEN_2022_PROGRAM_ID,
             ctx.accounts.lst_fee_ata.account(),
@@ -1027,9 +1156,24 @@ pub fn handle_crank_harvest_and_burn(
             lst_decimals,
             lst_seeds,
         )?;
+        let pair_ata_after = cpi::read_token_balance(ctx.accounts.managed_pair_lst_ata.account())?;
+        actual_add_liq_received = pair_ata_after
+            .checked_sub(pair_ata_before)
+            .ok_or(ToroError::MathOverflow)?;
+    }
+    if let Some(mp_view) = opt_managed_pair {
+        let mut mp_acc = *mp_view;
+        let mut mp_data = mp_acc.try_borrow_mut()?;
+        let mp: &mut crate::liq_manager::ManagedPair =
+            bytemuck::try_from_bytes_mut(&mut mp_data[8..])
+                .map_err(|_| ToroError::InvalidAccountOwner)?;
+        mp.pending_add_liq_asset = mp
+            .pending_add_liq_asset
+            .saturating_add(actual_add_liq_received);
     }
 
-    // 8. 60% BURN share (+ rounding dust!) -> Token2022::Burn permanently raises LST SOL floor!
+    // 8. 60% BURN share (+ rounding dust!) + PDA-owned `lst_manager_fee_ata` SolDeposit/StakeDeposit
+    //    mint fees (#999) -> Token2022::Burn permanently shrinks LST supply & raises SOL floor!
     if wf.burn_amount > 0 {
         cpi::token_burn(
             &TOKEN_2022_PROGRAM_ID,
@@ -1040,6 +1184,29 @@ pub fn handle_crank_harvest_and_burn(
             lst_seeds,
         )?;
     }
+    let mgr_fee_burned = if mgr_fee_owned_by_pda {
+        let bal = cpi::read_token_balance(ctx.accounts.lst_manager_fee_ata.account())?;
+        if bal > 0 {
+            cpi::token_burn(
+                &TOKEN_2022_PROGRAM_ID,
+                ctx.accounts.lst_manager_fee_ata.account(),
+                ctx.accounts.lst_mint.account(),
+                ctx.accounts.launched_lst.account(),
+                bal,
+                lst_seeds,
+            )?;
+        }
+        bal
+    } else {
+        0
+    };
+    let total_collected_now = total_harvested
+        .checked_add(mgr_fee_burned)
+        .ok_or(ToroError::MathOverflow)?;
+    let total_burned_now = wf
+        .burn_amount
+        .checked_add(mgr_fee_burned)
+        .ok_or(ToroError::MathOverflow)?;
 
     // 9. Resync StakePool cached supply immediately if epoch is current (burns NEVER pause if stale!).
     let (parsed_sp_now, _, _) =
@@ -1069,11 +1236,11 @@ pub fn handle_crank_harvest_and_burn(
     let lst = &mut ctx.accounts.launched_lst;
     lst.total_harvested = lst
         .total_harvested
-        .checked_add(total_harvested)
+        .checked_add(total_collected_now)
         .ok_or(ToroError::MathOverflow)?;
     lst.total_burned = lst
         .total_burned
-        .checked_add(wf.burn_amount)
+        .checked_add(total_burned_now)
         .ok_or(ToroError::MathOverflow)?;
     lst.total_liq_routed = lst
         .total_liq_routed
@@ -1092,12 +1259,15 @@ pub fn handle_crank_harvest_and_burn(
         .checked_add(wf.crank_tip)
         .ok_or(ToroError::MathOverflow)?;
     lst.last_harvest_ts = clock.unix_timestamp;
+    if opt_managed_pair.is_some() {
+        lst.has_managed_pair = 1;
+    }
 
     let ev = LstCrankHarvested {
         mint: lst_mint_key,
         cranker: *ctx.accounts.cranker.address(),
-        harvested: total_harvested,
-        burned_lst: wf.burn_amount,
+        harvested: total_collected_now,
+        burned_lst: total_burned_now,
         add_liq_lst: wf.add_liq_amount,
         protocol_fee_lst: wf.protocol_fee,
         torosol_burned,
@@ -1343,16 +1513,29 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
     )
     .unwrap_or(Q64);
 
-    // Derive spot & volume STRICTLY from verified on-chain state (#765 #3 — zero untrusted args!):
-    // If an Orca Whirlpool (`lst_mint / TOROSOL_MINT`) is passed in remaining_accounts[0], read its
-    // live `sqrt_price`; otherwise use on-chain StakePool relative floor NAV!
-    let spot_to_use = {
+    // Parse optional trailing accounts cleanly with 100% backwards compatibility (#999):
+    // - `[]` -> NAV floor spot, T22 lever only
+    // - `[whirlpool]` -> verified Orca Whirlpool spot, T22 lever only
+    // - `[stake_pool_program, stake_pool(mut)]` -> NAV floor spot + StakePool SetFee CPIs!
+    // - `[whirlpool, stake_pool_program, stake_pool(mut)]` -> Whirlpool spot + StakePool SetFee CPIs!
+    let (opt_whirlpool, opt_sp_cpi) = {
         let rem = ctx.remaining_accounts();
-        if let Some(pool_view) = rem.first() {
-            derive_verified_whirlpool_price_x64(pool_view, &lst_mint_key, &TOROSOL_MINT)?
+        if rem.len() >= 2 && anchor_lang::address_eq(rem[0].address(), &lst_sp_prog_key) {
+            (None, Some((&rem[0], &rem[1])))
+        } else if rem.len() >= 3 {
+            (Some(&rem[0]), Some((&rem[1], &rem[2])))
+        } else if let Some(first) = rem.first() {
+            (Some(first), None)
         } else {
-            floor_price_x64
+            (None, None)
         }
+    };
+
+    // Derive spot & volume STRICTLY from verified on-chain state (#765 #3 — zero untrusted args!):
+    let spot_to_use = if let Some(pool_view) = opt_whirlpool {
+        derive_verified_whirlpool_price_x64(pool_view, &lst_mint_key, &TOROSOL_MINT)?
+    } else {
+        floor_price_x64
     };
     let onchain_withheld_vol = {
         let d = ctx.accounts.lst_mint.account().try_borrow()?;
@@ -1371,12 +1554,17 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
         clock.unix_timestamp,
         clock.slot,
     )?;
+    // Apply 10bp deadband on upstream 2-epoch-delayed T22 `SetTransferFee` (#999) so minor
+    // volatility noise never resets `newerTransferFee`'s activation epoch.
     let outcome = ctx
         .accounts
         .launched_lst
         .transfer_fee_lever
-        .apply_twap_snapshot(&snap)
+        .apply_twap_snapshot_with_deadband(&snap, T22_SET_FEE_DEADBAND_BPS)
         .map_err(map_lever_err)?;
+
+    let bump_arr = [lst_bump];
+    let lst_seeds: &[&[u8]] = &[LAUNCHED_LST_SEED, lst_mint_key.as_ref(), &bump_arr];
 
     if outcome.fee_changed {
         ctx.accounts.launched_lst.transfer_fee_bps = outcome.new_bps;
@@ -1391,14 +1579,12 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
             )
         };
         if has_fee_auth {
-            let bump = [lst_bump];
-            let seeds: &[&[u8]] = &[LAUNCHED_LST_SEED, lst_mint_key.as_ref(), &bump];
             cpi::set_transfer_fee(
                 ctx.accounts.lst_mint.account(),
                 ctx.accounts.launched_lst.account(),
                 outcome.new_bps,
                 u64::MAX,
-                seeds,
+                lst_seeds,
             )?;
         }
     }
@@ -1417,6 +1603,226 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
         ctx.bumps.event_authority,
         &ev,
     )?;
+
+    // #999 / #1010: Realtime StakePool `SolDeposit`/`StakeDeposit`/`SolReferral`/`StakeReferral`
+    // + 2-epoch `FutureEpoch::Two`-aware `<= 1.5x` clamped `SolWithdrawal`/`StakeWithdrawal`!
+    let launched_lst_key = *ctx.accounts.launched_lst.account().address();
+    let is_pda_manager = anchor_lang::address_eq(&lst_sp.manager, &launched_lst_key);
+    let cur_sol_dep = core::cmp::min(lst_sp.sol_deposit_fee.approx_bps(), 10_000) as u16;
+    let cur_stake_dep = core::cmp::min(lst_sp.stake_deposit_fee.approx_bps(), 10_000) as u16;
+    let cur_sol_wd = core::cmp::min(lst_sp.sol_withdrawal_fee.approx_bps(), 10_000) as u16;
+    let cur_stake_wd = core::cmp::min(lst_sp.stake_withdrawal_fee.approx_bps(), 10_000) as u16;
+
+    let mut tracked_sol_dep = cur_sol_dep;
+    let mut tracked_sol_wd = cur_sol_wd;
+
+    if let Some((sp_prog_view, sp_mut_view)) = opt_sp_cpi {
+        require!(
+            anchor_lang::address_eq(sp_prog_view.address(), &lst_sp_prog_key)
+                && sp_prog_view.executable(),
+            ToroError::InvalidStakePoolProgram
+        );
+        require!(
+            anchor_lang::address_eq(sp_mut_view.address(), &lst_sp_key)
+                && sp_mut_view.is_writable(),
+            ToroError::InvalidStakePool
+        );
+
+        let preset = parse_preset(ctx.accounts.launched_lst.aggro_preset)?;
+        let mode = ctx
+            .accounts
+            .launched_lst
+            .transfer_fee_lever
+            .mode_enum()
+            .map_err(map_lever_err)?;
+        let target_vol_bps = ctx.accounts.launched_lst.transfer_fee_lever.target_vol_bps;
+        let flash_detonate_bps = ctx
+            .accounts
+            .launched_lst
+            .transfer_fee_lever
+            .flash_detonate_bps;
+
+        if is_pda_manager && snap.observed && mode != FeeLeverMode::CreatorSet {
+            let (sp_min, sp_max, _sp_init, sp_max_step) = preset.stake_pool_mint_burn_params();
+            // Deadzone-down deposit friction when spot sits under floor NAV; surge-up on vol above floor!
+            let deadzone_down_deposit = spot_to_use < floor_price_x64;
+
+            // 1. Realtime SAME-SLOT `SolDeposit` (tag 4) & `StakeDeposit` (tag 5)
+            let next_sol_dep = step_realtime_fee_bps(
+                cur_sol_dep,
+                sp_min,
+                sp_max,
+                sp_max_step,
+                target_vol_bps,
+                flash_detonate_bps,
+                snap.twap_vol_bps,
+                deadzone_down_deposit,
+            );
+            if next_sol_dep != cur_sol_dep {
+                cpi::set_stake_pool_fee_bps(
+                    &lst_sp_prog_key,
+                    sp_mut_view,
+                    ctx.accounts.launched_lst.account(),
+                    FEE_TYPE_SOL_DEPOSIT,
+                    next_sol_dep,
+                    lst_seeds,
+                )?;
+                let dep_ev = FeeLeverCranked {
+                    scope: lst_mint_key,
+                    lever_kind: 4,
+                    old_bps: cur_sol_dep,
+                    new_bps: next_sol_dep,
+                    twap_vol_bps: snap.twap_vol_bps,
+                    observed: 1,
+                    slot: clock.slot,
+                };
+                cpi::emit_both(
+                    ctx.accounts.event_authority.account(),
+                    ctx.bumps.event_authority,
+                    &dep_ev,
+                )?;
+            }
+            tracked_sol_dep = next_sol_dep;
+
+            let next_stake_dep = step_realtime_fee_bps(
+                cur_stake_dep,
+                sp_min,
+                sp_max,
+                sp_max_step,
+                target_vol_bps,
+                flash_detonate_bps,
+                snap.twap_vol_bps,
+                deadzone_down_deposit,
+            );
+            if next_stake_dep != cur_stake_dep {
+                cpi::set_stake_pool_fee_bps(
+                    &lst_sp_prog_key,
+                    sp_mut_view,
+                    ctx.accounts.launched_lst.account(),
+                    FEE_TYPE_STAKE_DEPOSIT,
+                    next_stake_dep,
+                    lst_seeds,
+                )?;
+            }
+
+            // 2. Realtime SAME-SLOT `SolReferral` (tag 0) & `StakeReferral` (tag 1):
+            //    sync to creator's capped harvest share (0% once creator is renounced!).
+            let target_ref_pct: u8 = if anchor_lang::address_eq(
+                &ctx.accounts.launched_lst.creator,
+                &Address::default(),
+            ) || ctx.accounts.launched_lst.creator_harvest_bps == 0
+            {
+                0
+            } else {
+                core::cmp::min(ctx.accounts.launched_lst.creator_harvest_bps / 100, 20) as u8
+            };
+            if lst_sp.sol_referral_fee != target_ref_pct {
+                cpi::set_stake_pool_referral_fee(
+                    &lst_sp_prog_key,
+                    sp_mut_view,
+                    ctx.accounts.launched_lst.account(),
+                    FEE_TYPE_SOL_REFERRAL,
+                    target_ref_pct,
+                    lst_seeds,
+                )?;
+            }
+            if lst_sp.stake_referral_fee != target_ref_pct {
+                cpi::set_stake_pool_referral_fee(
+                    &lst_sp_prog_key,
+                    sp_mut_view,
+                    ctx.accounts.launched_lst.account(),
+                    FEE_TYPE_STAKE_REFERRAL,
+                    target_ref_pct,
+                    lst_seeds,
+                )?;
+            }
+
+            // 3. Epoch-bounded (`FutureEpoch::Two`, `<= 15 bp` off zero / `<= 1.5x` cap)
+            //    `SolWithdrawal` (tag 6) & `StakeWithdrawal` (tag 3) — independently clamped!
+            let compute_next_wd = |cur_fee: StakePoolFee,
+                                   cur_bps: u16,
+                                   staged: Option<StakePoolFee>|
+             -> (u16, bool) {
+                if cur_fee.numerator > 0 && cur_bps == 0 {
+                    return (0, false);
+                }
+                let desired = step_realtime_fee_bps(
+                    cur_bps,
+                    sp_min,
+                    sp_max,
+                    sp_max_step,
+                    target_vol_bps,
+                    flash_detonate_bps,
+                    snap.twap_vol_bps,
+                    false,
+                );
+                let clamped = clamp_stake_pool_withdrawal_fee_bps(cur_bps, desired);
+                let staged_bps =
+                    staged.map(|f| core::cmp::min(f.approx_bps(), 10_000) as u16);
+                let should_push = match staged_bps {
+                    Some(sb) => sb != clamped,
+                    None => clamped != cur_bps,
+                };
+                (clamped, should_push)
+            };
+
+            let (next_sol_wd, push_sol_wd) = compute_next_wd(
+                lst_sp.sol_withdrawal_fee,
+                cur_sol_wd,
+                lst_sp.next_sol_withdrawal_fee,
+            );
+            if push_sol_wd {
+                cpi::set_stake_pool_fee_bps(
+                    &lst_sp_prog_key,
+                    sp_mut_view,
+                    ctx.accounts.launched_lst.account(),
+                    FEE_TYPE_SOL_WITHDRAWAL,
+                    next_sol_wd,
+                    lst_seeds,
+                )?;
+                let wd_ev = FeeLeverCranked {
+                    scope: lst_mint_key,
+                    lever_kind: 5,
+                    old_bps: cur_sol_wd,
+                    new_bps: next_sol_wd,
+                    twap_vol_bps: snap.twap_vol_bps,
+                    observed: 1,
+                    slot: clock.slot,
+                };
+                cpi::emit_both(
+                    ctx.accounts.event_authority.account(),
+                    ctx.bumps.event_authority,
+                    &wd_ev,
+                )?;
+            }
+            tracked_sol_wd = next_sol_wd;
+
+            let (next_stake_wd, push_stake_wd) = compute_next_wd(
+                lst_sp.stake_withdrawal_fee,
+                cur_stake_wd,
+                lst_sp.next_stake_withdrawal_fee,
+            );
+            if push_stake_wd {
+                cpi::set_stake_pool_fee_bps(
+                    &lst_sp_prog_key,
+                    sp_mut_view,
+                    ctx.accounts.launched_lst.account(),
+                    FEE_TYPE_STAKE_WITHDRAWAL,
+                    next_stake_wd,
+                    lst_seeds,
+                )?;
+            }
+        }
+    }
+
+    ctx.accounts.launched_lst.pool_fee_flags = POOL_FEE_FLAG_INITIALIZED
+        | if is_pda_manager {
+            POOL_FEE_FLAG_PDA_MANAGER
+        } else {
+            0
+        };
+    ctx.accounts.launched_lst.sol_deposit_fee_bps = tracked_sol_dep;
+    ctx.accounts.launched_lst.sol_withdrawal_fee_bps = tracked_sol_wd;
     Ok(())
 }
 
@@ -2232,5 +2638,374 @@ pub fn handle_execute_transfer_hook_adapter(
             &ev,
         )?;
     }
+    Ok(())
+}
+
+// =============================================================================
+// Instruction 55: `withdraw_sol_with_ratchet` (PR #1508 Ratchet on LST Burn/Withdraw #999)
+// =============================================================================
+
+#[event_cpi]
+#[derive(Accounts)]
+pub struct WithdrawSolWithRatchet {
+    #[account(mut)]
+    pub withdrawer: Signer,
+    #[account(
+        mut,
+        seeds = [PROTOCOL_CONFIG_SEED],
+        bump = config.bump,
+    )]
+    pub config: Account<ProtocolConfig>,
+    #[account(
+        mut,
+        seeds = [LAUNCHED_LST_SEED, launched_lst.mint.as_ref()],
+        bump = launched_lst.bump,
+    )]
+    pub launched_lst: Account<LaunchedLst>,
+    #[account(
+        mut,
+        seeds = [ACTOR_REF_SEED, launched_lst.mint.as_ref(), withdrawer.address().as_ref()],
+        bump = actor_ref.bump,
+    )]
+    pub actor_ref: Account<ActorRefCounter>,
+    /// CHECK: Verified against `launched_lst.stake_pool_program`.
+    pub lst_stake_pool_program: UncheckedAccount,
+    /// CHECK: Verified against `launched_lst.stake_pool`.
+    #[account(mut)]
+    pub lst_stake_pool: UncheckedAccount,
+    /// CHECK: Verified against `launched_lst.withdraw_authority`.
+    pub lst_withdraw_authority: UncheckedAccount,
+    /// CHECK: Verified against `launched_lst.reserve_stake`.
+    #[account(mut)]
+    pub lst_reserve_stake: UncheckedAccount,
+    /// CHECK: Verified against `launched_lst.manager_fee_account`.
+    #[account(mut)]
+    pub lst_manager_fee_ata: UncheckedAccount,
+    /// CHECK: Withdrawer's source LST ATA (verified owner == `withdrawer`).
+    #[account(mut)]
+    pub withdrawer_lst_ata: UncheckedAccount,
+    /// CHECK: Verified against `launched_lst.mint`.
+    #[account(mut)]
+    pub lst_mint: UncheckedAccount,
+    /// CHECK: Sink PDA `[TOROSOL_SINK_VAULT_SEED]` (receives ratchet fee SOL -> burns `toroSOL`).
+    #[account(mut, seeds = [TOROSOL_SINK_VAULT_SEED], bump = config.sink_bump)]
+    pub sink_pda: UncheckedAccount,
+    /// CHECK: Sink PDA's `toroSOL` ATA.
+    #[account(mut)]
+    pub sink_torosol_ata: UncheckedAccount,
+    /// CHECK: Canonical `toroSOL` StakePool program.
+    pub torosol_stake_pool_program: UncheckedAccount,
+    /// CHECK: Canonical `toroSOL` StakePool.
+    #[account(mut)]
+    pub torosol_stake_pool: UncheckedAccount,
+    /// CHECK: Canonical `toroSOL` withdraw authority PDA.
+    pub torosol_withdraw_authority: UncheckedAccount,
+    /// CHECK: Canonical `toroSOL` reserve stake.
+    #[account(mut)]
+    pub torosol_reserve_stake: UncheckedAccount,
+    /// CHECK: Canonical `toroSOL` manager fee ATA.
+    #[account(mut)]
+    pub torosol_manager_fee_ata: UncheckedAccount,
+    /// CHECK: Canonical `TOROSOL_MINT`.
+    #[account(mut)]
+    pub torosol_mint: UncheckedAccount,
+    /// CHECK: Clock sysvar.
+    pub clock: UncheckedAccount,
+    /// CHECK: StakeHistory sysvar.
+    pub stake_history: UncheckedAccount,
+    /// CHECK: Stake program.
+    pub stake_program: UncheckedAccount,
+    pub system_program: Program<System>,
+    /// CHECK: Verified `TOKEN_2022_PROGRAM_ID`.
+    pub token_2022_program: UncheckedAccount,
+}
+
+/// Redeems `lst_amount` of a launched LST to SOL while enforcing the PR #1508
+/// `SlotReferenceFee` quadratic repetition ratchet (`#999`):
+/// - Humans on their 1st/2nd tx pay `0 bp` ratchet fee (pure StakePool `WithdrawSolWithSlippage`).
+/// - Repeat same-slot / rapid-window bots pay `floor * n^2` ratchet fee redeemed straight into
+///   the permanent `burnt-toroSOL` sink!
+pub fn handle_withdraw_sol_with_ratchet(
+    ctx: &mut Context<WithdrawSolWithRatchet>,
+    lst_amount: u64,
+    min_sol_out: u64,
+) -> Result<()> {
+    require!(lst_amount > 0, ToroError::ZeroAmount);
+    let lst_mint_key = ctx.accounts.launched_lst.mint;
+    let lst_sp_prog_key = ctx.accounts.launched_lst.stake_pool_program;
+    require!(
+        anchor_lang::address_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
+            && anchor_lang::address_eq(
+                ctx.accounts.lst_stake_pool_program.address(),
+                &lst_sp_prog_key
+            )
+            && ctx.accounts.lst_stake_pool_program.account().executable()
+            && anchor_lang::address_eq(
+                ctx.accounts.lst_stake_pool.address(),
+                &ctx.accounts.launched_lst.stake_pool
+            )
+            && anchor_lang::address_eq(
+                ctx.accounts.lst_withdraw_authority.address(),
+                &ctx.accounts.launched_lst.withdraw_authority
+            )
+            && anchor_lang::address_eq(
+                ctx.accounts.lst_reserve_stake.address(),
+                &ctx.accounts.launched_lst.reserve_stake
+            )
+            && anchor_lang::address_eq(
+                ctx.accounts.lst_manager_fee_ata.address(),
+                &ctx.accounts.launched_lst.manager_fee_account
+            )
+            && anchor_lang::address_eq(
+                ctx.accounts.token_2022_program.address(),
+                &TOKEN_2022_PROGRAM_ID
+            ),
+        ToroError::InvalidStakePool
+    );
+    require!(
+        !anchor_lang::address_eq(
+            ctx.accounts.withdrawer_lst_ata.address(),
+            ctx.accounts.lst_manager_fee_ata.address()
+        ),
+        ToroError::DuplicateAccount
+    );
+    let src_tok = cpi::verify_token_account_of(
+        ctx.accounts.withdrawer_lst_ata.account(),
+        &lst_mint_key,
+        &TOKEN_2022_PROGRAM_ID,
+    )?;
+    require!(
+        anchor_lang::address_eq(&src_tok.owner, ctx.accounts.withdrawer.address()),
+        ToroError::Unauthorized
+    );
+
+    // 1. Evaluate PR #1508 SlotReferenceFee repetition ratchet (humans on 1st/2nd trade = 0 bps!).
+    let clock = Clock::get()?;
+    let quote = apply_single_actor_reference(
+        &mut ctx.accounts.launched_lst.slot_ref_config,
+        &mut ctx.accounts.actor_ref.state,
+        lst_amount,
+        clock.slot,
+    )?;
+
+    let net_lst = lst_amount
+        .checked_sub(quote.fee_amount)
+        .ok_or(ToroError::MathOverflow)?;
+    require!(net_lst > 0, ToroError::ZeroOutput);
+
+    // 2. Route assessed PR #1508 bot-spam repetition slice -> WithdrawSol -> burnt-toroSOL sink!
+    if quote.fee_amount > 0 {
+        let sink_sol_before = ctx.accounts.sink_pda.account().lamports();
+        cpi::withdraw_sol(
+            &lst_sp_prog_key,
+            ctx.accounts.lst_stake_pool.account(),
+            ctx.accounts.lst_withdraw_authority.account(),
+            ctx.accounts.withdrawer.account(),
+            ctx.accounts.withdrawer_lst_ata.account(),
+            ctx.accounts.lst_reserve_stake.account(),
+            ctx.accounts.sink_pda.account(),
+            ctx.accounts.lst_manager_fee_ata.account(),
+            ctx.accounts.lst_mint.account(),
+            ctx.accounts.clock.account(),
+            ctx.accounts.stake_history.account(),
+            ctx.accounts.stake_program.account(),
+            ctx.accounts.token_2022_program.account(),
+            quote.fee_amount,
+            &[],
+        )?;
+        let sink_sol_after = ctx.accounts.sink_pda.account().lamports();
+        let sol_received = sink_sol_after
+            .checked_sub(sink_sol_before)
+            .ok_or(ToroError::MathOverflow)?;
+        require!(sol_received > 0, ToroError::ZeroOutput);
+
+        let sink_bump = [ctx.accounts.config.sink_bump];
+        let sink_seeds: &[&[u8]] = &[TOROSOL_SINK_VAULT_SEED, &sink_bump];
+        let burned = burn_sol_to_torosol_sink_inner(
+            &mut ctx.accounts.config,
+            ctx.accounts.sink_pda.account(),
+            sink_seeds,
+            ctx.accounts.sink_pda.account(),
+            ctx.accounts.sink_torosol_ata.account(),
+            ctx.accounts.torosol_stake_pool_program.account(),
+            ctx.accounts.torosol_stake_pool.account(),
+            ctx.accounts.torosol_withdraw_authority.account(),
+            ctx.accounts.torosol_reserve_stake.account(),
+            ctx.accounts.torosol_manager_fee_ata.account(),
+            ctx.accounts.sink_torosol_ata.account(),
+            ctx.accounts.torosol_mint.account(),
+            ctx.accounts.system_program.account(),
+            ctx.accounts.token_2022_program.account(),
+            sol_received,
+            0,
+            SINK_SOURCE_SLOT_REF_FEE,
+            Some((
+                ctx.accounts.event_authority.account(),
+                ctx.bumps.event_authority,
+            )),
+        )?;
+        ctx.accounts.launched_lst.total_torosol_burned = ctx
+            .accounts
+            .launched_lst
+            .total_torosol_burned
+            .checked_add(burned)
+            .ok_or(ToroError::MathOverflow)?;
+
+        let srf_ev = SlotRefFeeAssessed {
+            scope: lst_mint_key,
+            actor: *ctx.accounts.withdrawer.address(),
+            pre_fee_amount: lst_amount,
+            effective_bps: quote.effective_bps,
+            fee_amount: quote.fee_amount,
+            own_slot_ordinal: quote.own_slot_ordinal,
+            window_m: quote.window_m,
+            slot: clock.slot,
+        };
+        cpi::emit_both(
+            ctx.accounts.event_authority.account(),
+            ctx.bumps.event_authority,
+            &srf_ev,
+        )?;
+    }
+
+    // 3. Redeem net LST via `WithdrawSolWithSlippage` directly to `withdrawer`.
+    let sol_before = ctx.accounts.withdrawer.account().lamports();
+    cpi::withdraw_sol_with_slippage(
+        &lst_sp_prog_key,
+        ctx.accounts.lst_stake_pool.account(),
+        ctx.accounts.lst_withdraw_authority.account(),
+        ctx.accounts.withdrawer.account(),
+        ctx.accounts.withdrawer_lst_ata.account(),
+        ctx.accounts.lst_reserve_stake.account(),
+        ctx.accounts.withdrawer.account(),
+        ctx.accounts.lst_manager_fee_ata.account(),
+        ctx.accounts.lst_mint.account(),
+        ctx.accounts.clock.account(),
+        ctx.accounts.stake_history.account(),
+        ctx.accounts.stake_program.account(),
+        ctx.accounts.token_2022_program.account(),
+        net_lst,
+        min_sol_out,
+        &[],
+    )?;
+    let sol_after = ctx.accounts.withdrawer.account().lamports();
+    let received_sol = sol_after
+        .checked_sub(sol_before)
+        .ok_or(ToroError::MathOverflow)?;
+    require!(received_sol > 0, ToroError::ZeroOutput);
+    require!(received_sol >= min_sol_out, ToroError::SlippageExceeded);
+
+    Ok(())
+}
+
+// =============================================================================
+// Instruction 56: `accept_stake_pool_manager` (PDA Co-Signer for SetManager #1003)
+// =============================================================================
+
+#[event_cpi]
+#[derive(Accounts)]
+pub struct AcceptStakePoolManager {
+    pub current_manager: Signer,
+    #[account(
+        mut,
+        seeds = [LAUNCHED_LST_SEED, launched_lst.mint.as_ref()],
+        bump = launched_lst.bump,
+    )]
+    pub launched_lst: Account<LaunchedLst>,
+    /// CHECK: Verified against `launched_lst.stake_pool_program`.
+    pub lst_stake_pool_program: UncheckedAccount,
+    /// CHECK: Verified against `launched_lst.stake_pool`.
+    #[account(mut)]
+    pub lst_stake_pool: UncheckedAccount,
+    /// CHECK: Verified 0-custody PDA Token-2022 ATA owned by `launched_lst` for `launched_lst.mint`.
+    pub new_manager_fee_ata: UncheckedAccount,
+}
+
+/// Co-signs upstream SPL StakePool `SetManager` (tag `11`) with BOTH `current_manager (signer)`
+/// and `LaunchedLst` PDA (`new_manager` signer) so existing pools (`stacc`, `toroLST-ARpP`) and
+/// new `/create` launches transfer `manager` + `manager_fee_account` strictly into 0-custody PDA
+/// control (`#1003` / `#1010`).
+pub fn handle_accept_stake_pool_manager(
+    ctx: &mut Context<AcceptStakePoolManager>,
+) -> Result<()> {
+    let lst_mint_key = ctx.accounts.launched_lst.mint;
+    let lst_sp_prog_key = ctx.accounts.launched_lst.stake_pool_program;
+    let lst_sp_key = ctx.accounts.launched_lst.stake_pool;
+    let lst_bump = ctx.accounts.launched_lst.bump;
+    let launched_lst_key = *ctx.accounts.launched_lst.account().address();
+
+    require!(
+        anchor_lang::address_eq(
+            ctx.accounts.lst_stake_pool_program.address(),
+            &lst_sp_prog_key
+        ) && ctx.accounts.lst_stake_pool_program.account().executable()
+            && anchor_lang::address_eq(ctx.accounts.lst_stake_pool.address(), &lst_sp_key),
+        ToroError::InvalidStakePool
+    );
+
+    let (parsed_sp, _, _) =
+        cpi::parse_stake_pool(ctx.accounts.lst_stake_pool.account(), Some(&lst_sp_prog_key))?;
+    require!(
+        anchor_lang::address_eq(&parsed_sp.pool_mint, &lst_mint_key),
+        ToroError::InvalidMint
+    );
+    require!(
+        anchor_lang::address_eq(&parsed_sp.manager, ctx.accounts.current_manager.address()),
+        ToroError::Unauthorized
+    );
+
+    // Strictly enforce 0-custody PDA-owned Token-2022 fee account (no delegate, no close_authority!).
+    let _ = cpi::verify_pda_token_account(
+        ctx.accounts.new_manager_fee_ata.account(),
+        &lst_mint_key,
+        &launched_lst_key,
+        &TOKEN_2022_PROGRAM_ID,
+    )?;
+
+    let bump_slice = [lst_bump];
+    let lst_seeds: &[&[u8]] = &[LAUNCHED_LST_SEED, lst_mint_key.as_ref(), &bump_slice];
+    cpi::set_stake_pool_manager(
+        &lst_sp_prog_key,
+        ctx.accounts.lst_stake_pool.account(),
+        ctx.accounts.current_manager.account(),
+        ctx.accounts.launched_lst.account(),
+        ctx.accounts.new_manager_fee_ata.account(),
+        lst_seeds,
+    )?;
+
+    // Post-CPI verification: confirm StakePool accepted PDA as manager & PDA ATA as manager_fee_account!
+    let (sp_after, _, _) =
+        cpi::parse_stake_pool(ctx.accounts.lst_stake_pool.account(), Some(&lst_sp_prog_key))?;
+    let new_mgr_fee_key = *ctx.accounts.new_manager_fee_ata.address();
+    require!(
+        anchor_lang::address_eq(&sp_after.manager, &launched_lst_key)
+            && anchor_lang::address_eq(&sp_after.manager_fee_account, &new_mgr_fee_key),
+        ToroError::InvalidStakePool
+    );
+
+    let old_dep = ctx.accounts.launched_lst.sol_deposit_fee_bps;
+    let new_dep = core::cmp::min(sp_after.sol_deposit_fee.approx_bps(), 10_000) as u16;
+    let new_wd = core::cmp::min(sp_after.sol_withdrawal_fee.approx_bps(), 10_000) as u16;
+    let lst = &mut ctx.accounts.launched_lst;
+    lst.manager_fee_account = new_mgr_fee_key;
+    lst.pool_fee_flags = POOL_FEE_FLAG_INITIALIZED | POOL_FEE_FLAG_PDA_MANAGER;
+    lst.sol_deposit_fee_bps = new_dep;
+    lst.sol_withdrawal_fee_bps = new_wd;
+
+    let clock = Clock::get()?;
+    let ev = FeeLeverCranked {
+        scope: lst_mint_key,
+        lever_kind: 6,
+        old_bps: old_dep,
+        new_bps: new_dep,
+        twap_vol_bps: 0,
+        observed: 1,
+        slot: clock.slot,
+    };
+    cpi::emit_both(
+        ctx.accounts.event_authority.account(),
+        ctx.bumps.event_authority,
+        &ev,
+    )?;
     Ok(())
 }

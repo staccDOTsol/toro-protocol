@@ -42,24 +42,26 @@ use anchor_lang::{
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer as SysTransfer};
 use toro_common::{
-    bps_mul_floor, calc_nav_x64, convert_floor_nonzero, derive_stake_pool_withdraw_authority,
-    evaluate_single_actor, inspect_t22_mint_extensions, is_pinned_stake_pool_program,
-    is_supported_token_program, ActorRefState, AggroPreset, FeeLever, FeeLeverConfig, FeeLeverMode,
-    ParsedMint, ParsedStakePool, ParsedTokenAccount, ParsedTransferFeeConfig, ParsedWhirlpool,
-    SlotReferenceFeeConfig, T22ExtensionFlags, TwapRingBuffer, EMPIRE_ORCA_CONFIG,
-    MAX_CRANK_TIP_BPS, MAX_ROUTER_FEE_BPS, MEMO_PROGRAM_ID, ORCA_MAINNET_CONFIG,
-    ORCA_WHIRLPOOL_PROGRAM_ID, Q64, STAKE_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
-    SYSVAR_STAKE_HISTORY_ID, TOKEN_2022_PROGRAM_ID, TOKEN_ACCOUNT_BASE_LEN, TOKEN_PROGRAM_ID,
-    TOROSOL_MINT, TOROSOL_STAKE_POOL, TOROSOL_STAKE_POOL_PROGRAM, WSOL_MINT,
+    bps_mul_ceil, bps_mul_floor, calc_nav_x64, convert_floor_nonzero,
+    derive_stake_pool_withdraw_authority, evaluate_single_actor, inspect_t22_mint_extensions,
+    is_pinned_stake_pool_program, is_supported_token_program, ActorRefState, AggroPreset, FeeLever,
+    FeeLeverConfig, FeeLeverMode, ParsedMint, ParsedStakePool, ParsedTokenAccount,
+    ParsedTransferFeeConfig, ParsedWhirlpool, SlotReferenceFeeConfig, T22ExtensionFlags,
+    TwapRingBuffer, EMPIRE_ORCA_CONFIG, MAX_CRANK_TIP_BPS, MAX_ROUTER_FEE_BPS, MEMO_PROGRAM_ID,
+    ORCA_MAINNET_CONFIG, ORCA_WHIRLPOOL_PROGRAM_ID, Q64, STAKE_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    SYSVAR_CLOCK_ID, SYSVAR_STAKE_HISTORY_ID, TOKEN_2022_PROGRAM_ID, TOKEN_ACCOUNT_BASE_LEN,
+    TOKEN_PROGRAM_ID, TOROSOL_MINT, TOROSOL_STAKE_POOL, TOROSOL_STAKE_POOL_PROGRAM, WSOL_MINT,
 };
 
 use crate::{
     cpi,
     launchpad::burn_sol_to_torosol_sink_inner,
+    liq_manager::{evaluate_slot_ref_fee, ManagedPair, PairActorRef},
     state::{
         ActorRefCounter, ProtocolConfig, ToroError, ACTOR_REF_SEED, EVENT_AUTHORITY_SEED,
-        PROTOCOL_CONFIG_SEED, ROUTER_CONFIG_SEED, ROUTER_REFERRAL_SEED, ROUTER_SOL_BRIDGE_SEED,
-        ROUTER_WSOL_BRIDGE_SEED, SINK_SOURCE_ROUTER_FEE, TOROSOL_SINK_VAULT_SEED, WRAP_VAULT_SEED,
+        MANAGED_PAIR_SEED, PROTOCOL_CONFIG_SEED, ROUTER_CONFIG_SEED, ROUTER_REFERRAL_SEED,
+        ROUTER_SOL_BRIDGE_SEED, ROUTER_WSOL_BRIDGE_SEED, SINK_SOURCE_ROUTER_FEE,
+        TOROSOL_SINK_VAULT_SEED, WRAP_VAULT_SEED,
     },
     wrap::{unwrap_internal, wrap_internal, WrapVault},
 };
@@ -81,6 +83,19 @@ pub const WSOL_MINT_2022: Address =
 pub const MIN_SINK_BURN_LAMPORTS: u64 = 10_000;
 /// Hard cap on permissionless keeper micro-bounty paid strictly from fee surplus (`#730`: <= 250 bps).
 pub const MAX_ROUTER_CRANK_BOUNTY_BPS: u16 = 250;
+/// Hard anti-honeypot combined cap for additive `router_fee_lever.current_bps + PR #1508 slot_ref_bps`
+/// (`#999`: base lever `<= MAX_ROUTER_FEE_BPS = 500`, PR #1508 ratchet `<= 2_500`, combined `<= 5_000` = 50%).
+/// Strictly `< 10_000` so `fee_lamports` can NEVER reach 100% of `sol_volume`.
+pub const MAX_COMBINED_ROUTER_FEE_BPS: u16 = 5_000;
+
+/// Universal PR #1508 additive router fee composition (`#999`):
+/// - Casual humans (`slot_ref_bps == 0`): pay exact realtime `router_fee_lever.current_bps` (`<= MAX_ROUTER_FEE_BPS`).
+/// - Repeat bots (`slot_ref_bps > 0`): pay `base_bps + slot_ref_bps`, clamped strictly `<= MAX_COMBINED_ROUTER_FEE_BPS`.
+#[inline]
+pub fn compose_router_effective_bps(base_bps: u16, slot_ref_bps: u16) -> u16 {
+    let base = core::cmp::min(base_bps, MAX_ROUTER_FEE_BPS);
+    core::cmp::min(base.saturating_add(slot_ref_bps), MAX_COMBINED_ROUTER_FEE_BPS)
+}
 
 /// Route kinds emitted in `RouterSwapEvent` & accepted by `quote_view`.
 pub const ROUTE_KIND_LST_MINT_FROM_WSOL: u8 = 0;
@@ -214,6 +229,17 @@ macro_rules! emit_dual {
     }};
 }
 
+/// Out-of-line `RouterSwapEvent` dual emitter (`emit!` + optional `emit_cpi!`) shared by
+/// all 8 router swap instructions (`34..=41`) to keep ELF size compact!
+#[inline(never)]
+fn emit_router_swap_event(ev: RouterSwapEvent, remaining: &[AccountView]) -> Result<()> {
+    emit!(ev);
+    if let Some((ea, bump)) = detect_event_authority(remaining) {
+        cpi::try_emit_self_cpi_event(ea, bump, &ev)?;
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Strict Zero-Trust StakePool, Mint & Token Account Verification (PR #4)
 // =============================================================================
@@ -237,6 +263,7 @@ pub struct VerifiedStakePool {
 /// 4. Asserts `reserve_stake`, `lst_mint`, `manager_fee_account`, `lst_token_program` match header.
 /// 5. Asserts `lst_mint` has `decimals == 9`, `freeze_authority == None`, and for Token-2022 mints
 ///    rejects seizing/freezing/non-transferable/unknown extensions (`permissionless.rs` policy).
+#[inline(never)]
 pub fn verify_stake_pool_and_mint(
     stake_pool_program: &AccountView,
     stake_pool: &AccountView,
@@ -396,6 +423,7 @@ fn required_token_account_space(mint: &AccountView, token_program: &Address) -> 
 
 /// Prefunding-DoS-safe PDA creation (handles pre-existing attacker lamports!).
 /// Returns exact `fronted_by_payer` lamports transferred from `payer` to `target`.
+#[inline(never)]
 fn create_pda_account_allow_prefund(
     payer: &AccountView,
     target: &AccountView,
@@ -445,6 +473,7 @@ fn create_pda_account_allow_prefund(
 /// Unwraps `amount_in` wSOL from `wsol_source` into `sol_bridge` PDA via ephemeral
 /// `wsol_bridge` PDA (`["wsol", swap_authority, wsol_mint]`), refunding 100% of
 /// fronted rent back to `payer` in the SAME instruction. Prefunding-DoS immune!
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn unwrap_wsol_into_sol_bridge(
     payer: &AccountView,
@@ -626,6 +655,7 @@ fn whirlpool_torosol_price_x64(wp: &ParsedWhirlpool) -> Result<u128> {
 /// `protocol_fee_treasury`, and `ProtocolConfig` for `toroSOL` vaults).
 /// Fails CLOSED whenever `wrap_vault.slot_ref_config.is_enabled()` and a required
 /// account is omitted, read-only, or fails its 8-byte Anchor discriminator check!
+#[inline(never)]
 fn extract_wrap_pr1508_accounts(
     wrap_vault: &WrapVault,
     wrap_vault_addr: &Address,
@@ -712,6 +742,245 @@ fn commit_wrap_actor_ref(actor_ref: Option<(AccountView, ActorRefState)>) -> Res
     Ok(())
 }
 
+/// Enforces P2-9 anti-bypass invariant: a caller may omit the 14-account `burnt-toroSOL`
+/// sink tail ONLY if `RouterConfig` PDA (`[ROUTER_CONFIG_SEED]`) is explicitly passed AND
+/// either uninitialized (`SystemProgram`, `0 B`) OR configured with `current_bps == 0` AND
+/// PR #1508 `slot_ref_config` disabled. Whenever `current_bps > 0 || slot_ref_config.is_enabled()`,
+/// omitting the sink tail FAILS CLOSED with `ToroError::MissingSinkAccounts`!
+#[inline(never)]
+fn verify_router_config_allows_zero_fee(rc_acc: &AccountView) -> Result<()> {
+    let (expected_rc, _) = Address::find_program_address(&[ROUTER_CONFIG_SEED], &crate::ID);
+    require!(
+        address_eq(rc_acc.address(), &expected_rc),
+        ToroError::MissingSinkAccounts
+    );
+    if address_eq(rc_acc.owner(), &SYSTEM_PROGRAM_ID) && rc_acc.data_len() == 0 {
+        return Ok(());
+    }
+    require!(
+        address_eq(rc_acc.owner(), &crate::ID),
+        ToroError::InvalidAccountOwner
+    );
+    let d = rc_acc.try_borrow()?;
+    let rc_len = 8 + core::mem::size_of::<RouterConfig>();
+    require!(
+        d.len() == rc_len && &d[..8] == RouterConfig::DISCRIMINATOR,
+        ToroError::InvalidAccountOwner
+    );
+    let rc: &RouterConfig = bytemuck::from_bytes(&d[8..rc_len]);
+    require!(
+        rc.fee_lever.current_bps == 0 && !rc.slot_ref_config.is_enabled(),
+        ToroError::MissingSinkAccounts
+    );
+    Ok(())
+}
+
+/// Enforces P2-9 `ManagedPair` PR #1508 SlotReferenceFee on `route_via_torosol_pool` (`disc 41`).
+///
+/// Caller MUST pass canonical `PDA(["managed-pair", asset_mint])` inside `remaining`:
+/// - Uninitialized (`SystemProgram`, `0 B`): verified non-`ManagedPair` asset (e.g. USDC empire pool).
+/// - Initialized & `mp.whirlpool == whirlpool`: REQUIRES writable `managed_pair`, `pair_actor_ref`
+///   (`init_if_needed` PDA `["actor-ref", managed_pair, swap_authority]`), and target `pair_{torosol|asset}_ata`,
+///   evaluates exact `liq_manager::evaluate_slot_ref_fee`, transfers `ref_fee` into the `ManagedPair`
+///   PDA ATA, and increments `pending_slot_ref_*` + `withheld_*` + `total_fees_paid_*`!
+/// Returns `(swap_amount_after_ref_fee, pair_slot_ref_bps)`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn maybe_collect_managed_pair_slot_ref(
+    payer: &AccountView,
+    swap_authority: &AccountView,
+    asset_mint: &AccountView,
+    whirlpool_acc: &AccountView,
+    input_token_account: &AccountView,
+    input_authority: &AccountView,
+    input_authority_seeds: &[&[u8]],
+    input_token_program: &Address,
+    input_mint_view: &AccountView,
+    input_is_torosol: bool,
+    swap_input_amount: u64,
+    remaining: &[AccountView],
+) -> Result<(u64, u16)> {
+    let (expected_pair, _) = Address::find_program_address(
+        &[MANAGED_PAIR_SEED, asset_mint.address().as_ref()],
+        &crate::ID,
+    );
+    let mut mp_acc = *remaining
+        .iter()
+        .find(|a| address_eq(a.address(), &expected_pair))
+        .ok_or(ToroError::MissingSinkAccounts)?;
+
+    // Verified non-ManagedPair asset (e.g. raw USDC empire pool).
+    if address_eq(mp_acc.owner(), &SYSTEM_PROGRAM_ID) && mp_acc.data_len() == 0 {
+        return Ok((swap_input_amount, 0));
+    }
+
+    require!(
+        address_eq(mp_acc.owner(), &crate::ID),
+        ToroError::InvalidAccountOwner
+    );
+    let mp_len = 8 + core::mem::size_of::<ManagedPair>();
+    let (mp_whirlpool, target_pair_ata_key, asset_decimals) = {
+        let d = mp_acc.try_borrow()?;
+        require!(
+            d.len() == mp_len && &d[..8] == ManagedPair::DISCRIMINATOR,
+            ToroError::InvalidAccountOwner
+        );
+        let mp: &ManagedPair = bytemuck::from_bytes(&d[8..mp_len]);
+        require!(
+            address_eq(&mp.asset_mint, asset_mint.address()),
+            ToroError::InvalidMint
+        );
+        let dst_key = if input_is_torosol {
+            mp.pair_torosol_ata
+        } else {
+            mp.pair_asset_ata
+        };
+        (mp.whirlpool, dst_key, mp.asset_decimals)
+    };
+
+    // Only enforce ManagedPair SlotRef when routing through this ManagedPair's Whirlpool.
+    if !address_eq(&mp_whirlpool, whirlpool_acc.address()) {
+        return Ok((swap_input_amount, 0));
+    }
+
+    require!(mp_acc.is_writable(), ToroError::MissingSinkAccounts);
+    let (expected_par, par_bump) = Address::find_program_address(
+        &[
+            ACTOR_REF_SEED,
+            expected_pair.as_ref(),
+            swap_authority.address().as_ref(),
+        ],
+        &crate::ID,
+    );
+    let mut par_acc = *remaining
+        .iter()
+        .find(|a| address_eq(a.address(), &expected_par))
+        .ok_or(ToroError::MissingSinkAccounts)?;
+    let dst_ata = *remaining
+        .iter()
+        .find(|a| address_eq(a.address(), &target_pair_ata_key))
+        .ok_or(ToroError::MissingSinkAccounts)?;
+    require!(
+        par_acc.is_writable() && dst_ata.is_writable(),
+        ToroError::MissingSinkAccounts
+    );
+
+    let par_len = 8 + core::mem::size_of::<PairActorRef>();
+    if address_eq(par_acc.owner(), &SYSTEM_PROGRAM_ID) && par_acc.data_len() == 0 {
+        let par_bump_slice = [par_bump];
+        let par_seeds: &[&[u8]] = &[
+            ACTOR_REF_SEED,
+            expected_pair.as_ref(),
+            swap_authority.address().as_ref(),
+            &par_bump_slice,
+        ];
+        create_pda_account_allow_prefund(payer, &par_acc, par_len, &crate::ID, par_seeds)?;
+        let mut d = par_acc.try_borrow_mut()?;
+        d[..8].copy_from_slice(PairActorRef::DISCRIMINATOR);
+        d[8..par_len].fill(0);
+        let par: &mut PairActorRef = bytemuck::from_bytes_mut(&mut d[8..par_len]);
+        par.managed_pair = expected_pair;
+        par.actor = *swap_authority.address();
+        par.bump = par_bump;
+    }
+
+    let clock = Clock::get()?;
+    let (eff_bps, ref_fee) = {
+        require!(
+            address_eq(par_acc.owner(), &crate::ID),
+            ToroError::InvalidAccountOwner
+        );
+        let mut mp_d = mp_acc.try_borrow_mut()?;
+        let mp: &mut ManagedPair = bytemuck::from_bytes_mut(&mut mp_d[8..mp_len]);
+        let mut par_d = par_acc.try_borrow_mut()?;
+        require!(
+            par_d.len() == par_len && &par_d[..8] == PairActorRef::DISCRIMINATOR,
+            ToroError::InvalidAccountOwner
+        );
+        let par: &mut PairActorRef = bytemuck::from_bytes_mut(&mut par_d[8..par_len]);
+        require!(
+            address_eq(&par.managed_pair, &expected_pair)
+                && address_eq(&par.actor, swap_authority.address()),
+            ToroError::Unauthorized
+        );
+
+        let mut cfg = mp.slot_ref_config;
+        let mut v_slot = mp.vault_slot_ref_slot;
+        let mut v_scnt = mp.vault_slot_ref_count;
+        let mut v_win = mp.vault_window;
+        let mut v_wcnt = mp.vault_window_count;
+        let mut a_slot = par.slot;
+        let mut a_scnt = par.slot_count;
+        let mut a_win = par.window;
+        let mut a_wcnt = par.window_count;
+
+        let res = evaluate_slot_ref_fee(
+            &mut cfg,
+            &mut a_slot,
+            &mut a_scnt,
+            &mut a_win,
+            &mut a_wcnt,
+            &mut v_slot,
+            &mut v_scnt,
+            &mut v_win,
+            &mut v_wcnt,
+            clock.slot,
+            swap_input_amount,
+        )?;
+        mp.slot_ref_config = cfg;
+        mp.vault_slot_ref_slot = v_slot;
+        mp.vault_slot_ref_count = v_scnt;
+        mp.vault_window = v_win;
+        mp.vault_window_count = v_wcnt;
+        par.slot = a_slot;
+        par.slot_count = a_scnt;
+        par.window = a_win;
+        par.window_count = a_wcnt;
+        res
+    };
+
+    let swap_amount = swap_input_amount
+        .checked_sub(ref_fee)
+        .ok_or(ToroError::ZeroOutput)?;
+    require!(swap_amount > 0, ToroError::ZeroOutput);
+
+    if ref_fee > 0 {
+        let pre_bal = read_token_balance(&dst_ata, input_token_program, input_mint_view.address())?;
+        let decimals = if input_is_torosol { 9 } else { asset_decimals };
+        cpi::token_transfer_checked(
+            input_token_program,
+            input_token_account,
+            input_mint_view,
+            &dst_ata,
+            input_authority,
+            ref_fee,
+            decimals,
+            input_authority_seeds,
+        )?;
+        let post_bal = read_token_balance(&dst_ata, input_token_program, input_mint_view.address())?;
+        let actual_ref_fee = post_bal.saturating_sub(pre_bal);
+
+        let mut mp_d = mp_acc.try_borrow_mut()?;
+        let mp: &mut ManagedPair = bytemuck::from_bytes_mut(&mut mp_d[8..mp_len]);
+        let mut par_d = par_acc.try_borrow_mut()?;
+        let par: &mut PairActorRef = bytemuck::from_bytes_mut(&mut par_d[8..par_len]);
+        if input_is_torosol {
+            mp.pending_slot_ref_torosol = mp.pending_slot_ref_torosol.saturating_add(actual_ref_fee);
+            mp.slot_ref_config.withheld_torosol =
+                mp.slot_ref_config.withheld_torosol.saturating_add(actual_ref_fee);
+            par.total_fees_paid_torosol = par.total_fees_paid_torosol.saturating_add(actual_ref_fee);
+        } else {
+            mp.pending_slot_ref_asset = mp.pending_slot_ref_asset.saturating_add(actual_ref_fee);
+            mp.slot_ref_config.withheld_asset =
+                mp.slot_ref_config.withheld_asset.saturating_add(actual_ref_fee);
+            par.total_fees_paid_asset = par.total_fees_paid_asset.saturating_add(actual_ref_fee);
+        }
+    }
+
+    Ok((swap_amount, eff_bps))
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn maybe_skim_and_burn_to_torosol_sink(
     sol_source_pda: &AccountView,
@@ -721,7 +990,24 @@ fn maybe_skim_and_burn_to_torosol_sink(
     system_program: &AccountView,
     remaining: &[AccountView],
 ) -> Result<SinkSkimOutcome> {
-    if remaining.len() < SINK_TAIL_LEN || sol_volume == 0 {
+    if sol_volume == 0 {
+        return Ok(SinkSkimOutcome::default());
+    }
+    require!(!remaining.is_empty(), ToroError::MissingSinkAccounts);
+
+    let (expected_rc, _) = Address::find_program_address(&[ROUTER_CONFIG_SEED], &crate::ID);
+    let (expected_vault, vault_bump) =
+        Address::find_program_address(&[ROUTER_FEE_VAULT_SEED], &crate::ID);
+
+    // P2-9 mandatory sink check: omit 14-account sink tail ONLY when RouterConfig PDA is
+    // explicitly passed AND uninitialized or configured with 0 fee + PR #1508 disabled!
+    if remaining.len() < SINK_TAIL_LEN
+        || !address_eq(remaining[1].address(), &expected_vault)
+        || (address_eq(remaining[0].address(), &expected_rc)
+            && address_eq(remaining[0].owner(), &SYSTEM_PROGRAM_ID)
+            && remaining[0].data_len() == 0)
+    {
+        verify_router_config_allows_zero_fee(&remaining[0])?;
         return Ok(SinkSkimOutcome::default());
     }
 
@@ -740,9 +1026,6 @@ fn maybe_skim_and_burn_to_torosol_sink(
     let torosol_token_prog = remaining[12];
     let clock_acc = remaining[13];
 
-    let (expected_rc, _) = Address::find_program_address(&[ROUTER_CONFIG_SEED], &crate::ID);
-    let (expected_vault, vault_bump) =
-        Address::find_program_address(&[ROUTER_FEE_VAULT_SEED], &crate::ID);
     let (expected_pc, _) = Address::find_program_address(&[PROTOCOL_CONFIG_SEED], &crate::ID);
     let (expected_sink, _) = Address::find_program_address(&[TOROSOL_SINK_VAULT_SEED], &crate::ID);
 
@@ -808,20 +1091,29 @@ fn maybe_skim_and_burn_to_torosol_sink(
             srf_bps = quote.effective_bps;
         }
 
-        let eff = core::cmp::min(core::cmp::max(base_bps, srf_bps), MAX_ROUTER_FEE_BPS);
+        // Universal PR #1508 additive composition (`#999`):
+        // effective_bps = realtime router_fee_lever.current_bps + PR #1508 slot_ref ratchet!
+        let eff = compose_router_effective_bps(base_bps, srf_bps);
         rc.total_routes = rc.total_routes.saturating_add(1);
         rc.total_sol_routed = rc.total_sol_routed.saturating_add(sol_volume);
         (eff, srf_bps)
     };
 
-    let fee_lamports = bps_mul_floor(sol_volume, effective_bps)?;
-    if fee_lamports == 0 || fee_lamports >= sol_volume {
+    // Humans (`slot_ref_bps == 0`) use floor rounding matching `quote_view` / off-chain quotes;
+    // repeat bots (`slot_ref_bps > 0`) use exact PR #1508 ceiling rounding so ratchet fees never round to 0!
+    let fee_lamports = if slot_ref_bps > 0 {
+        bps_mul_ceil(sol_volume, effective_bps)?
+    } else {
+        bps_mul_floor(sol_volume, effective_bps)?
+    };
+    if fee_lamports == 0 {
         return Ok(SinkSkimOutcome {
             fee_lamports: 0,
             slot_ref_bps,
             torosol_burned: 0,
         });
     }
+    require!(fee_lamports < sol_volume, ToroError::ZeroOutput);
 
     // 2. Transfer fee_lamports into rent-exempt 0-custody `router_fee_vault` PDA.
     let rent_min = Rent::get()?.try_minimum_balance(0)?;
@@ -1146,7 +1438,7 @@ pub fn handle_lst_mint_from_wsol(
     require!(actual_out > 0, ToroError::ZeroOutput);
     require!(actual_out >= min_out, ToroError::SlippageExceeded);
 
-    emit_dual!(
+    emit_router_swap_event(
         RouterSwapEvent {
             route_kind: ROUTE_KIND_LST_MINT_FROM_WSOL,
             actor: *swap_authority.address(),
@@ -1158,8 +1450,8 @@ pub fn handle_lst_mint_from_wsol(
             slot_ref_bps: sink_outcome.slot_ref_bps,
             torosol_burned: sink_outcome.torosol_burned,
         },
-        remaining
-    );
+        remaining,
+    )?;
     Ok(())
 }
 
@@ -1247,22 +1539,17 @@ pub fn handle_lst_redeem_to_wsol(
 
     let remaining = ctx.remaining_accounts();
     let mut sink_outcome = SinkSkimOutcome::default();
+    let (expected_sol_bridge, sol_bump) = Address::find_program_address(
+        &[ROUTER_SOL_BRIDGE_SEED, swap_authority.address().as_ref()],
+        &crate::ID,
+    );
 
-    if remaining.len() >= 2 + SINK_TAIL_LEN {
+    if remaining.len() >= 2 + SINK_TAIL_LEN
+        && address_eq(remaining[0].address(), &expected_sol_bridge)
+        && address_eq(remaining[1].address(), &SYSTEM_PROGRAM_ID)
+    {
         let sol_bridge = remaining[0];
         let system_program = remaining[1];
-        require!(
-            address_eq(system_program.address(), &SYSTEM_PROGRAM_ID),
-            ToroError::InvalidAccountOwner
-        );
-        let (expected_sol_bridge, sol_bump) = Address::find_program_address(
-            &[ROUTER_SOL_BRIDGE_SEED, swap_authority.address().as_ref()],
-            &crate::ID,
-        );
-        require!(
-            address_eq(sol_bridge.address(), &expected_sol_bridge),
-            ToroError::Unauthorized
-        );
 
         let sol_before = sol_bridge.lamports();
         cpi::withdraw_sol_with_slippage(
@@ -1313,6 +1600,10 @@ pub fn handle_lst_redeem_to_wsol(
         cpi::system_transfer(&sol_bridge, &wsol_destination, net_sol, sol_seeds)?;
         cpi::token_sync_native(native_token_program.address(), &wsol_destination)?;
     } else {
+        // P2-9 mandatory sink check: direct 0-fee fast path requires explicit RouterConfig PDA
+        // proving uninitialized OR `current_bps == 0 && !slot_ref_config.is_enabled()`!
+        require!(!remaining.is_empty(), ToroError::MissingSinkAccounts);
+        verify_router_config_allows_zero_fee(&remaining[0])?;
         cpi::withdraw_sol_with_slippage(
             stake_pool_program.address(),
             &stake_pool,
@@ -1345,7 +1636,7 @@ pub fn handle_lst_redeem_to_wsol(
     require!(actual_out > 0, ToroError::ZeroOutput);
     require!(actual_out >= min_out, ToroError::SlippageExceeded);
 
-    emit_dual!(
+    emit_router_swap_event(
         RouterSwapEvent {
             route_kind: ROUTE_KIND_LST_REDEEM_TO_WSOL,
             actor: *swap_authority.address(),
@@ -1357,8 +1648,8 @@ pub fn handle_lst_redeem_to_wsol(
             slot_ref_bps: sink_outcome.slot_ref_bps,
             torosol_burned: sink_outcome.torosol_burned,
         },
-        remaining
-    );
+        remaining,
+    )?;
     Ok(())
 }
 
@@ -1572,7 +1863,7 @@ pub fn handle_swap_lst_to_lst(
     require!(actual_out > 0, ToroError::ZeroOutput);
     require!(actual_out >= min_out, ToroError::SlippageExceeded);
 
-    emit_dual!(
+    emit_router_swap_event(
         RouterSwapEvent {
             route_kind: ROUTE_KIND_SWAP_LST_TO_LST,
             actor: *swap_authority.address(),
@@ -1584,8 +1875,8 @@ pub fn handle_swap_lst_to_lst(
             slot_ref_bps: sink_outcome.slot_ref_bps,
             torosol_burned: sink_outcome.torosol_burned,
         },
-        remaining
-    );
+        remaining,
+    )?;
     Ok(())
 }
 
@@ -1705,7 +1996,7 @@ pub fn handle_wrap_route(
     };
     commit_wrap_actor_ref(actor_ref)?;
 
-    emit_dual!(
+    emit_router_swap_event(
         RouterSwapEvent {
             route_kind: ROUTE_KIND_WRAP,
             actor,
@@ -1717,8 +2008,8 @@ pub fn handle_wrap_route(
             slot_ref_bps: 0,
             torosol_burned: 0,
         },
-        ctx.remaining_accounts()
-    );
+        ctx.remaining_accounts(),
+    )?;
     Ok(())
 }
 
@@ -1794,7 +2085,7 @@ pub fn handle_unwrap_route(
     )?;
     commit_wrap_actor_ref(actor_ref)?;
 
-    emit_dual!(
+    emit_router_swap_event(
         RouterSwapEvent {
             route_kind: ROUTE_KIND_UNWRAP,
             actor,
@@ -1806,8 +2097,8 @@ pub fn handle_unwrap_route(
             slot_ref_bps: outcome.slot_ref_fee_bps,
             torosol_burned: 0,
         },
-        ctx.remaining_accounts()
-    );
+        ctx.remaining_accounts(),
+    )?;
     Ok(())
 }
 
@@ -2101,7 +2392,7 @@ pub fn handle_wsol_to_wrapped_lst(
         &[],
     )?;
 
-    emit_dual!(
+    emit_router_swap_event(
         RouterSwapEvent {
             route_kind: ROUTE_KIND_WSOL_TO_WRAPPED_LST,
             actor,
@@ -2113,8 +2404,8 @@ pub fn handle_wsol_to_wrapped_lst(
             slot_ref_bps: sink_outcome.slot_ref_bps,
             torosol_burned: sink_outcome.torosol_burned,
         },
-        ctx.remaining_accounts()
-    );
+        ctx.remaining_accounts(),
+    )?;
     Ok(())
 }
 
@@ -2367,7 +2658,7 @@ pub fn handle_wrapped_lst_to_wsol(
     require!(actual_out > 0, ToroError::ZeroOutput);
     require!(actual_out >= min_out, ToroError::SlippageExceeded);
 
-    emit_dual!(
+    emit_router_swap_event(
         RouterSwapEvent {
             route_kind: ROUTE_KIND_WRAPPED_LST_TO_WSOL,
             actor,
@@ -2376,11 +2667,11 @@ pub fn handle_wrapped_lst_to_wsol(
             amount_in,
             amount_out: actual_out,
             router_fee_lamports: sink_outcome.fee_lamports,
-            slot_ref_bps: sink_outcome.slot_ref_bps,
+            slot_ref_bps: sink_outcome.slot_ref_bps.saturating_add(unwrap_out.slot_ref_fee_bps),
             torosol_burned: sink_outcome.torosol_burned,
         },
-        remaining
-    );
+        remaining,
+    )?;
     Ok(())
 }
 
@@ -2596,6 +2887,7 @@ pub fn handle_route_via_torosol_pool(
 
     let remaining = ctx.remaining_accounts();
     let sink_outcome: SinkSkimOutcome;
+    let pair_slot_ref_bps: u16;
     let actual_out: u64;
     let (input_mint, output_mint);
 
@@ -2651,6 +2943,23 @@ pub fn handle_route_via_torosol_pool(
             read_token_balance(&torosol_bridge, &TOKEN_2022_PROGRAM_ID, &TOROSOL_MINT)?;
         require!(minted_torosol > 0, ToroError::ZeroOutput);
 
+        // P2-9: Accrue ManagedPair PR #1508 SlotRef when routing through a ManagedPair pool!
+        let (swap_torosol_in, mp_srf_bps) = maybe_collect_managed_pair_slot_ref(
+            &payer,
+            &swap_authority,
+            &asset_mint,
+            &whirlpool_acc,
+            &torosol_bridge,
+            &sol_bridge,
+            sol_seeds,
+            &TOKEN_2022_PROGRAM_ID,
+            &torosol_mint,
+            true,
+            minted_torosol,
+            remaining,
+        )?;
+        pair_slot_ref_bps = mp_srf_bps;
+
         let (tp_a, tp_b, mint_a, mint_b, owner_a, owner_b, a_to_b) = if torosol_is_a {
             (
                 &torosol_tp,
@@ -2690,7 +2999,7 @@ pub fn handle_route_via_torosol_pool(
                 &ta2,
                 &oracle,
             ],
-            minted_torosol,
+            swap_torosol_in,
             0,
             sqrt_price_limit,
             true,
@@ -2724,6 +3033,23 @@ pub fn handle_route_via_torosol_pool(
         input_mint = *asset_mint.address();
         output_mint = *wsol_mint.address();
         let wsol_before = read_token_balance(&user_wsol, native_tp.address(), wsol_mint.address())?;
+
+        // P2-9: Accrue ManagedPair PR #1508 SlotRef when routing through a ManagedPair pool!
+        let (swap_asset_in, mp_srf_bps) = maybe_collect_managed_pair_slot_ref(
+            &payer,
+            &swap_authority,
+            &asset_mint,
+            &whirlpool_acc,
+            &user_asset,
+            &swap_authority,
+            &[],
+            asset_tp.address(),
+            &asset_mint,
+            false,
+            amount_in,
+            remaining,
+        )?;
+        pair_slot_ref_bps = mp_srf_bps;
 
         let (tp_a, tp_b, mint_a, mint_b, owner_a, owner_b, a_to_b) = if torosol_is_a {
             (
@@ -2764,7 +3090,7 @@ pub fn handle_route_via_torosol_pool(
                 &ta2,
                 &oracle,
             ],
-            amount_in,
+            swap_asset_in,
             0,
             sqrt_price_limit,
             true,
@@ -2843,7 +3169,7 @@ pub fn handle_route_via_torosol_pool(
     require!(actual_out > 0, ToroError::ZeroOutput);
     require!(actual_out >= min_out, ToroError::SlippageExceeded);
 
-    emit_dual!(
+    emit_router_swap_event(
         RouterSwapEvent {
             route_kind: ROUTE_KIND_VIA_TOROSOL_POOL,
             actor: *swap_authority.address(),
@@ -2852,11 +3178,11 @@ pub fn handle_route_via_torosol_pool(
             amount_in,
             amount_out: actual_out,
             router_fee_lamports: sink_outcome.fee_lamports,
-            slot_ref_bps: sink_outcome.slot_ref_bps,
+            slot_ref_bps: sink_outcome.slot_ref_bps.saturating_add(pair_slot_ref_bps),
             torosol_burned: sink_outcome.torosol_burned,
         },
-        remaining
-    );
+        remaining,
+    )?;
     Ok(())
 }
 
@@ -2909,7 +3235,7 @@ pub fn handle_init_router_config(
         ToroError::Unauthorized
     );
 
-    // Fund 0-byte `router_fee_vault` system PDA to exact rent-exempt minimum (`890_880` lamports)!
+    // Fund 0-byte `router_fee_vault` system PDA to exact live rent-exempt minimum (`650_240` lamports on SIMD-0437)!
     let rent_min = Rent::get()?.try_minimum_balance(0)?;
     if router_fee_vault.lamports() < rent_min {
         let deficit = rent_min - router_fee_vault.lamports();
@@ -2956,11 +3282,7 @@ pub fn handle_init_router_config(
         .init_from_preset(preset, initial_oracle_price_x64, clock.unix_timestamp, clock.slot)
         .map_err(|_| ToroError::InvalidFeeLeverMode)?;
 
-    let mut slot_ref_config = SlotReferenceFeeConfig::from_preset(preset);
-    slot_ref_config.cap_basis_points =
-        core::cmp::min(slot_ref_config.cap_basis_points, MAX_ROUTER_FEE_BPS);
-    slot_ref_config.slow_cap_basis_points =
-        core::cmp::min(slot_ref_config.slow_cap_basis_points, MAX_ROUTER_FEE_BPS);
+    let slot_ref_config = SlotReferenceFeeConfig::from_preset(preset);
 
     let rc = &mut ctx.accounts.router_config;
     rc.torosol_mint = TOROSOL_MINT;
@@ -3024,14 +3346,7 @@ pub struct CrankRouterFeeLever {
 /// unpinned), and `fee_volume_delta` strictly from on-chain `total_sol_routed` delta — NEVER
 /// trusting caller price/volume arguments! Pays micro-bounty strictly from `router_fee_vault`
 /// surplus ABOVE the 0-byte rent-exempt floor ONLY on genuine transitions (`observed && fee_changed`).
-pub fn handle_crank_router_fee_lever(
-    ctx: &mut Context<CrankRouterFeeLever>,
-    _observed_price_x64_lo: u64,
-    _observed_price_x64_hi: u64,
-    _floor_price_x64_lo: u64,
-    _floor_price_x64_hi: u64,
-    _fee_volume_delta: u64,
-) -> Result<()> {
+pub fn handle_crank_router_fee_lever(ctx: &mut Context<CrankRouterFeeLever>) -> Result<()> {
     let caller = *ctx.accounts.caller.account();
     let router_fee_vault = *ctx.accounts.router_fee_vault.account();
     let torosol_sp_acc = *ctx.accounts.torosol_stake_pool.account();
@@ -3083,10 +3398,11 @@ pub fn handle_crank_router_fee_lever(
     };
 
     // 3. Trustless on-chain volume delta strictly from `router_config.total_sol_routed`.
+    //    Advance `last_cranked_sol_routed` ONLY when `outcome.observed` so same-slot / sub-spacing
+    //    cranks never drop unrecorded volume from the next valid TWAP observation!
     let clock = Clock::get()?;
     let rc = &mut *ctx.accounts.router_config;
     let onchain_volume_delta = rc.total_sol_routed.saturating_sub(rc.last_cranked_sol_routed);
-    rc.last_cranked_sol_routed = rc.total_sol_routed;
 
     let outcome = rc
         .fee_lever
@@ -3099,6 +3415,9 @@ pub fn handle_crank_router_fee_lever(
             clock.slot,
         )
         .map_err(|_| ToroError::NonMonotonicTimestamp)?;
+    if outcome.observed {
+        rc.last_cranked_sol_routed = rc.total_sol_routed;
+    }
 
     let crank_tip_bps = rc.crank_tip_bps;
     let mode = rc.fee_lever.mode;
@@ -3536,6 +3855,8 @@ mod tests {
     fn router_pod_layout_aligned() {
         assert_eq!(core::mem::align_of::<RouterConfig>(), 8);
         assert_eq!(core::mem::size_of::<RouterConfig>() % 8, 0);
+        // Frozen live mainnet RouterConfig size (#930): 8B disc + 1,328B body = 1,336B
+        assert_eq!(8 + core::mem::size_of::<RouterConfig>(), 1_336);
     }
 
     #[test]
@@ -3560,5 +3881,25 @@ mod tests {
             assert!(lever.is_renounced());
             assert!(lever.creator_set_bps(&creator, lever.min_bps).is_err());
         }
+    }
+
+    #[test]
+    fn router_additive_pr1508_composition_and_caps() {
+        // Casual human (`slot_ref_bps == 0`): exact realtime base lever (`<= MAX_ROUTER_FEE_BPS`).
+        assert_eq!(compose_router_effective_bps(0, 0), 0);
+        assert_eq!(compose_router_effective_bps(20, 0), 20);
+        assert_eq!(compose_router_effective_bps(500, 0), 500);
+        assert_eq!(compose_router_effective_bps(999, 0), MAX_ROUTER_FEE_BPS);
+
+        // Repeat bot (`slot_ref_bps > 0`): STRICTLY ADDITIVE `base + slot_ref` (never swallowed by `max`!).
+        assert_eq!(compose_router_effective_bps(25, 135), 160);
+        assert_eq!(compose_router_effective_bps(50, 45), 95);
+        assert_eq!(compose_router_effective_bps(20, 500), 520);
+        assert_eq!(compose_router_effective_bps(500, 2_500), 3_000);
+        assert_eq!(
+            compose_router_effective_bps(500, 10_000),
+            MAX_COMBINED_ROUTER_FEE_BPS
+        );
+        assert!(MAX_COMBINED_ROUTER_FEE_BPS < 10_000);
     }
 }

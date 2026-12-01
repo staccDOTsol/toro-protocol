@@ -70,6 +70,28 @@ pub const RENOUNCE_ROUTER_CREATOR_TAG: u8 = 45;
 pub const QUOTE_VIEW_TAG: u8 = 46;
 pub const FLUSH_ROUTER_FEE_VAULT_TAG: u8 = 47;
 
+/// Hard anti-honeypot cap on base `router_fee_lever.current_bps`.
+pub const MAX_ROUTER_FEE_BPS: u16 = 500;
+/// Hard anti-honeypot combined cap for additive `base_bps + PR #1508 slot_ref_bps` (`#999`).
+pub const MAX_COMBINED_ROUTER_FEE_BPS: u16 = 5_000;
+
+/// Universal PR #1508 additive router fee composition (`#999`):
+/// `min(min(base_bps, 500) + slot_ref_bps, 5_000)`.
+#[inline]
+pub const fn compose_router_effective_bps(base_bps: u16, slot_ref_bps: u16) -> u16 {
+    let base = if base_bps > MAX_ROUTER_FEE_BPS {
+        MAX_ROUTER_FEE_BPS
+    } else {
+        base_bps
+    };
+    let sum = base.saturating_add(slot_ref_bps);
+    if sum > MAX_COMBINED_ROUTER_FEE_BPS {
+        MAX_COMBINED_ROUTER_FEE_BPS
+    } else {
+        sum
+    }
+}
+
 /// Exact PR #4 instruction data length: `[tag: u8, amount_in: u64 LE, minimum_out: u64 LE]`.
 pub const PR4_ARGS_LEN: usize = 17;
 /// Aggregator-mode minimum_out floor matching PR #4 (route-level min_out governs).
@@ -545,10 +567,10 @@ pub fn build_init_router_config_ix(
     Instruction::new_with_bytes(router_program, &data, accounts)
 }
 
-/// Builds trustless permissionless `crank_router_fee_lever` (`tag = 43`).
+/// Builds trustless permissionless `crank_router_fee_lever` (`tag = 43`, 1-byte payload `[43]`).
 /// On-chain handler derives floor NAV from `TOROSOL_STAKE_POOL`, spot from pinned
 /// `reference_whirlpool` (or `TOROSOL_STAKE_POOL` when unpinned), and volume from
-/// `router_config.total_sol_routed` — ignoring caller price/volume args.
+/// `router_config.total_sol_routed`.
 pub fn build_crank_router_fee_lever_ix(
     router_program: Pubkey,
     caller: Pubkey,
@@ -558,11 +580,9 @@ pub fn build_crank_router_fee_lever_ix(
     let (router_fee_vault, _) = derive_router_fee_vault(&router_program);
     let torosol_stake_pool: Pubkey = TOROSOL_STAKE_POOL_STR.parse().unwrap();
     let system_program: Pubkey = SYSTEM_PROGRAM_STR.parse().unwrap();
-    let mut data = vec![0u8; 41];
-    data[0] = CRANK_ROUTER_FEE_LEVER_TAG;
     Instruction::new_with_bytes(
         router_program,
-        &data,
+        &[CRANK_ROUTER_FEE_LEVER_TAG],
         vec![
             AccountMeta::new(caller, true),
             AccountMeta::new(router_config, false),

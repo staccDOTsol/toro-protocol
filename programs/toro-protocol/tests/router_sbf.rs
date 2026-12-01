@@ -53,14 +53,15 @@ use {
         WHIRLPOOL_ACCOUNT_DISC, WHIRLPOOL_LEN, WSOL_MINT,
     },
     toro_protocol::{
+        liq_manager::ManagedPair,
         router::{
             RouterConfig, ROUTE_KIND_LST_MINT_FROM_WSOL, ROUTE_KIND_LST_REDEEM_TO_WSOL,
             ROUTE_KIND_SWAP_LST_TO_LST,
         },
         state::{
-            ProtocolConfig, ACTOR_REF_SEED, EVENT_AUTHORITY_SEED, PROTOCOL_CONFIG_SEED,
-            TOROSOL_SINK_VAULT_SEED, WRAP_ESCROW_SEED, WRAP_FEE_VAULT_SEED, WRAP_MINT_SEED,
-            WRAP_TREASURY_SEED, WRAP_VAULT_SEED,
+            ProtocolConfig, ACTOR_REF_SEED, EVENT_AUTHORITY_SEED, MANAGED_PAIR_SEED,
+            PROTOCOL_CONFIG_SEED, TOROSOL_SINK_VAULT_SEED, WRAP_ESCROW_SEED, WRAP_FEE_VAULT_SEED,
+            WRAP_MINT_SEED, WRAP_TREASURY_SEED, WRAP_VAULT_SEED,
         },
         wrap::CreateWrappedMintParams,
     },
@@ -141,6 +142,14 @@ fn mock_stake_pool_so() -> Vec<u8> {
             .join("tests/mock-stake-pool/target/deploy/mock_stake_pool.so"),
     )
     .expect("build mock-stake-pool.so with --tools-version v1.57 first")
+}
+
+fn mock_orca_whirlpool_so() -> Vec<u8> {
+    std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/mock-orca-whirlpool/target/deploy/mock_orca_whirlpool.so"),
+    )
+    .expect("build mock-orca-whirlpool.so with --tools-version v1.57 first")
 }
 
 /// Builds a valid 611-byte SPL StakePool account buffer matching `ParsedStakePool::parse`.
@@ -910,16 +919,6 @@ fn test_02_router_init_referral_spl_and_t22_prefund_immune() {
 #[test]
 fn test_03_wsol_to_t22_transfer_fee_lst_and_burnt_torosol_sink() {
     let mut env = TestEnv::new();
-    // Initialize RouterConfig on MostAggro (20 bps router fee, 100 bps keeper bounty)
-    env.init_router_config(
-        AggroPreset::MostAggro as u8,
-        FeeLeverMode::Hybrid as u8,
-        20,
-        5,
-        100,
-        100,
-    )
-    .expect("init_router_config");
 
     let t22_pool = env.create_stake_pool(
         pk(&SANCTUM_SPL_STAKE_POOL_PROGRAM),
@@ -945,7 +944,7 @@ fn test_03_wsol_to_t22_transfer_fee_lst_and_burnt_torosol_sink() {
     // Attacker prefunds wsol_bridge to try DoS -> must STILL succeed cleanly!
     env.svm.airdrop(&addr(&wsol_bridge), 555).unwrap();
 
-    // 3A: Pure PR #4 17-account `lst_mint_from_wsol` (1 SOL -> T22 LST, 0% router fee)
+    // 3A: Pre-init 0% router fee PR #4 `lst_mint_from_wsol` (passes uninitialized `[router_config]` proving no fee configured yet!)
     let mint_accs = MintRouteAccounts {
         payer: env.user.pubkey(),
         swap_authority: env.user.pubkey(),
@@ -965,9 +964,20 @@ fn test_03_wsol_to_t22_transfer_fee_lst_and_burnt_torosol_sink() {
         sol_bridge,
         wsol_bridge,
     };
-    let ix_mint_pure = build_lst_mint_from_wsol_ix(pid(), &mint_accs, LAMPORTS_PER_SOL, 990_000_000, None).unwrap();
-    let m_mint = send_tx(&mut env.svm, &[ix_mint_pure], &env.user, &[&env.user])
-        .expect("pure PR #4 wSOL -> T22 LST");
+    let mut ix_mint_pure =
+        build_lst_mint_from_wsol_ix(pid(), &mint_accs, LAMPORTS_PER_SOL, 990_000_000, None).unwrap();
+    // P2-9: Even pre-init, omitting `router_config` completely MUST fail closed!
+    assert!(
+        send_tx(&mut env.svm, &[ix_mint_pure.clone()], &env.user, &[&env.user])
+            .as_ref()
+            .is_err_and(|e| e.contains("Custom(6012)")),
+        "omitting router_config must reject with MissingSinkAccounts(6012)"
+    );
+    ix_mint_pure
+        .accounts
+        .push(AccountMeta::new_readonly(env.router_config, false));
+    let m_mint = send_tx(&mut env.svm, &[ix_mint_pure.clone()], &env.user, &[&env.user])
+        .expect("pre-init 0% PR #4 wSOL -> T22 LST");
     let lst_bal_1 = read_token_amount(&env.svm, &user_lst);
     let ref_bal_1 = read_token_amount(&env.svm, &referral_ata);
     // 1 SOL at 1:1 minus 25bp deposit fee (2_500_000) -> 997_500_000 LST; referral = 50% of 2_500_000 = 1_250_000!
@@ -975,6 +985,24 @@ fn test_03_wsol_to_t22_transfer_fee_lst_and_burnt_torosol_sink() {
     assert_eq!(ref_bal_1, 1_250_000);
     // Ephemeral wsol_bridge closed cleanly (0 lamports)!
     assert!(env.svm.get_account(&addr(&wsol_bridge)).map(|a| a.lamports).unwrap_or(0) == 0);
+
+    // Initialize RouterConfig on MostAggro (20 bps router fee, 100 bps keeper bounty)
+    env.init_router_config(
+        AggroPreset::MostAggro as u8,
+        FeeLeverMode::Hybrid as u8,
+        20,
+        5,
+        100,
+        100,
+    )
+    .expect("init_router_config");
+
+    // P2-9: Once RouterConfig has fee_bps > 0, passing only `[router_config]` MUST FAIL CLOSED (`MissingSinkAccounts = 6012`)!
+    let r_bypass = send_tx(&mut env.svm, &[ix_mint_pure], &env.user, &[&env.user]);
+    assert!(
+        r_bypass.as_ref().is_err_and(|e| e.contains("Custom(6012)")),
+        "omitting 14-account sink tail when fee_bps > 0 must reject with MissingSinkAccounts(6012), got {r_bypass:?}"
+    );
 
     // Initialize user's PR #1508 ActorRefCounter for RouterConfig (strictly required when slot_ref enabled!).
     let user_router_actor_ref = env.init_actor_ref(env.router_config, env.user.pubkey());
@@ -1036,6 +1064,8 @@ fn test_03_wsol_to_t22_transfer_fee_lst_and_burnt_torosol_sink() {
     );
 
     // 3C: `lst_redeem_to_wsol` (tag 35) WITH burnt-toroSOL sink tail!
+    // Note: this is the 3rd same-slot swap by `env.user` (`3B-dust`=#1, `3B`=#2, `3C`=#3), so
+    // additive `base(20bp) + PR #1508 MostAggro(15*3^2=135bp) = 155bp` applies (`~489_788_750` net)!
     let wsol_before = read_token_amount(&env.svm, &user_wsol);
     let redeem_accs = RedeemRouteAccounts {
         swap_authority: env.user.pubkey(),
@@ -1055,7 +1085,7 @@ fn test_03_wsol_to_t22_transfer_fee_lst_and_burnt_torosol_sink() {
         stake_program: pk(&STAKE_PROGRAM_ID),
     };
     let tail = env.sink_tail(user_router_actor_ref);
-    let ix_redeem = build_lst_redeem_to_wsol_ix(
+    let ix_redeem_tight = build_lst_redeem_to_wsol_ix(
         pid(),
         &redeem_accs,
         500_000_000,
@@ -1063,10 +1093,24 @@ fn test_03_wsol_to_t22_transfer_fee_lst_and_burnt_torosol_sink() {
         Some((&sol_bridge, &sys_pk(), &tail)),
     )
     .unwrap();
+    assert!(
+        send_tx(&mut env.svm, &[ix_redeem_tight], &env.user, &[&env.user])
+            .as_ref()
+            .is_err_and(|e| e.contains("Custom(6004)")),
+        "3rd same-slot redeem pays additive 20+135=155bp, so min_out=490M must reject SlippageExceeded(6004)"
+    );
+    let ix_redeem = build_lst_redeem_to_wsol_ix(
+        pid(),
+        &redeem_accs,
+        500_000_000,
+        489_000_000,
+        Some((&sol_bridge, &sys_pk(), &tail)),
+    )
+    .unwrap();
     let m_redeem = send_tx(&mut env.svm, &[ix_redeem], &env.user, &[&env.user])
         .expect("T22 LST -> wSOL + burnt-toroSOL sink");
     let wsol_after = read_token_amount(&env.svm, &user_wsol);
-    assert!(wsol_after > wsol_before + 490_000_000);
+    assert!(wsol_after > wsol_before + 489_000_000);
     let pc_after_acc = env.svm.get_account(&addr(&env.protocol_config)).unwrap();
     let pc_after: &ProtocolConfig = bytemuck::from_bytes(&pc_after_acc.data[8..]);
     assert!(pc_after.total_torosol_burned > 1_001_000, "redeem must also accrue burnt-toroSOL sink");
@@ -1368,70 +1412,19 @@ fn test_05_composed_wsol_to_wrapped_t22_lst_and_back() {
     let (sol_bridge, _) = derive_sol_bridge(&env.user.pubkey(), &pid());
     let (wsol_bridge, _) = derive_wsol_bridge(&env.user.pubkey(), &pk(&WSOL_MINT), &pid());
     let (lst_bridge, _) = derive_lst_bridge(&env.user.pubkey(), &t22_pool.mint, &pid());
+    let user_router_actor_ref = env.init_actor_ref(env.router_config, env.user.pubkey());
+    let sink_metas = env.sink_tail(user_router_actor_ref).to_account_metas();
 
-    // 5A: Single-tx atomic `wsol_to_wrapped_lst` (tag 39): 1 SOL -> T22 LST (200bp transfer fee!) -> PR #694 wrapped LST!
-    // First test slippage guard: gross pre-T22-fee min_out = 995_000_000 MUST FAIL because underlying 200bp T22 fee
-    // cuts actual escrow credit to 980_000_000 (and 25bp referral takes 2_450_000 -> user gets ~977_550_000)!
-    let build_w2wl = |min_out: u64| {
-        Instruction::new_with_bytes(
-            pid(),
-            &pack_two_u64_args(WSOL_TO_WRAPPED_LST_TAG, LAMPORTS_PER_SOL, min_out),
-            vec![
-                AccountMeta::new(env.user.pubkey(), true),
-                AccountMeta::new_readonly(env.user.pubkey(), true),
-                AccountMeta::new(user_wsol, false),
-                AccountMeta::new(user_wrapped, false),
-                AccountMeta::new_readonly(pk(&WSOL_MINT), false),
-                AccountMeta::new(t22_pool.mint, false),
-                AccountMeta::new(lst_ref, false),
-                AccountMeta::new_readonly(pk(&TOKEN_PROGRAM_ID), false),
-                AccountMeta::new_readonly(t22_pool.token_program, false),
-                AccountMeta::new_readonly(sys_pk(), false),
-                AccountMeta::new_readonly(t22_pool.program, false),
-                AccountMeta::new(t22_pool.pool, false),
-                AccountMeta::new_readonly(t22_pool.withdraw_authority, false),
-                AccountMeta::new(t22_pool.reserve_stake, false),
-                AccountMeta::new(t22_pool.manager_fee_account, false),
-                AccountMeta::new(sol_bridge, false),
-                AccountMeta::new(wsol_bridge, false),
-                AccountMeta::new(lst_bridge, false),
-                AccountMeta::new(wrap_vault, false),
-                AccountMeta::new(wrapped_mint, false),
-                AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
-                AccountMeta::new(wrap_escrow, false),
-                AccountMeta::new(ref_wrapped, false),
-            ],
-        )
-    };
-
-    let bad_slip = send_tx(&mut env.svm, &[build_w2wl(995_000_000)], &env.user, &[&env.user]);
-    assert!(bad_slip.is_err(), "post-T22-fee slippage under-delivery MUST reject!");
-
-    let m_w2wl = send_tx(&mut env.svm, &[build_w2wl(970_000_000)], &env.user, &[&env.user])
-        .expect("atomic wsol_to_wrapped_lst over 200bp T22 LST");
-    let wrapped_bal = read_token_amount(&env.svm, &user_wrapped);
-    let ref_wrapped_bal = read_token_amount(&env.svm, &ref_wrapped);
-    // Underlying T22 2% fee -> 980_000_000 actual_in -> 25bp referral = 2_450_000 -> user gets 977_550_000!
-    assert_eq!(wrapped_bal, 977_550_000);
-    assert_eq!(ref_wrapped_bal, 2_450_000);
-    // Both ephemeral bridges closed cleanly!
-    assert_eq!(env.svm.get_account(&addr(&wsol_bridge)).map(|a| a.lamports).unwrap_or(0), 0);
-    assert_eq!(env.svm.get_account(&addr(&lst_bridge)).map(|a| a.lamports).unwrap_or(0), 0);
-
-    // 5B: Single-tx atomic `wrapped_lst_to_wsol` (tag 40):
-    // Unwraps 500_000_000 wrapped LST -> escrow transfers T22 LST into ephemeral `lst_bridge` (withholding 200bp T22 fee ON `lst_bridge`!)
-    // -> WithdrawSol -> AUTO `HarvestWithheldTokensToMint` on `lst_bridge` -> CloseAccount `lst_bridge` -> SyncNative wSOL!
-    let wsol_before = read_token_amount(&env.svm, &user_wsol);
-    let ix_wl2w = Instruction::new_with_bytes(
-        pid(),
-        &pack_two_u64_args(WRAPPED_LST_TO_WSOL_TAG, 500_000_000, 480_000_000),
-        vec![
+    // 5A: Single-tx atomic `wsol_to_wrapped_lst` (tag 39): 1 SOL -> 5bp router fee -> T22 LST (200bp) -> PR #694 wrapped LST!
+    let build_w2wl = |min_out: u64, with_sink: bool| {
+        let mut metas = vec![
             AccountMeta::new(env.user.pubkey(), true),
             AccountMeta::new_readonly(env.user.pubkey(), true),
-            AccountMeta::new(user_wrapped, false),
             AccountMeta::new(user_wsol, false),
+            AccountMeta::new(user_wrapped, false),
             AccountMeta::new_readonly(pk(&WSOL_MINT), false),
             AccountMeta::new(t22_pool.mint, false),
+            AccountMeta::new(lst_ref, false),
             AccountMeta::new_readonly(pk(&TOKEN_PROGRAM_ID), false),
             AccountMeta::new_readonly(t22_pool.token_program, false),
             AccountMeta::new_readonly(sys_pk(), false),
@@ -1440,22 +1433,97 @@ fn test_05_composed_wsol_to_wrapped_t22_lst_and_back() {
             AccountMeta::new_readonly(t22_pool.withdraw_authority, false),
             AccountMeta::new(t22_pool.reserve_stake, false),
             AccountMeta::new(t22_pool.manager_fee_account, false),
-            AccountMeta::new_readonly(pk(&SYSVAR_CLOCK_ID), false),
-            AccountMeta::new_readonly(pk(&SYSVAR_STAKE_HISTORY_ID), false),
-            AccountMeta::new_readonly(pk(&STAKE_PROGRAM_ID), false),
             AccountMeta::new(sol_bridge, false),
+            AccountMeta::new(wsol_bridge, false),
             AccountMeta::new(lst_bridge, false),
             AccountMeta::new(wrap_vault, false),
             AccountMeta::new(wrapped_mint, false),
             AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
             AccountMeta::new(wrap_escrow, false),
-        ],
+            AccountMeta::new(ref_wrapped, false),
+        ];
+        if with_sink {
+            metas.extend(sink_metas.clone());
+        }
+        Instruction::new_with_bytes(
+            pid(),
+            &pack_two_u64_args(WSOL_TO_WRAPPED_LST_TAG, LAMPORTS_PER_SOL, min_out),
+            metas,
+        )
+    };
+
+    // P2-9: Omitting sink tail on `wsol_to_wrapped_lst` when `fee_bps = 5 > 0` MUST fail closed (`6012`)!
+    assert!(
+        send_tx(&mut env.svm, &[build_w2wl(1, false)], &env.user, &[&env.user])
+            .as_ref()
+            .is_err_and(|e| e.contains("Custom(6012)")),
+        "wsol_to_wrapped_lst without sink tail must fail closed with MissingSinkAccounts(6012)"
+    );
+
+    let bad_slip = send_tx(&mut env.svm, &[build_w2wl(995_000_000, true)], &env.user, &[&env.user]);
+    assert!(bad_slip.is_err(), "post-T22-fee slippage under-delivery MUST reject!");
+
+    let m_w2wl = send_tx(&mut env.svm, &[build_w2wl(970_000_000, true)], &env.user, &[&env.user])
+        .expect("atomic wsol_to_wrapped_lst over 200bp T22 LST + mandatory sink");
+    let wrapped_bal = read_token_amount(&env.svm, &user_wrapped);
+    let ref_wrapped_bal = read_token_amount(&env.svm, &ref_wrapped);
+    // 1 SOL - 5bp router fee (500_000) = 999_500_000 -> -2% T22 fee (19_990_000) = 979_510_000 -> 25bp referral = 2_448_775 -> user = 977_061_225!
+    assert_eq!(wrapped_bal, 977_061_225);
+    assert_eq!(ref_wrapped_bal, 2_448_775);
+    // Both ephemeral bridges closed cleanly!
+    assert_eq!(env.svm.get_account(&addr(&wsol_bridge)).map(|a| a.lamports).unwrap_or(0), 0);
+    assert_eq!(env.svm.get_account(&addr(&lst_bridge)).map(|a| a.lamports).unwrap_or(0), 0);
+
+    // 5B: Single-tx atomic `wrapped_lst_to_wsol` (tag 40) WITH mandatory sink tail!
+    let wsol_before = read_token_amount(&env.svm, &user_wsol);
+    let mut wl2w_metas = vec![
+        AccountMeta::new(env.user.pubkey(), true),
+        AccountMeta::new_readonly(env.user.pubkey(), true),
+        AccountMeta::new(user_wrapped, false),
+        AccountMeta::new(user_wsol, false),
+        AccountMeta::new_readonly(pk(&WSOL_MINT), false),
+        AccountMeta::new(t22_pool.mint, false),
+        AccountMeta::new_readonly(pk(&TOKEN_PROGRAM_ID), false),
+        AccountMeta::new_readonly(t22_pool.token_program, false),
+        AccountMeta::new_readonly(sys_pk(), false),
+        AccountMeta::new_readonly(t22_pool.program, false),
+        AccountMeta::new(t22_pool.pool, false),
+        AccountMeta::new_readonly(t22_pool.withdraw_authority, false),
+        AccountMeta::new(t22_pool.reserve_stake, false),
+        AccountMeta::new(t22_pool.manager_fee_account, false),
+        AccountMeta::new_readonly(pk(&SYSVAR_CLOCK_ID), false),
+        AccountMeta::new_readonly(pk(&SYSVAR_STAKE_HISTORY_ID), false),
+        AccountMeta::new_readonly(pk(&STAKE_PROGRAM_ID), false),
+        AccountMeta::new(sol_bridge, false),
+        AccountMeta::new(lst_bridge, false),
+        AccountMeta::new(wrap_vault, false),
+        AccountMeta::new(wrapped_mint, false),
+        AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+        AccountMeta::new(wrap_escrow, false),
+    ];
+    // P2-9: Omitting sink tail on `wrapped_lst_to_wsol` MUST fail closed (`6012`)!
+    let ix_wl2w_bypass = Instruction::new_with_bytes(
+        pid(),
+        &pack_two_u64_args(WRAPPED_LST_TO_WSOL_TAG, 500_000_000, 1),
+        wl2w_metas.clone(),
+    );
+    assert!(
+        send_tx(&mut env.svm, &[ix_wl2w_bypass], &env.user, &[&env.user])
+            .as_ref()
+            .is_err_and(|e| e.contains("Custom(6012)")),
+        "wrapped_lst_to_wsol without sink tail must fail closed with MissingSinkAccounts(6012)"
+    );
+    wl2w_metas.extend(sink_metas);
+    let ix_wl2w = Instruction::new_with_bytes(
+        pid(),
+        &pack_two_u64_args(WRAPPED_LST_TO_WSOL_TAG, 500_000_000, 480_000_000),
+        wl2w_metas,
     );
     let m_wl2w = send_tx(&mut env.svm, &[ix_wl2w], &env.user, &[&env.user])
-        .expect("atomic wrapped_lst_to_wsol with T22 HarvestWithheld cleanup!");
+        .expect("atomic wrapped_lst_to_wsol with T22 HarvestWithheld cleanup + mandatory sink!");
     let wsol_after = read_token_amount(&env.svm, &user_wsol);
-    // 500_000_000 unwrapped - 2% T22 transfer fee (10_000_000 harvested to lst_mint!) = 490_000_000 lamports!
-    assert_eq!(wsol_after - wsol_before, 490_000_000);
+    // 500_000_000 unwrapped -> -2% T22 fee = 490_000_000 SOL -> -5bp router fee (245_000) = 489_755_000 lamports!
+    assert_eq!(wsol_after - wsol_before, 489_755_000);
     // Ephemeral `lst_bridge` MUST be closed cleanly even though it received a T22 transfer-fee transfer!
     assert_eq!(env.svm.get_account(&addr(&lst_bridge)).map(|a| a.lamports).unwrap_or(0), 0);
 
@@ -1935,12 +2003,10 @@ fn test_06_adversarial_security_rejections() {
     );
     let _ = ROUTE_VIA_TOROSOL_POOL_TAG;
 
-    // 6G: `crank_router_fee_lever` (tag 43) rejects spoofed StakePool & unpinned Whirlpool!
-    let mut bad_crank_d = vec![CRANK_ROUTER_FEE_LEVER_TAG];
-    bad_crank_d.extend_from_slice(&[0u8; 40]);
+    // 6G: `crank_router_fee_lever` (tag 43, 1-byte `[43]`) rejects spoofed StakePool & unpinned Whirlpool!
     let ix_spoof_oracle = Instruction::new_with_bytes(
         pid(),
-        &bad_crank_d,
+        &[CRANK_ROUTER_FEE_LEVER_TAG],
         vec![
             AccountMeta::new(env.payer.pubkey(), true),
             AccountMeta::new(env.router_config, false),
@@ -1953,6 +2019,158 @@ fn test_06_adversarial_security_rejections() {
     assert!(
         send_tx(&mut env.svm, &[ix_spoof_oracle], &env.payer, &[&env.payer]).is_err(),
         "crank_router_fee_lever must reject non-toroSOL StakePool"
+    );
+
+    // 6H: P2-9 mandatory sink anti-bypass on `lst_redeem_to_wsol` (tag 35) when `RouterConfig.fee_bps > 0`!
+    let user_good_lst = env.create_lst_account(&good_pool, &env.user.pubkey(), 100_000_000);
+    let mut ix_redeem_bypass = build_lst_redeem_to_wsol_ix(
+        pid(),
+        &RedeemRouteAccounts {
+            swap_authority: env.user.pubkey(),
+            lst_source: user_good_lst,
+            wsol_destination: user_wsol,
+            wsol_mint: pk(&WSOL_MINT),
+            lst_mint: good_pool.mint,
+            lst_token_program: good_pool.token_program,
+            native_token_program: pk(&TOKEN_PROGRAM_ID),
+            stake_pool_program: good_pool.program,
+            stake_pool: good_pool.pool,
+            withdraw_authority: good_pool.withdraw_authority,
+            reserve_stake: good_pool.reserve_stake,
+            manager_fee_account: good_pool.manager_fee_account,
+            clock: pk(&SYSVAR_CLOCK_ID),
+            stake_history: pk(&SYSVAR_STAKE_HISTORY_ID),
+            stake_program: pk(&STAKE_PROGRAM_ID),
+        },
+        1_000_000,
+        1,
+        None,
+    )
+    .unwrap();
+    assert!(
+        send_tx(&mut env.svm, &[ix_redeem_bypass.clone()], &env.user, &[&env.user])
+            .as_ref()
+            .is_err_and(|e| e.contains("Custom(6012)")),
+        "tag 35 omitting sink tail completely must fail closed with MissingSinkAccounts(6012)"
+    );
+    ix_redeem_bypass
+        .accounts
+        .push(AccountMeta::new_readonly(env.router_config, false));
+    assert!(
+        send_tx(&mut env.svm, &[ix_redeem_bypass], &env.user, &[&env.user])
+            .as_ref()
+            .is_err_and(|e| e.contains("Custom(6012)")),
+        "tag 35 passing only [router_config] when fee_bps > 0 must fail closed with MissingSinkAccounts(6012)"
+    );
+
+    // 6I: P2-9 `route_via_torosol_pool` (tag 41) enforces mandatory RouterSinkTail AND ManagedPair SlotRef!
+    let valid_toro_wp = Keypair::new().pubkey();
+    env.set_mock_whirlpool(
+        valid_toro_wp,
+        pk(&EMPIRE_ORCA_CONFIG),
+        pk(&TOROSOL_MINT),
+        good_pool.mint,
+        100_000_000_000,
+        Q64,
+    );
+    let (torosol_bridge, _) = derive_lst_bridge(&env.user.pubkey(), &pk(&TOROSOL_MINT), &pid());
+    let base_41_metas = vec![
+        AccountMeta::new(env.user.pubkey(), true),
+        AccountMeta::new_readonly(env.user.pubkey(), true),
+        AccountMeta::new(user_wsol, false),
+        AccountMeta::new(user_good_lst, false),
+        AccountMeta::new_readonly(pk(&WSOL_MINT), false),
+        AccountMeta::new_readonly(good_pool.mint, false),
+        AccountMeta::new(pk(&TOROSOL_MINT), false),
+        AccountMeta::new_readonly(pk(&TOKEN_PROGRAM_ID), false),
+        AccountMeta::new_readonly(good_pool.token_program, false),
+        AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+        AccountMeta::new_readonly(sys_pk(), false),
+        AccountMeta::new_readonly(pk(&SANCTUM_SPL_STAKE_POOL_PROGRAM), false),
+        AccountMeta::new(pk(&TOROSOL_STAKE_POOL), false),
+        AccountMeta::new_readonly(pk(&TOROSOL_WITHDRAW_AUTHORITY), false),
+        AccountMeta::new(pk(&TOROSOL_RESERVE_STAKE), false),
+        AccountMeta::new(pk(&TOROSOL_MANAGER_FEE_ACCOUNT), false),
+        AccountMeta::new(env.torosol_sink_ata, false),
+        AccountMeta::new_readonly(pk(&SYSVAR_CLOCK_ID), false),
+        AccountMeta::new_readonly(pk(&SYSVAR_STAKE_HISTORY_ID), false),
+        AccountMeta::new_readonly(pk(&STAKE_PROGRAM_ID), false),
+        AccountMeta::new(sol_bridge, false),
+        AccountMeta::new(wsol_bridge, false),
+        AccountMeta::new(torosol_bridge, false),
+        AccountMeta::new_readonly(pk(&ORCA_WHIRLPOOL_PROGRAM_ID), false),
+        AccountMeta::new_readonly(memo_pk, false),
+        AccountMeta::new(valid_toro_wp, false),
+        AccountMeta::new(Pubkey::default(), false), // matches wp.token_vault_a (zeroed in mock)
+        AccountMeta::new(Pubkey::default(), false), // matches wp.token_vault_b (zeroed in mock)
+        AccountMeta::new(dummy_pk, false),
+        AccountMeta::new(dummy_pk, false),
+        AccountMeta::new(dummy_pk, false),
+        AccountMeta::new(dummy_pk, false),
+    ];
+    // Direction 0 without sink tail -> rejects MissingSinkAccounts(6012)!
+    let ix_41_no_sink = Instruction::new_with_bytes(
+        pid(),
+        &pack_route_via_torosol_pool_args(1_000_000, 1, 0, 4_295_048_016),
+        base_41_metas.clone(),
+    );
+    assert!(
+        send_tx(&mut env.svm, &[ix_41_no_sink], &env.user, &[&env.user])
+            .as_ref()
+            .is_err_and(|e| e.contains("Custom(6012)")),
+        "tag 41 dir=0 without sink tail must reject with MissingSinkAccounts(6012)"
+    );
+    // Direction 1 without ManagedPair PDA -> rejects MissingSinkAccounts(6012)!
+    let ix_41_no_mp = Instruction::new_with_bytes(
+        pid(),
+        &pack_route_via_torosol_pool_args(1_000_000, 1, 1, 79_226_673_515_401_279_992_447_579_055),
+        base_41_metas.clone(),
+    );
+    assert!(
+        send_tx(&mut env.svm, &[ix_41_no_mp], &env.user, &[&env.user])
+            .as_ref()
+            .is_err_and(|e| e.contains("Custom(6012)")),
+        "tag 41 dir=1 omitting ManagedPair PDA must reject with MissingSinkAccounts(6012)"
+    );
+    // Seed an initialized ManagedPair for `good_pool.mint` pointing at `valid_toro_wp`;
+    // passing ManagedPair WITHOUT `pair_actor_ref` & `pair_asset_ata` MUST reject `MissingSinkAccounts(6012)`!
+    let (mp_pda, _) =
+        Pubkey::find_program_address(&[MANAGED_PAIR_SEED, good_pool.mint.as_ref()], &pid());
+    let mut mp_bytes = vec![0u8; 8 + core::mem::size_of::<ManagedPair>()];
+    mp_bytes[..8].copy_from_slice(<ManagedPair as anchor_lang::Discriminator>::DISCRIMINATOR);
+    {
+        let mp: &mut ManagedPair = bytemuck::from_bytes_mut(&mut mp_bytes[8..]);
+        mp.asset_mint = addr(&good_pool.mint);
+        mp.torosol_mint = TOROSOL_MINT;
+        mp.whirlpool = addr(&valid_toro_wp);
+        mp.pair_asset_ata = addr(&good_ref);
+        mp.pair_torosol_ata = addr(&env.torosol_sink_ata);
+        mp.asset_decimals = 9;
+    }
+    env.svm
+        .set_account(
+            addr(&mp_pda),
+            Account {
+                lamports: 20_000_000,
+                data: mp_bytes,
+                owner: addr(&pid()),
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+    let mut metas_mp_missing_par = base_41_metas;
+    metas_mp_missing_par.push(AccountMeta::new(mp_pda, false));
+    let ix_41_mp_no_par = Instruction::new_with_bytes(
+        pid(),
+        &pack_route_via_torosol_pool_args(1_000_000, 1, 1, 79_226_673_515_401_279_992_447_579_055),
+        metas_mp_missing_par,
+    );
+    assert!(
+        send_tx(&mut env.svm, &[ix_41_mp_no_par], &env.user, &[&env.user])
+            .as_ref()
+            .is_err_and(|e| e.contains("Custom(6012)")),
+        "tag 41 on ManagedPair pool omitting pair_actor_ref/pair_ata must reject with MissingSinkAccounts(6012)"
     );
 
     println!("TEST_06_ADVERSARIAL_SECURITY_ALL_REJECTED_OK");
@@ -1999,16 +2217,10 @@ fn test_07_fee_lever_twap_pr1508_ratchet_renounce_and_quote_view() {
     let router_config_pk = env.router_config;
     let router_fee_vault_pk = env.router_fee_vault;
     let keeper_pk = keeper.pubkey();
-    let build_crank = |obs_price_arg: u128, floor_price_arg: u128, vol_arg: u64, wp: Pubkey| {
-        let mut d = vec![CRANK_ROUTER_FEE_LEVER_TAG];
-        d.extend_from_slice(&(obs_price_arg as u64).to_le_bytes());
-        d.extend_from_slice(&((obs_price_arg >> 64) as u64).to_le_bytes());
-        d.extend_from_slice(&(floor_price_arg as u64).to_le_bytes());
-        d.extend_from_slice(&((floor_price_arg >> 64) as u64).to_le_bytes());
-        d.extend_from_slice(&vol_arg.to_le_bytes());
+    let build_crank = |wp: Pubkey| {
         Instruction::new_with_bytes(
             pid(),
-            &d,
+            &[CRANK_ROUTER_FEE_LEVER_TAG],
             vec![
                 AccountMeta::new(keeper_pk, true),
                 AccountMeta::new(router_config_pk, false),
@@ -2020,15 +2232,9 @@ fn test_07_fee_lever_twap_pr1508_ratchet_renounce_and_quote_view() {
         )
     };
 
-    // 7A: Same-slot & fake-arg spoofing attempts -> untrusted caller args are 100% IGNORED!
+    // 7A: Same-slot manipulation attempt -> strict no-op (0 fee change, 0 bounty paid!)
     let vault_before = env.svm.get_account(&addr(&env.router_fee_vault)).unwrap().lamports;
-    send_tx(
-        &mut env.svm,
-        &[build_crank(Q64 * 100, Q64, u64::MAX, ref_whirlpool)],
-        &keeper,
-        &[&keeper],
-    )
-    .unwrap();
+    send_tx(&mut env.svm, &[build_crank(ref_whirlpool)], &keeper, &[&keeper]).unwrap();
     let rc1_acc = env.svm.get_account(&addr(&env.router_config)).unwrap();
     let rc1: &RouterConfig = bytemuck::from_bytes(&rc1_acc.data[8..]);
     assert_eq!(rc1.fee_lever.current_bps, 15, "same-slot flash must NOT change fee");
@@ -2049,7 +2255,7 @@ fn test_07_fee_lever_twap_pr1508_ratchet_renounce_and_quote_view() {
         Q64 * 4,
     );
     assert!(
-        send_tx(&mut env.svm, &[build_crank(0, 0, 0, fake_wp)], &keeper, &[&keeper]).is_err(),
+        send_tx(&mut env.svm, &[build_crank(fake_wp)], &keeper, &[&keeper]).is_err(),
         "unpinned reference_whirlpool must reject"
     );
 
@@ -2072,8 +2278,7 @@ fn test_07_fee_lever_twap_pr1508_ratchet_renounce_and_quote_view() {
             100_000_000_000,
             sp,
         );
-        // Pass 0 for all caller args to PROVE price comes 100% from on-chain Whirlpool + StakePool!
-        send_tx(&mut env.svm, &[build_crank(0, 0, 0, ref_whirlpool)], &keeper, &[&keeper]).unwrap();
+        send_tx(&mut env.svm, &[build_crank(ref_whirlpool)], &keeper, &[&keeper]).unwrap();
     }
     let rc2_acc = env.svm.get_account(&addr(&env.router_config)).unwrap();
     let rc2: &RouterConfig = bytemuck::from_bytes(&rc2_acc.data[8..]);
@@ -2123,7 +2328,9 @@ fn test_07_fee_lever_twap_pr1508_ratchet_renounce_and_quote_view() {
         wsol_bridge,
     };
 
-    // Execute 3 swaps in the SAME slot -> swap #1 & #2 pay base lever fee, swap #3 (own == 3 >= FAST_OWN_MIN) triggers PR #1508 fast ratchet (15 * 3^2 = 135 bps > base!)
+    // Execute 3 swaps in the SAME slot -> swap #1 & #2 pay base lever fee, swap #3 (own == 3 >= FAST_OWN_MIN)
+    // triggers ADDITIVE `base_bps + 135 bps` (`15 * 3^2 = 135`), 100% burned to `burnt-toroSOL` sink!
+    let base_bps_now = rc2.fee_lever.current_bps;
     let mut fees_per_swap = Vec::new();
     for step in 0..3u64 {
         let skimmed_before = {
@@ -2148,9 +2355,14 @@ fn test_07_fee_lever_twap_pr1508_ratchet_renounce_and_quote_view() {
         };
         fees_per_swap.push(skimmed_after - skimmed_before);
     }
-    assert!(
-        fees_per_swap[2] > fees_per_swap[0],
-        "3rd same-slot swap MUST trigger PR #1508 quadratic ratchet! fees={fees_per_swap:?}"
+    let expected_human_fee = (100_000_000u128 * u128::from(base_bps_now) / 10_000) as u64;
+    let expected_bot3_eff_bps = toro_router_adapter::compose_router_effective_bps(base_bps_now, 135);
+    let expected_bot3_fee =
+        ((100_000_002u128 * u128::from(expected_bot3_eff_bps) + 9_999) / 10_000) as u64;
+    assert_eq!(fees_per_swap[0], expected_human_fee);
+    assert_eq!(
+        fees_per_swap[2], expected_bot3_fee,
+        "3rd same-slot swap MUST charge exact ADDITIVE (base_bps={base_bps_now} + 135 = {expected_bot3_eff_bps} bps)! fees={fees_per_swap:?}"
     );
 
     // 7D: Creator cannot raise max_bps ceiling, and `renounce_router_creator` (tag 45) is irreversible!
@@ -2223,5 +2435,412 @@ fn test_07_fee_lever_twap_pr1508_ratchet_renounce_and_quote_view() {
 
     println!(
         "TEST_07_LEVER_PR1508_QUOTE_OK fees_per_swap={fees_per_swap:?} quote_view_out={quoted_out} quote_view_fee={router_fee}"
+    );
+}
+
+// =============================================================================
+// Test 8 (`v2.2` `#999`): Universal Additive `router_fee_lever + PR #1508`
+// Ratchet Across ALL Router Entrypoints (`disc 34`, `disc 35`, `disc 36`,
+// `disc 41` dir=0 & dir=1) — 100% Burned to `burnt-toroSOL` Sink!
+// =============================================================================
+
+#[test]
+fn test_08_v22_universal_additive_pr1508_ratchet_all_routes() {
+    let mut env = TestEnv::new();
+    env.svm
+        .add_program(ORCA_WHIRLPOOL_PROGRAM_ID, &mock_orca_whirlpool_so())
+        .expect("load mock_orca_whirlpool");
+
+    // Balanced preset: PR #1508 fast floor = 5 bps, free_refs = 2, FAST_OWN_MIN = 3 ->
+    // 3rd same-slot hit has `srf_bps = 5 * 3^2 = 45 bps`, 4th has `5 * 4^2 = 80 bps`.
+    // Set realtime `router_fee_lever.current_bps = 50 bps` (STRICTLY GREATER than 45 bps!)
+    // so under the old `max(50, 45) = 50` bug the 3rd hit would charge 0 ratchet, whereas
+    // under `#999` additive composition it MUST charge EXACT `50 + 45 = 95 bps` and 4th `50 + 80 = 130 bps`!
+    let base_bps: u16 = 50;
+    env.init_router_config(
+        AggroPreset::Balanced as u8,
+        FeeLeverMode::Hybrid as u8,
+        base_bps,
+        10,
+        200,
+        50,
+    )
+    .expect("init_router_config Balanced 50bps");
+
+    let actor_ref_pda = env.init_actor_ref(env.router_config, env.user.pubkey());
+
+    // Two 1:1 0%-pool-fee StakePools so exact router fee lamports are trivially verified!
+    let pool_a = env.create_stake_pool(
+        pk(&SPL_STAKE_POOL_PROGRAM),
+        false,
+        0,
+        20 * LAMPORTS_PER_SOL,
+        20 * LAMPORTS_PER_SOL,
+        (0, 10_000),
+        0,
+        (0, 10_000),
+    );
+    let pool_b = env.create_stake_pool(
+        pk(&SANCTUM_SPL_MULTI_STAKE_POOL_PROGRAM),
+        true,
+        0, // 0bp T22 fee for exact lamport accounting
+        20 * LAMPORTS_PER_SOL,
+        20 * LAMPORTS_PER_SOL,
+        (0, 10_000),
+        0,
+        (0, 10_000),
+    );
+
+    let user_wsol = env.create_wsol_account(&env.user.pubkey(), 20 * LAMPORTS_PER_SOL);
+    let user_lst_a = env.create_lst_account(&pool_a, &env.user.pubkey(), 10 * LAMPORTS_PER_SOL);
+    let user_lst_b = env.create_lst_account(&pool_b, &env.user.pubkey(), 0);
+    let ref_a = env.create_lst_account(&pool_a, &env.payer.pubkey(), 0);
+    let ref_b = env.create_lst_account(&pool_b, &env.payer.pubkey(), 0);
+    let (sol_bridge, _) = derive_sol_bridge(&env.user.pubkey(), &pid());
+    let (wsol_bridge, _) = derive_wsol_bridge(&env.user.pubkey(), &pk(&WSOL_MINT), &pid());
+    let (torosol_bridge, _) = derive_lst_bridge(&env.user.pubkey(), &pk(&TOROSOL_MINT), &pid());
+
+    let read_totals = |svm: &LeanSvm, rc_pk: Pubkey, pc_pk: Pubkey| -> (u64, u64, u64, u64) {
+        let rc_acc = svm.get_account(&addr(&rc_pk)).unwrap();
+        let rc: &RouterConfig = bytemuck::from_bytes(&rc_acc.data[8..]);
+        let pc_acc = svm.get_account(&addr(&pc_pk)).unwrap();
+        let pc: &ProtocolConfig = bytemuck::from_bytes(&pc_acc.data[8..]);
+        (
+            rc.total_fees_skimmed_lamports,
+            rc.total_torosol_burned,
+            pc.total_sol_burned_to_sink,
+            pc.total_torosol_burned,
+        )
+    };
+    let set_slot = |svm: &mut LeanSvm, slot: u64| {
+        svm.set_sysvar(&Clock {
+            slot,
+            epoch_start_timestamp: 1_700_000_000,
+            epoch: 10,
+            leader_schedule_epoch: 10,
+            unix_timestamp: 1_700_000_000 + (slot as i64),
+        });
+    };
+    let floor_bps = |amt: u64, bps: u16| ((u128::from(amt) * u128::from(bps)) / 10_000) as u64;
+    let ceil_bps =
+        |amt: u64, bps: u16| ((u128::from(amt) * u128::from(bps) + 9_999) / 10_000) as u64;
+
+    // -------------------------------------------------------------------------
+    // 8A: `disc 34` (`lst_mint_from_wsol`) — slot 200: 1st/2nd = 50bp, 3rd = 50+45 = 95bp, 4th = 50+80 = 130bp!
+    // -------------------------------------------------------------------------
+    set_slot(&mut env.svm, 200);
+    let mint_accs = MintRouteAccounts {
+        payer: env.user.pubkey(),
+        swap_authority: env.user.pubkey(),
+        wsol_source: user_wsol,
+        lst_destination: user_lst_a,
+        wsol_mint: pk(&WSOL_MINT),
+        lst_mint: pool_a.mint,
+        referral_token_account: ref_a,
+        native_token_program: pk(&TOKEN_PROGRAM_ID),
+        lst_token_program: pool_a.token_program,
+        system_program: sys_pk(),
+        stake_pool_program: pool_a.program,
+        stake_pool: pool_a.pool,
+        withdraw_authority: pool_a.withdraw_authority,
+        reserve_stake: pool_a.reserve_stake,
+        manager_fee_account: pool_a.manager_fee_account,
+        sol_bridge,
+        wsol_bridge,
+    };
+    let expected_bps_seq: [u16; 4] = [50, 50, 95, 130];
+    for (idx, &exp_bps) in expected_bps_seq.iter().enumerate() {
+        let amt = 100_000_000 + (idx as u64);
+        let (sk0, rb0, ps0, pb0) = read_totals(&env.svm, env.router_config, env.protocol_config);
+        let tail = env.sink_tail(actor_ref_pda);
+        let ix = build_lst_mint_from_wsol_ix(pid(), &mint_accs, amt, 1, Some(&tail)).unwrap();
+        send_tx(&mut env.svm, &[ix], &env.user, &[&env.user]).expect("disc 34 swap");
+        let (sk1, rb1, ps1, pb1) = read_totals(&env.svm, env.router_config, env.protocol_config);
+        let exp_fee = if idx >= 2 { ceil_bps(amt, exp_bps) } else { floor_bps(amt, exp_bps) };
+        assert_eq!(sk1 - sk0, exp_fee, "disc 34 step={idx} expected {exp_bps} bps");
+        assert_eq!(ps1 - ps0, exp_fee, "100% of disc 34 ratcheted fee must burn to toroSOL sink!");
+        assert!(rb1 > rb0 && pb1 > pb0 && rb1 - rb0 == pb1 - pb0);
+    }
+
+    // -------------------------------------------------------------------------
+    // 8B: `disc 35` (`lst_redeem_to_wsol`) — fresh slot 201: 1st = 50bp, 2nd = 50bp, 3rd = 95bp!
+    // -------------------------------------------------------------------------
+    set_slot(&mut env.svm, 201);
+    let redeem_accs = RedeemRouteAccounts {
+        swap_authority: env.user.pubkey(),
+        lst_source: user_lst_a,
+        wsol_destination: user_wsol,
+        wsol_mint: pk(&WSOL_MINT),
+        lst_mint: pool_a.mint,
+        lst_token_program: pool_a.token_program,
+        native_token_program: pk(&TOKEN_PROGRAM_ID),
+        stake_pool_program: pool_a.program,
+        stake_pool: pool_a.pool,
+        withdraw_authority: pool_a.withdraw_authority,
+        reserve_stake: pool_a.reserve_stake,
+        manager_fee_account: pool_a.manager_fee_account,
+        clock: pk(&SYSVAR_CLOCK_ID),
+        stake_history: pk(&SYSVAR_STAKE_HISTORY_ID),
+        stake_program: pk(&STAKE_PROGRAM_ID),
+    };
+    for (idx, &exp_bps) in [50u16, 50, 95].iter().enumerate() {
+        let amt = 100_000_000 + (idx as u64);
+        let (sk0, rb0, ps0, pb0) = read_totals(&env.svm, env.router_config, env.protocol_config);
+        let tail = env.sink_tail(actor_ref_pda);
+        let ix = build_lst_redeem_to_wsol_ix(
+            pid(),
+            &redeem_accs,
+            amt,
+            1,
+            Some((&sol_bridge, &sys_pk(), &tail)),
+        )
+        .unwrap();
+        send_tx(&mut env.svm, &[ix], &env.user, &[&env.user]).expect("disc 35 redeem");
+        let (sk1, rb1, ps1, pb1) = read_totals(&env.svm, env.router_config, env.protocol_config);
+        let exp_fee = if idx >= 2 { ceil_bps(amt, exp_bps) } else { floor_bps(amt, exp_bps) };
+        assert_eq!(sk1 - sk0, exp_fee, "disc 35 step={idx} expected {exp_bps} bps");
+        assert_eq!(ps1 - ps0, exp_fee, "100% of disc 35 ratcheted fee must burn to toroSOL sink!");
+        assert!(rb1 > rb0 && pb1 > pb0 && rb1 - rb0 == pb1 - pb0);
+    }
+
+    // -------------------------------------------------------------------------
+    // 8C: `disc 36` (`swap_lst_to_lst`) — fresh slot 202: 1st = 50bp, 2nd = 50bp, 3rd = 95bp!
+    // -------------------------------------------------------------------------
+    set_slot(&mut env.svm, 202);
+    let swap_accs = SwapLstToLstAccounts {
+        swap_authority: env.user.pubkey(),
+        lst_a_source: user_lst_a,
+        lst_b_destination: user_lst_b,
+        sol_bridge,
+        system_program: sys_pk(),
+        clock: pk(&SYSVAR_CLOCK_ID),
+        stake_history: pk(&SYSVAR_STAKE_HISTORY_ID),
+        stake_program: pk(&STAKE_PROGRAM_ID),
+        lst_a_mint: pool_a.mint,
+        lst_a_token_program: pool_a.token_program,
+        pool_a_program: pool_a.program,
+        pool_a: pool_a.pool,
+        pool_a_withdraw_authority: pool_a.withdraw_authority,
+        pool_a_reserve_stake: pool_a.reserve_stake,
+        pool_a_manager_fee_account: pool_a.manager_fee_account,
+        lst_b_mint: pool_b.mint,
+        lst_b_token_program: pool_b.token_program,
+        pool_b_program: pool_b.program,
+        pool_b: pool_b.pool,
+        pool_b_withdraw_authority: pool_b.withdraw_authority,
+        pool_b_reserve_stake: pool_b.reserve_stake,
+        pool_b_manager_fee_account: pool_b.manager_fee_account,
+        pool_b_referral_token_account: ref_b,
+    };
+    for (idx, &exp_bps) in [50u16, 50, 95].iter().enumerate() {
+        let amt = 100_000_000 + (idx as u64);
+        let (sk0, rb0, ps0, pb0) = read_totals(&env.svm, env.router_config, env.protocol_config);
+        let tail = env.sink_tail(actor_ref_pda);
+        let ix = build_swap_lst_to_lst_ix(pid(), &swap_accs, amt, 1, Some(&tail)).unwrap();
+        send_tx(&mut env.svm, &[ix], &env.user, &[&env.user]).expect("disc 36 swap_lst_to_lst");
+        let (sk1, rb1, ps1, pb1) = read_totals(&env.svm, env.router_config, env.protocol_config);
+        let exp_fee = if idx >= 2 { ceil_bps(amt, exp_bps) } else { floor_bps(amt, exp_bps) };
+        assert_eq!(sk1 - sk0, exp_fee, "disc 36 step={idx} expected {exp_bps} bps");
+        assert_eq!(ps1 - ps0, exp_fee, "100% of disc 36 ratcheted fee must burn to toroSOL sink!");
+        assert!(rb1 > rb0 && pb1 > pb0 && rb1 - rb0 == pb1 - pb0);
+    }
+
+    // -------------------------------------------------------------------------
+    // 8D: `disc 41` (`route_via_torosol_pool`) — BOTH `dir=0` (wSOL->toroSOL->Asset) AND
+    //     `dir=1` (Asset->toroSOL->wSOL) on REAL `mock_orca_whirlpool.so`!
+    //     Fresh slot 203: hit #1 (dir=0) = 50bp, hit #2 (dir=1) = 50bp,
+    //                     hit #3 (dir=0) = 50+45 = 95bp, hit #4 (dir=1) = 50+80 = 130bp!
+    // -------------------------------------------------------------------------
+    set_slot(&mut env.svm, 203);
+    let toro_mint_pk = pk(&TOROSOL_MINT);
+    let asset_mint_pk = pool_a.mint; // 9-dec SPL mint paired with TOROSOL_MINT
+    let toro_is_a = toro_mint_pk.to_bytes() < asset_mint_pk.to_bytes();
+    let (mint_a, mint_b) = if toro_is_a {
+        (toro_mint_pk, asset_mint_pk)
+    } else {
+        (asset_mint_pk, toro_mint_pk)
+    };
+    let tick_spacing: u16 = 64;
+    let (wp_pda, wp_bump) = Pubkey::find_program_address(
+        &[
+            b"whirlpool",
+            EMPIRE_ORCA_CONFIG.as_ref(),
+            mint_a.as_ref(),
+            mint_b.as_ref(),
+            &tick_spacing.to_le_bytes(),
+        ],
+        &pk(&ORCA_WHIRLPOOL_PROGRAM_ID),
+    );
+    let vault_a = Keypair::new().pubkey();
+    let vault_b = Keypair::new().pubkey();
+    let (toro_vault, asset_vault) = if toro_is_a {
+        (vault_a, vault_b)
+    } else {
+        (vault_b, vault_a)
+    };
+    env.svm
+        .set_account(
+            addr(&toro_vault),
+            Account {
+                lamports: 10_000_000,
+                data: build_t22_transfer_fee_account(&toro_mint_pk, &wp_pda, 50 * LAMPORTS_PER_SOL),
+                owner: TOKEN_2022_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+    env.svm
+        .set_account(
+            addr(&asset_vault),
+            Account {
+                lamports: 10_000_000,
+                data: build_spl_token_account(&asset_mint_pk, &wp_pda, 50 * LAMPORTS_PER_SOL, None),
+                owner: TOKEN_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+    let mut wp_data = vec![0u8; WHIRLPOOL_LEN];
+    wp_data[0..8].copy_from_slice(&WHIRLPOOL_ACCOUNT_DISC);
+    wp_data[8..40].copy_from_slice(EMPIRE_ORCA_CONFIG.as_ref());
+    wp_data[40] = wp_bump;
+    wp_data[41..43].copy_from_slice(&tick_spacing.to_le_bytes());
+    wp_data[45..47].copy_from_slice(&3_000u16.to_le_bytes());
+    wp_data[47..49].copy_from_slice(&2_500u16.to_le_bytes());
+    wp_data[49..65].copy_from_slice(&100_000_000_000u128.to_le_bytes());
+    wp_data[65..81].copy_from_slice(&Q64.to_le_bytes()); // 1:1 sqrt_price
+    wp_data[101..133].copy_from_slice(mint_a.as_ref());
+    wp_data[133..165].copy_from_slice(vault_a.as_ref());
+    wp_data[181..213].copy_from_slice(mint_b.as_ref());
+    wp_data[213..245].copy_from_slice(vault_b.as_ref());
+    env.svm
+        .set_account(
+            addr(&wp_pda),
+            Account {
+                lamports: 10_000_000,
+                data: wp_data,
+                owner: ORCA_WHIRLPOOL_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+
+    let (uninit_mp_pda, _) =
+        Pubkey::find_program_address(&[MANAGED_PAIR_SEED, asset_mint_pk.as_ref()], &pid());
+    let dummy_ta = Keypair::new().pubkey();
+    let memo_pk: Pubkey = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr".parse().unwrap();
+    let tail_metas = env.sink_tail(actor_ref_pda).to_account_metas();
+
+    let build_d41 = |amount_in: u64, dir: u8| {
+        let sqrt_limit = if (dir == 0 && toro_is_a) || (dir == 1 && !toro_is_a) {
+            4_295_048_016u128
+        } else {
+            79_226_673_515_401_279_992_447_579_061u128
+        };
+        let mut metas = vec![
+            AccountMeta::new(env.user.pubkey(), true),
+            AccountMeta::new_readonly(env.user.pubkey(), true),
+            AccountMeta::new(user_wsol, false),
+            AccountMeta::new(user_lst_a, false),
+            AccountMeta::new_readonly(pk(&WSOL_MINT), false),
+            AccountMeta::new_readonly(asset_mint_pk, false),
+            AccountMeta::new(toro_mint_pk, false),
+            AccountMeta::new_readonly(pk(&TOKEN_PROGRAM_ID), false),
+            AccountMeta::new_readonly(pool_a.token_program, false),
+            AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+            AccountMeta::new_readonly(sys_pk(), false),
+            AccountMeta::new_readonly(pk(&SANCTUM_SPL_STAKE_POOL_PROGRAM), false),
+            AccountMeta::new(pk(&TOROSOL_STAKE_POOL), false),
+            AccountMeta::new_readonly(pk(&TOROSOL_WITHDRAW_AUTHORITY), false),
+            AccountMeta::new(pk(&TOROSOL_RESERVE_STAKE), false),
+            AccountMeta::new(pk(&TOROSOL_MANAGER_FEE_ACCOUNT), false),
+            AccountMeta::new(env.torosol_sink_ata, false),
+            AccountMeta::new_readonly(pk(&SYSVAR_CLOCK_ID), false),
+            AccountMeta::new_readonly(pk(&SYSVAR_STAKE_HISTORY_ID), false),
+            AccountMeta::new_readonly(pk(&STAKE_PROGRAM_ID), false),
+            AccountMeta::new(sol_bridge, false),
+            AccountMeta::new(wsol_bridge, false),
+            AccountMeta::new(torosol_bridge, false),
+            AccountMeta::new_readonly(pk(&ORCA_WHIRLPOOL_PROGRAM_ID), false),
+            AccountMeta::new_readonly(memo_pk, false),
+            AccountMeta::new(wp_pda, false),
+            AccountMeta::new(vault_a, false),
+            AccountMeta::new(vault_b, false),
+            AccountMeta::new(dummy_ta, false),
+            AccountMeta::new(dummy_ta, false),
+            AccountMeta::new(dummy_ta, false),
+            AccountMeta::new(dummy_ta, false),
+        ];
+        metas.extend(tail_metas.clone());
+        metas.push(AccountMeta::new_readonly(uninit_mp_pda, false));
+        Instruction::new_with_bytes(
+            pid(),
+            &pack_route_via_torosol_pool_args(amount_in, 1, dir, sqrt_limit),
+            metas,
+        )
+    };
+
+    // Hit #1 (dir=0): 100M wSOL -> exact 50 bps = 500_000 lamports burned to sink!
+    let (sk0, rb0, ps0, pb0) = read_totals(&env.svm, env.router_config, env.protocol_config);
+    send_tx(&mut env.svm, &[build_d41(100_000_000, 0)], &env.user, &[&env.user])
+        .expect("disc 41 dir=0 #1");
+    let (sk1, rb1, ps1, pb1) = read_totals(&env.svm, env.router_config, env.protocol_config);
+    assert_eq!(sk1 - sk0, floor_bps(100_000_000, 50));
+    assert_eq!(ps1 - ps0, sk1 - sk0);
+    assert!(rb1 > rb0 && pb1 > pb0);
+
+    // Hit #2 (dir=1): 100M Asset -> toroSOL -> SOL -> exact 50 bps skimmed off redeemed SOL & burned!
+    let wsol_pre2 = read_token_amount(&env.svm, &user_wsol);
+    let (sk2_pre, rb2_pre, ps2_pre, _) =
+        read_totals(&env.svm, env.router_config, env.protocol_config);
+    send_tx(&mut env.svm, &[build_d41(100_000_000, 1)], &env.user, &[&env.user])
+        .expect("disc 41 dir=1 #2");
+    let wsol_post2 = read_token_amount(&env.svm, &user_wsol);
+    let (sk2_post, rb2_post, ps2_post, _) =
+        read_totals(&env.svm, env.router_config, env.protocol_config);
+    let fee2 = sk2_post - sk2_pre;
+    let gross_sol2 = (wsol_post2 - wsol_pre2) + fee2;
+    assert_eq!(fee2, floor_bps(gross_sol2, 50), "disc 41 dir=1 #2 expected 50 bps");
+    assert_eq!(ps2_post - ps2_pre, fee2);
+    assert!(rb2_post > rb2_pre);
+
+    // Hit #3 (dir=0, own == 3): 100M wSOL -> exact ADDITIVE 50 + 45 = 95 bps = 950_000 lamports burned!
+    let (sk3_pre, rb3_pre, ps3_pre, _) =
+        read_totals(&env.svm, env.router_config, env.protocol_config);
+    send_tx(&mut env.svm, &[build_d41(100_000_001, 0)], &env.user, &[&env.user])
+        .expect("disc 41 dir=0 #3");
+    let (sk3_post, rb3_post, ps3_post, _) =
+        read_totals(&env.svm, env.router_config, env.protocol_config);
+    let exp_fee3 = ceil_bps(100_000_001, 95);
+    assert_eq!(sk3_post - sk3_pre, exp_fee3, "disc 41 dir=0 #3 expected additive 95 bps");
+    assert_eq!(ps3_post - ps3_pre, exp_fee3);
+    assert!(rb3_post > rb3_pre);
+
+    // Hit #4 (dir=1, own == 4): 100M Asset -> toroSOL -> SOL -> exact ADDITIVE 50 + 80 = 130 bps burned!
+    let wsol_pre4 = read_token_amount(&env.svm, &user_wsol);
+    let (sk4_pre, rb4_pre, ps4_pre, pb4_pre) =
+        read_totals(&env.svm, env.router_config, env.protocol_config);
+    send_tx(&mut env.svm, &[build_d41(100_000_001, 1)], &env.user, &[&env.user])
+        .expect("disc 41 dir=1 #4");
+    let wsol_post4 = read_token_amount(&env.svm, &user_wsol);
+    let (sk4_post, rb4_post, ps4_post, pb4_post) =
+        read_totals(&env.svm, env.router_config, env.protocol_config);
+    let fee4 = sk4_post - sk4_pre;
+    let gross_sol4 = (wsol_post4 - wsol_pre4) + fee4;
+    assert_eq!(fee4, ceil_bps(gross_sol4, 130), "disc 41 dir=1 #4 expected additive 130 bps");
+    assert_eq!(ps4_post - ps4_pre, fee4);
+    assert!(rb4_post > rb4_pre && pb4_post > pb4_pre);
+    assert_eq!(
+        env.svm.get_account(&addr(&env.router_fee_vault)).unwrap().lamports,
+        RENT_MIN_ZERO_BYTES,
+        "router_fee_vault must preserve exact rent_min after burning 100% of ratcheted fees!"
+    );
+
+    println!(
+        "TEST_08_V22_UNIVERSAL_ADDITIVE_PR1508_ALL_ROUTES_OK total_skimmed={} total_torosol_burned={} dir1_fee2={} dir1_fee4={}",
+        sk4_post, pb4_post, fee2, fee4
     );
 }

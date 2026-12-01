@@ -27,6 +27,31 @@ pub const FEE_TYPE_STAKE_WITHDRAWAL: u8 = 3;
 pub const FEE_TYPE_SOL_DEPOSIT: u8 = 4;
 pub const FEE_TYPE_STAKE_DEPOSIT: u8 = 5;
 pub const FEE_TYPE_SOL_WITHDRAWAL: u8 = 6;
+/// Upstream `spl-stake-pool` `WITHDRAWAL_BASELINE_FEE` (`1 / 1000 = 10 bps`) used when
+/// stepping up a `0 bp` withdrawal fee (`max_allowed = 10 * 3 / 2 = 15 bps` per epoch).
+pub const WITHDRAWAL_BASELINE_FEE_BPS: u16 = 10;
+
+/// Clamps a target StakePool withdrawal fee (bps) against upstream `spl-stake-pool`'s
+/// `MAX_WITHDRAWAL_FEE_INCREASE` (`3/2 = 1.5x`) and `WITHDRAWAL_BASELINE_FEE` (`10 bps`
+/// when `current_bps == 0`, capping `0 -> <= 15 bps` in a single epoch).
+/// Stepping DOWN (`target_bps <= current_bps`) is always permitted unrestricted!
+#[inline]
+pub const fn clamp_stake_pool_withdrawal_fee_bps(current_bps: u16, target_bps: u16) -> u16 {
+    if target_bps <= current_bps {
+        return target_bps;
+    }
+    let baseline = if current_bps == 0 {
+        WITHDRAWAL_BASELINE_FEE_BPS as u32
+    } else {
+        current_bps as u32
+    };
+    let max_allowed = (baseline * 3) / 2;
+    if (target_bps as u32) > max_allowed {
+        max_allowed as u16
+    } else {
+        target_bps
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StakePoolFee {
@@ -78,11 +103,16 @@ pub struct ParsedStakePool {
     pub pool_token_supply: u64,
     pub last_update_epoch: u64,
     pub epoch_fee: StakePoolFee,
+    pub stake_deposit_fee: StakePoolFee,
+    pub stake_withdrawal_fee: StakePoolFee,
+    pub next_stake_withdrawal_fee: Option<StakePoolFee>,
+    pub stake_referral_fee: u8,
     pub sol_deposit_gated: bool,
     pub sol_deposit_fee: StakePoolFee,
     pub sol_referral_fee: u8,
     pub sol_withdraw_gated: bool,
     pub sol_withdrawal_fee: StakePoolFee,
+    pub next_sol_withdrawal_fee: Option<StakePoolFee>,
 }
 
 #[inline]
@@ -131,7 +161,7 @@ impl ParsedStakePool {
                 denominator,
             })
         };
-        let skip_future_fee = |o: &mut usize| -> Result<(), ProgramError> {
+        let read_future_fee = |o: &mut usize| -> Result<Option<StakePoolFee>, ProgramError> {
             if *o >= d.len() {
                 return Err(ProgramError::InvalidAccountData);
             }
@@ -141,11 +171,18 @@ impl ParsedStakePool {
                 if *o + 16 > d.len() {
                     return Err(ProgramError::InvalidAccountData);
                 }
+                let denominator = read_u64(d, *o);
+                let numerator = read_u64(d, *o + 8);
                 *o += 16;
-            } else if tag != 0 {
-                return Err(ProgramError::InvalidAccountData);
+                Ok(Some(StakePoolFee {
+                    numerator,
+                    denominator,
+                }))
+            } else if tag == 0 {
+                Ok(None)
+            } else {
+                Err(ProgramError::InvalidAccountData)
             }
-            Ok(())
         };
         let skip_opt_pubkey = |o: &mut usize| -> Result<bool, ProgramError> {
             if *o >= d.len() {
@@ -167,16 +204,17 @@ impl ParsedStakePool {
         };
 
         let epoch_fee = read_fee(&mut o)?;
-        skip_future_fee(&mut o)?; // next_epoch_fee
+        let _ = read_future_fee(&mut o)?; // next_epoch_fee
         skip_opt_pubkey(&mut o)?; // preferred_deposit_validator_vote_address
         skip_opt_pubkey(&mut o)?; // preferred_withdraw_validator_vote_address
-        let _stake_deposit_fee = read_fee(&mut o)?;
-        let _stake_withdrawal_fee = read_fee(&mut o)?;
-        skip_future_fee(&mut o)?; // next_stake_withdrawal_fee
+        let stake_deposit_fee = read_fee(&mut o)?;
+        let stake_withdrawal_fee = read_fee(&mut o)?;
+        let next_stake_withdrawal_fee = read_future_fee(&mut o)?;
         if o >= d.len() {
             return Err(ProgramError::InvalidAccountData);
         }
-        o += 1; // stake_referral_fee
+        let stake_referral_fee = d[o];
+        o += 1;
         let sol_deposit_gated = skip_opt_pubkey(&mut o)?;
         let sol_deposit_fee = read_fee(&mut o)?;
         if o >= d.len() {
@@ -186,6 +224,11 @@ impl ParsedStakePool {
         o += 1;
         let sol_withdraw_gated = skip_opt_pubkey(&mut o)?;
         let sol_withdrawal_fee = read_fee(&mut o)?;
+        let next_sol_withdrawal_fee = if o < d.len() {
+            read_future_fee(&mut o)?
+        } else {
+            None
+        };
 
         Ok(Self {
             manager,
@@ -201,11 +244,16 @@ impl ParsedStakePool {
             pool_token_supply,
             last_update_epoch,
             epoch_fee,
+            stake_deposit_fee,
+            stake_withdrawal_fee,
+            next_stake_withdrawal_fee,
+            stake_referral_fee,
             sol_deposit_gated,
             sol_deposit_fee,
             sol_referral_fee,
             sol_withdraw_gated,
             sol_withdrawal_fee,
+            next_sol_withdrawal_fee,
         })
     }
 

@@ -24,11 +24,13 @@ Single unified **Anchor v2 (`anchor-lang = "=2.0.0-rc.4"`, Pinocchio `#![no_std]
 | Item | Mainnet Value |
 |---|---|
 | Program ID | [`toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG`](https://solscan.io/account/toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG) |
-| ProgramData | [`4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw`](https://solscan.io/account/4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw) |
+| ProgramData | [`4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw`](https://solscan.io/account/4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw) (`811,784` bytes allocated) |
 | Upgrade Authority | [`331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth`](https://solscan.io/account/331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth) (active during `v2.x` beta) |
 | Audit Status | Unaudited / Live Mainnet Beta |
-| Deploy Slot / Size | Slot `476023942` · `729,864` bytes · SHA-256 `e35d6f41fb9850c1b87ef00a2f77d9acf191d2c40198bf0a73b808de7fba175d` |
-| Deploy Transaction | [`3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR`](https://solscan.io/tx/3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR) |
+| Live `v2.2` Deploy Slot / Size | Slot `476107808` · `806,736` bytes (`54` ixs incl. `disc 31`, `disc 55`, `disc 56`) · SHA-256 `f61335638addb2311a9aebd348b8b65f80ffdd6c286012f5f8d6d017acde7f9e` |
+| Live `v2.2` Upgrade / Extend TXs | [Upgrade `L75BNoq…`](https://solscan.io/tx/L75BNoqTvudhTAJEQGfJiZJ2KQDhaeznC7F9MEqBqzAe89GfpcHBfMW9y1DxLFNoNJQurHKxs1U26WmsS2ZMnS8) · [Extend `5jWc4HRS…`](https://solscan.io/tx/5jWc4HRSuW9N1uUPnhz5HGNDrZy1TfwW9i4bTYHpGvFqe26GgNQS5A3ivhj9zFSUde3hVij6jYFvY3hUtft3NKra) |
+| Live `disc 56` PDA Manager TXs (`2/2`) | [`toroLST-ARpP` `4qJ39cD4…`](https://solscan.io/tx/4qJ39cD4bpNwN1zi7pAz7gs1bThi49KbTQdaHSYKRzyd9U6gYUSULiGARG47AgvQAZKTFhXXaGNi8yHrnTxfPivS) · [`stacc` `3Vfvexsi…`](https://solscan.io/tx/3VfvexsiKsErTEYwCqE6dpMtWtrvVjvSuUb37xgukDeBuhcxLSayNqGgPtX5LHKjibBVjt7N78UsCMFEEaHtk8BT) |
+| Initial `v2.0` Deploy TX (Slot `476023942`) | [`3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR`](https://solscan.io/tx/3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR) |
 | `ProtocolConfig` PDA | [`5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf`](https://solscan.io/account/5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf) (`MostAggro`) |
 | `RouterConfig` PDA | [`3fQJyGME4AJrfTCYUh1s6zP4mNGmfio7KW5hLM61UoC6`](https://solscan.io/account/3fQJyGME4AJrfTCYUh1s6zP4mNGmfio7KW5hLM61UoC6) |
 | Flagship `toroSOL` Mint | [`Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt`](https://solscan.io/account/Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt) |

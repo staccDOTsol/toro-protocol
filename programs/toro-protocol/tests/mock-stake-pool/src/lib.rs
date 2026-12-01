@@ -36,18 +36,30 @@ fn write_u64(d: &mut [u8], off: usize, v: u64) {
     d[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-fn read_sol_fees(d: &[u8]) -> Result<((u64, u64), u8, (u64, u64)), ProgramError> {
+struct FeeOffsets {
+    epoch_off: usize,
+    stake_dep_off: usize,
+    stake_wd_off: usize,
+    stake_ref_off: usize,
+    sol_dep_off: usize,
+    sol_ref_off: usize,
+    sol_wd_off: usize,
+}
+
+fn find_fee_offsets(d: &[u8]) -> Result<FeeOffsets, ProgramError> {
     let mut o = 330usize;
-    let skip_fee = |o: &mut usize| -> Result<(u64, u64), ProgramError> {
+    let skip_fee = |o: &mut usize| -> Result<usize, ProgramError> {
         if *o + 16 > d.len() {
             return Err(ProgramError::InvalidAccountData);
         }
-        let den = read_u64(d, *o);
-        let num = read_u64(d, *o + 8);
+        let start = *o;
         *o += 16;
-        Ok((num, den))
+        Ok(start)
     };
     let skip_future = |o: &mut usize| -> Result<(), ProgramError> {
+        if *o >= d.len() {
+            return Err(ProgramError::InvalidAccountData);
+        }
         let tag = d[*o];
         *o += 1;
         if tag == 1 || tag == 2 {
@@ -56,6 +68,9 @@ fn read_sol_fees(d: &[u8]) -> Result<((u64, u64), u8, (u64, u64)), ProgramError>
         Ok(())
     };
     let skip_opt = |o: &mut usize| -> Result<(), ProgramError> {
+        if *o >= d.len() {
+            return Err(ProgramError::InvalidAccountData);
+        }
         let tag = d[*o];
         *o += 1;
         if tag == 1 {
@@ -63,21 +78,38 @@ fn read_sol_fees(d: &[u8]) -> Result<((u64, u64), u8, (u64, u64)), ProgramError>
         }
         Ok(())
     };
-    let _epoch_fee = skip_fee(&mut o)?;
+    let epoch_off = skip_fee(&mut o)?;
     skip_future(&mut o)?;
     skip_opt(&mut o)?;
     skip_opt(&mut o)?;
-    let _stake_dep = skip_fee(&mut o)?;
-    let _stake_wd = skip_fee(&mut o)?;
+    let stake_dep_off = skip_fee(&mut o)?;
+    let stake_wd_off = skip_fee(&mut o)?;
     skip_future(&mut o)?;
+    let stake_ref_off = o;
     o += 1; // stake_referral_fee
     skip_opt(&mut o)?; // sol_deposit_authority
-    let sol_dep_fee = skip_fee(&mut o)?;
-    let sol_ref_pct = d[o];
-    o += 1;
+    let sol_dep_off = skip_fee(&mut o)?;
+    let sol_ref_off = o;
+    o += 1; // sol_referral_fee
     skip_opt(&mut o)?; // sol_withdraw_authority
-    let sol_wd_fee = skip_fee(&mut o)?;
-    Ok((sol_dep_fee, sol_ref_pct, sol_wd_fee))
+    let sol_wd_off = skip_fee(&mut o)?;
+    Ok(FeeOffsets {
+        epoch_off,
+        stake_dep_off,
+        stake_wd_off,
+        stake_ref_off,
+        sol_dep_off,
+        sol_ref_off,
+        sol_wd_off,
+    })
+}
+
+fn read_sol_fees(d: &[u8]) -> Result<((u64, u64), u8, (u64, u64)), ProgramError> {
+    let offs = find_fee_offsets(d)?;
+    let sol_dep = (read_u64(d, offs.sol_dep_off + 8), read_u64(d, offs.sol_dep_off));
+    let sol_ref = d[offs.sol_ref_off];
+    let sol_wd = (read_u64(d, offs.sol_wd_off + 8), read_u64(d, offs.sol_wd_off));
+    Ok((sol_dep, sol_ref, sol_wd))
 }
 
 #[inline]
@@ -112,6 +144,100 @@ pub fn process_instruction(
             let mut sp = accounts[0].try_borrow_mut()?;
             write_u64(&mut sp, 266, mint_supply);
             write_u64(&mut sp, 274, clock.epoch);
+            Ok(())
+        }
+        // SetManager (tag 11): [stake_pool(w), current_manager(s), new_manager(s), new_manager_fee_ata]
+        11 => {
+            if accounts.len() < 4 {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            }
+            if !accounts[1].is_signer() || !accounts[2].is_signer() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            let cur_mgr = *accounts[1].address();
+            let new_mgr = *accounts[2].address();
+            let new_mgr_fee = *accounts[3].address();
+            let mut sp = accounts[0].try_borrow_mut()?;
+            if sp.len() < 258 || &sp[1..33] != cur_mgr.as_ref() {
+                return Err(ProgramError::IllegalOwner);
+            }
+            sp[1..33].copy_from_slice(new_mgr.as_ref());
+            sp[194..226].copy_from_slice(new_mgr_fee.as_ref());
+            Ok(())
+        }
+        // SetFee (tag 12): [stake_pool(w), manager(s)]
+        // Wire: [12, fee_type, (pct: u8) | (den: u64_le, num: u64_le)]
+        12 => {
+            if accounts.len() < 2 {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            }
+            if instruction_data.len() < 3 {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            if !accounts[1].is_signer() {
+                return Err(ProgramError::MissingRequiredSignature);
+            }
+            let mgr_key = *accounts[1].address();
+            let mut sp = accounts[0].try_borrow_mut()?;
+            if sp.len() < 350 || &sp[1..33] != mgr_key.as_ref() {
+                return Err(ProgramError::IllegalOwner);
+            }
+            let offs = find_fee_offsets(&sp)?;
+            let fee_type = instruction_data[1];
+            match fee_type {
+                0 => {
+                    let pct = instruction_data[2];
+                    if pct > 100 {
+                        return Err(ProgramError::Custom(33));
+                    }
+                    sp[offs.sol_ref_off] = pct;
+                }
+                1 => {
+                    let pct = instruction_data[2];
+                    if pct > 100 {
+                        return Err(ProgramError::Custom(33));
+                    }
+                    sp[offs.stake_ref_off] = pct;
+                }
+                2 | 3 | 4 | 5 | 6 => {
+                    if instruction_data.len() < 18 {
+                        return Err(ProgramError::InvalidInstructionData);
+                    }
+                    let den = read_u64(instruction_data, 2);
+                    let num = read_u64(instruction_data, 10);
+                    if den == 0 || num > den {
+                        return Err(ProgramError::Custom(33));
+                    }
+                    let target_off = match fee_type {
+                        2 => offs.epoch_off,
+                        3 => offs.stake_wd_off,
+                        4 => offs.sol_dep_off,
+                        5 => offs.stake_dep_off,
+                        _ => offs.sol_wd_off,
+                    };
+                    // Enforce SPL StakePool withdrawal step-up cap on withdrawal fees (3 & 6):
+                    // - From 0 bp: <= 15 bps (0.15%) per epoch (upstream `0x1b FeeIncreaseTooHigh`)
+                    // - From >0 bp: <= 1.5x per epoch (`num/den <= 3/2 * old_num/old_den`)
+                    if fee_type == 3 || fee_type == 6 {
+                        let old_den = read_u64(&sp, target_off);
+                        let old_num = read_u64(&sp, target_off + 8);
+                        if old_den == 0 || old_num == 0 {
+                            if u128::from(num) * 10_000 > u128::from(den) * 15 {
+                                return Err(ProgramError::Custom(27));
+                            }
+                        } else {
+                            let lhs = u128::from(num) * u128::from(old_den) * 2;
+                            let rhs = u128::from(old_num) * u128::from(den) * 3;
+                            if lhs > rhs {
+                                return Err(ProgramError::Custom(27));
+                            }
+                        }
+                    }
+                    write_u64(&mut sp, target_off, den);
+                    write_u64(&mut sp, target_off + 8, num);
+                }
+                _ => return Err(ProgramError::InvalidInstructionData),
+            }
             Ok(())
         }
         // DepositSol (tag 14) & DepositSolWithSlippage (tag 25)

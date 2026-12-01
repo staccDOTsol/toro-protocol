@@ -49,21 +49,24 @@ use toro_common::{
     bps_mul_ceil, bps_mul_floor, calc_nav_x64, calculate_fee_at, compute_fee_waterfall,
     convert_floor_nonzero, derive_stake_pool_withdraw_authority, encode_deposit_sol_with_slippage,
     inspect_t22_mint_extensions, is_pinned_stake_pool_program, is_supported_token_program,
-    mul_div_ceil, mul_div_floor, ActorRefState, AggroPreset, FeeLever, FeeLeverConfig,
-    FeeLeverMode, ParsedMint, ParsedStakePool, ParsedTokenAccount, SlotReferenceFeeConfig,
-    TwapRingBuffer, DEFAULT_BURN_SHARE_BPS, MAX_CREATOR_HARVEST_BPS, MAX_PROTOCOL_FEE_BPS,
-    MAX_T22_TRANSFER_FEE_BPS, MAX_WRAP_REFERRAL_BPS, MIN_BURN_SHARE_BPS,
-    MIN_OBSERVATION_SPACING_SECS, Q64, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
-    TOROSOL_MINT, TOROSOL_STAKE_POOL, TOROSOL_STAKE_POOL_PROGRAM, WSOL_MINT,
+    mul_div_ceil, mul_div_floor, step_realtime_fee_bps, ActorRefState, AggroPreset, FeeLever,
+    FeeLeverConfig, FeeLeverMode, ParsedMint, ParsedStakePool, ParsedTokenAccount,
+    SlotReferenceFeeConfig, TwapRingBuffer, TwapSnapshot, DEFAULT_BURN_SHARE_BPS,
+    MAX_CREATOR_HARVEST_BPS, MAX_PROTOCOL_FEE_BPS, MAX_T22_TRANSFER_FEE_BPS, MAX_WRAP_REFERRAL_BPS,
+    MIN_BURN_SHARE_BPS, MIN_OBSERVATION_SPACING_SECS, Q64, SYSTEM_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, TOROSOL_MINT, TOROSOL_STAKE_POOL,
+    TOROSOL_STAKE_POOL_PROGRAM, WSOL_MINT,
 };
+pub use toro_common::T22_SET_FEE_DEADBAND_BPS;
 
 use crate::cpi::{initialize_transfer_fee_config, token_initialize_account3, token_initialize_mint2};
 use crate::fee_levers::{map_lever_err, parse_mode, parse_preset, record_twap_observation};
 use crate::slot_ref_fee::{apply_single_actor_reference, derive_actor_ref_pda};
 use crate::state::{
     ActorRefCounter, ProtocolConfig, ToroError, ToroSolBurnedToSink, ACTOR_REF_SEED,
-    PROTOCOL_CONFIG_SEED, SINK_SOURCE_LAUNCH_FEE, SINK_SOURCE_SLOT_REF_FEE, SINK_SOURCE_WRAP_CRANK,
-    WRAP_ESCROW_SEED, WRAP_FEE_VAULT_SEED, WRAP_MINT_SEED, WRAP_TREASURY_SEED, WRAP_VAULT_SEED,
+    MANAGED_PAIR_SEED, PROTOCOL_CONFIG_SEED, SINK_SOURCE_LAUNCH_FEE, SINK_SOURCE_SLOT_REF_FEE,
+    SINK_SOURCE_WRAP_CRANK, WRAP_ESCROW_SEED, WRAP_FEE_VAULT_SEED, WRAP_MINT_SEED,
+    WRAP_TREASURY_SEED, WRAP_VAULT_SEED,
 };
 
 // =============================================================================
@@ -77,8 +80,19 @@ pub const WRAP_WSOL_UNWRAP_SEED: &[u8] = b"wrap-wsol-unwrap";
 
 /// Hard anti-honeypot cap on optional unwrap fee (retained 100% in escrow).
 pub const MAX_WRAP_UNWRAP_FEE_BPS: u16 = 1_000;
+/// Hard anti-honeypot cap on realtime wrap/mint fee (retained 100% in escrow -> instant floor lift!).
+pub const MAX_WRAP_MINT_FEE_BPS: u16 = 1_000;
+/// Hard cap on stacked (`base_realtime_bps + slot_ref_ratchet_bps`) wrap/unwrap fees (`#999` v2.2).
+pub const MAX_COMBINED_WRAP_FEE_BPS: u16 = 5_000;
+/// `WrapVault.wrap_fee_flags` bitmasks (`#999` v2.2):
+/// - Bit 0 (`0x01`): realtime wrap/mint fee enabled (`wrap_fee_bps` retained in escrow on `wrap`).
+/// - Bit 1 (`0x02`): auto-step `wrap_fee_bps` in real time from `twap_ring` on `wrap` & `crank_wrap_fee_levers`.
+pub const WRAP_FEE_FLAG_ENABLED: u8 = 0x01;
+pub const WRAP_FEE_FLAG_AUTO_STEP: u8 = 0x02;
 /// Hard anti-honeypot cap on permissionless keeper crank tip (#730).
 pub const MAX_WRAP_CRANK_TIP_BPS: u16 = 250;
+/// Maximum burn share of post-waterfall remainder (`<= 9000` guarantees >= 10% Auto-LP; #924 P2-5).
+pub const MAX_WRAP_BURN_SHARE_BPS: u16 = 9_000;
 /// Maximum combined top-of-waterfall cut (`protocol + crank_tip + creator_harvest`)
 /// ensuring >= 60% of harvested fees ALWAYS flow to burn / 60-40 POL.
 pub const MAX_WATERFALL_TOP_CUT_BPS: u16 = 4_000;
@@ -87,6 +101,15 @@ pub const MIN_AUCTION_DURATION_SECS: u64 = 60;
 pub const MAX_AUCTION_DURATION_SECS: u64 = 604_800;
 /// Default minimum harvested surplus before keeper crank tips pay out (#730).
 pub const DEFAULT_MIN_HARVEST_THRESHOLD: u64 = 1_000;
+/// Minimum Dutch auction start price restored on reset (`0.01 toroSOL`, prevents `#969` `$0.00032` collapse!).
+pub const DEFAULT_AUCTION_START_PRICE_TOROSOL: u64 = 10_000_000;
+/// Regulated Paxos Token-2022 stablecoins explicitly exempt from the `PermanentDelegate` ban (`#848`/`#972`).
+pub const PYUSD_MINT: Address =
+    anchor_lang::address!("2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo");
+pub const USDG_MINT: Address =
+    anchor_lang::address!("2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH");
+/// SPL Token-2022 `ExtensionType::DefaultAccountState` TLV tag.
+const EXT_DEFAULT_ACCOUNT_STATE: u16 = 6;
 /// Micro-bounty bps paid from `fee_vault` surplus on genuine `crank_wrap_fee_levers` transitions.
 pub const FEE_LEVER_CRANK_BOUNTY_BPS: u16 = 25;
 
@@ -173,11 +196,29 @@ pub struct WrapVault {
     pub fee_vault_bump: u8,
     pub treasury_bump: u8,
 
-    // 8 bytes (offset 1728..1736) — Recursive PR #694 Shield Stacking depth (`#781`)
+    // 8 bytes (offset 1728..1736) — Recursive PR #694 Shield Stacking (`#781`)
+    // + Realtime Dynamic Wrap/Mint Fee (`#999` / `#1002` v2.2), ZERO padding, 1,736 B FROZEN!
     /// `1` = base/LST wrap, `2+` = recursive wrap-of-a-wrap (`parent.wrap_depth + 1`).
     pub wrap_depth: u8,
-    pub _reserved_depth: [u8; 7],
+    /// Bit 0 (`0x01`): realtime wrap fee enabled; Bit 1 (`0x02`): auto-step from `twap_ring`.
+    /// (Placed at odd offset 1729 so the 3 `u16`s align cleanly at 1730/1732/1734 with 0 padding!)
+    pub wrap_fee_flags: u8,
+    /// Current realtime wrap/mint fee in bps (`<= MAX_WRAP_MINT_FEE_BPS`), retained 100% in escrow!
+    pub wrap_fee_bps: u16,
+    /// Minimum realtime wrap/mint fee bound (bps).
+    pub wrap_fee_min_bps: u16,
+    /// Maximum realtime wrap/mint fee bound (bps, `<= MAX_WRAP_MINT_FEE_BPS`).
+    pub wrap_fee_max_bps: u16,
 }
+
+// Compile-time mainnet account-layout freeze guards (`#930` / `#1002`: ZERO byte drift!).
+const _: () = assert!(core::mem::size_of::<WrapVault>() == 1_736);
+const _: () = assert!(core::mem::align_of::<WrapVault>() == 8);
+const _: () = assert!(core::mem::offset_of!(WrapVault, wrap_depth) == 1_728);
+const _: () = assert!(core::mem::offset_of!(WrapVault, wrap_fee_flags) == 1_729);
+const _: () = assert!(core::mem::offset_of!(WrapVault, wrap_fee_bps) == 1_730);
+const _: () = assert!(core::mem::offset_of!(WrapVault, wrap_fee_min_bps) == 1_732);
+const _: () = assert!(core::mem::offset_of!(WrapVault, wrap_fee_max_bps) == 1_734);
 
 // =============================================================================
 // Instruction Parameter Structs (Anchor v2 borsh/wincode compatible)
@@ -531,9 +572,92 @@ pub fn build_transfer_fee_lever(
     }
 }
 
+/// Steps `WrapVault.wrap_fee_bps` **in real time** from the lag-integrated `TwapSnapshot`
+/// (`#999` v2.2), bounding transitions strictly within `[wrap_fee_min_bps, wrap_fee_max_bps]`:
+/// - Calm / deadzone (`twap_vol_bps == 0`): steps down toward `wrap_fee_min_bps`.
+/// - Volatile (`0 < twap_vol_bps < flash_detonate_bps`): ramps linearly toward `wrap_fee_max_bps`.
+/// - Flash spike (`twap_vol_bps >= flash_detonate_bps`): immediately surges to `wrap_fee_max_bps`.
+/// Returns `true` iff `wrap_fee_bps` changed.
+#[inline(never)]
+pub fn step_realtime_wrap_fee(vault: &mut WrapVault, snap: &TwapSnapshot) -> bool {
+    if !snap.observed
+        || (vault.wrap_fee_flags & WRAP_FEE_FLAG_ENABLED) == 0
+        || (vault.wrap_fee_flags & WRAP_FEE_FLAG_AUTO_STEP) == 0
+    {
+        return false;
+    }
+    let min_bps = vault.wrap_fee_min_bps.min(MAX_WRAP_MINT_FEE_BPS);
+    let max_bps = vault.wrap_fee_max_bps.min(MAX_WRAP_MINT_FEE_BPS).max(min_bps);
+    let prev_bps = vault.wrap_fee_bps;
+    let next_bps = step_realtime_fee_bps(
+        prev_bps.clamp(min_bps, max_bps),
+        min_bps,
+        max_bps,
+        vault.unwrap_fee_lever.max_step_bps.max(10),
+        vault.unwrap_fee_lever.target_vol_bps,
+        vault.unwrap_fee_lever.flash_detonate_bps,
+        snap.twap_vol_bps,
+        false,
+    );
+    vault.wrap_fee_bps = next_bps;
+    next_bps != prev_bps
+}
+
+/// Calibrates a Dutch auction start price (`toroSOL` atoms) directly from the vault's
+/// live `TwapRingBuffer` (`#1010` v2.2):
+/// 1. Indexes `base_start` by the vault's lag-integrated TWAP NAV appreciation (`max(twap_price_x64, Q64) / Q64`).
+/// 2. Adds a TWAP volatility surge buffer (`(10_000 + twap_vol_bps) / 10_000`) so volatile
+///    regimes never underprice protocol-fee batches while calm regimes settle to NAV-indexed baseline.
+#[inline]
+pub fn calibrate_auction_start_from_twap(
+    base_start: u64,
+    ring: &TwapRingBuffer,
+    now_ts: i64,
+) -> u64 {
+    let twap_price_x64 = ring.current_twap_price_x64(now_ts).max(Q64);
+    let nav_indexed = mul_div_ceil(base_start, twap_price_x64, Q64).unwrap_or(u64::MAX);
+    let twap_vol_bps = ring.current_twap_vol_bps(now_ts);
+    if twap_vol_bps > 0 {
+        mul_div_ceil(nav_indexed, 10_000u128 + u128::from(twap_vol_bps), 10_000)
+            .unwrap_or(u64::MAX)
+    } else {
+        nav_indexed
+    }
+}
+
+/// Resets `auction_start_ts` AND floors/scales `auction_start_price_torosol` from `twap_ring`
+/// (`#969` #3 / `#972` / `#1010`) so a quiet-day `min_bid` drain can NEVER leave the auction
+/// permanently ratcheted down to `2 * min_bid` (`$0.00032`) when real protocol fees arrive!
+#[inline(never)]
+fn reset_auction_clock_and_price(
+    vault: &mut WrapVault,
+    treasury_before: u64,
+    added: u64,
+    now_ts: i64,
+) {
+    let twap_floor = calibrate_auction_start_from_twap(
+        DEFAULT_AUCTION_START_PRICE_TOROSOL,
+        &vault.twap_ring,
+        now_ts,
+    );
+    let floor_start = twap_floor.max(vault.auction_min_torosol_bid.saturating_mul(2));
+    let cur = vault.auction_start_price_torosol;
+    let scaled = if treasury_before > 0 {
+        let treasury_after = treasury_before.saturating_add(added);
+        mul_div_ceil(cur, u128::from(treasury_after), u128::from(treasury_before))
+            .unwrap_or(u64::MAX)
+    } else {
+        cur
+    };
+    vault.auction_start_price_torosol = cur.max(scaled).max(floor_start);
+    vault.auction_start_ts = now_ts;
+}
+
 /// Calculates the exact byte size required to initialize a token account for ANY
-/// SPL Token (`Tokenkeg`) OR Token-2022 mint (including extensions like
-/// `TransferFeeConfig`, `TransferHook`, `Pausable`). Rejects `NonTransferable` mints.
+/// SPL Token (`Tokenkeg`) OR Token-2022 mint while blocking hostile underlying T22 extensions
+/// (`#972` / `#969` #6):
+/// - Rejects `NonTransferable`, `DefaultAccountState = Frozen`, external `TransferHook != crate::ID`,
+///   and `PermanentDelegate` (exempting verified Paxos regulated stables `PYUSD` & `USDG`).
 pub fn required_token_account_space(mint_view: &AccountView, token_program: &Address) -> Result<usize> {
     if anchor_lang::address_eq(token_program, &TOKEN_PROGRAM_ID) {
         return Ok(toro_common::TOKEN_ACCOUNT_BASE_LEN);
@@ -545,6 +669,40 @@ pub fn required_token_account_space(mint_view: &AccountView, token_program: &Add
     let data = mint_view.try_borrow()?;
     let (flags, _) = inspect_t22_mint_extensions(&data).map_err(|_| ToroError::InvalidExtension)?;
     require!(!flags.has_non_transferable, ToroError::InvalidExtension);
+
+    // Reject external TransferHook != crate::ID (prevents hostile hook CU drain / unwrap brick!).
+    if let Some(hook_prog) = flags.transfer_hook_program {
+        require!(
+            anchor_lang::address_eq(&hook_prog, &crate::ID),
+            ToroError::InvalidExtension
+        );
+    }
+
+    // Reject PermanentDelegate escrow-drain risk (exempting verified Paxos stables PYUSD & USDG).
+    if flags.has_permanent_delegate {
+        let mint_addr = mint_view.address();
+        require!(
+            anchor_lang::address_eq(mint_addr, &PYUSD_MINT)
+                || anchor_lang::address_eq(mint_addr, &USDG_MINT),
+            ToroError::InvalidExtension
+        );
+    }
+
+    // Reject DefaultAccountState == Frozen (AccountState::Frozen = 2) on underlying mints!
+    if data.len() > toro_common::T22_TLV_START {
+        let mut o = toro_common::T22_TLV_START;
+        while o + 4 <= data.len() {
+            let ext_type = u16::from_le_bytes([data[o], data[o + 1]]);
+            let ext_len = u16::from_le_bytes([data[o + 2], data[o + 3]]) as usize;
+            if ext_type == 0 || o + 4 + ext_len > data.len() {
+                break;
+            }
+            if ext_type == EXT_DEFAULT_ACCOUNT_STATE && ext_len >= 1 && data[o + 4] == 2 {
+                return Err(ToroError::InvalidExtension.into());
+            }
+            o += 4 + ext_len;
+        }
+    }
 
     let mut ext_bytes = 0usize;
     if flags.has_transfer_fee {
@@ -567,14 +725,14 @@ pub fn required_token_account_space(mint_view: &AccountView, token_program: &Add
 // Zero-Copy Account Readers & Borrow-Safe Anchor v2 CPI Helpers
 // =============================================================================
 
-#[inline]
+#[inline(never)]
 fn read_parsed_mint(view: &AccountView, expected_program: &Address) -> Result<ParsedMint> {
     require!(view.owned_by(expected_program), ToroError::InvalidMint);
     let data = view.try_borrow()?;
     ParsedMint::parse(&data).map_err(|_| ToroError::InvalidMint.into())
 }
 
-#[inline]
+#[inline(never)]
 fn read_parsed_token_account(
     view: &AccountView,
     expected_program: &Address,
@@ -593,7 +751,7 @@ fn read_parsed_token_account(
     Ok(acc)
 }
 
-#[inline]
+#[inline(never)]
 fn cpi_t22_initialize_transfer_hook<'a>(
     mint: CpiHandle<'a>,
     authority: &Address,
@@ -611,7 +769,7 @@ fn cpi_t22_initialize_transfer_hook<'a>(
     Ok(())
 }
 
-#[inline]
+#[inline(never)]
 fn cpi_transfer_checked<'a>(
     token_program: &'a Address,
     source: CpiHandle<'a>,
@@ -637,7 +795,7 @@ fn cpi_transfer_checked<'a>(
     Ok(())
 }
 
-#[inline]
+#[inline(never)]
 fn cpi_mint_to<'a>(
     token_program: &'a Address,
     mint: CpiHandle<'a>,
@@ -659,7 +817,7 @@ fn cpi_mint_to<'a>(
     Ok(())
 }
 
-#[inline]
+#[inline(never)]
 fn cpi_burn<'a>(
     token_program: &'a Address,
     account: CpiHandle<'a>,
@@ -681,7 +839,7 @@ fn cpi_burn<'a>(
     Ok(())
 }
 
-#[inline]
+#[inline(never)]
 fn cpi_close_account<'a>(
     token_program: &'a Address,
     account: CpiHandle<'a>,
@@ -700,7 +858,7 @@ fn cpi_close_account<'a>(
     Ok(())
 }
 
-#[inline]
+#[inline(never)]
 fn cpi_t22_withdraw_withheld_from_mint<'a>(
     mint: CpiHandle<'a>,
     destination: CpiHandle<'a>,
@@ -724,22 +882,7 @@ fn cpi_t22_withdraw_withheld_from_mint<'a>(
     Ok(())
 }
 
-#[inline]
-fn cpi_t22_harvest_withheld_single<'a>(
-    mint: CpiHandle<'a>,
-    source: CpiHandle<'a>,
-) -> Result<()> {
-    let data = [26u8, 4u8]; // TransferFee(26) :: HarvestWithheldTokensToMint(4)
-    let metas = [
-        InstructionAccount::writable(mint.address()),
-        InstructionAccount::writable(source.address()),
-    ];
-    let handles = [mint, source];
-    unchecked_invoke_signed_fixed(&TOKEN_2022_PROGRAM_ID, &data, &metas, &handles, &[])?;
-    Ok(())
-}
-
-#[inline]
+#[inline(never)]
 fn cpi_t22_set_transfer_fee<'a>(
     mint: CpiHandle<'a>,
     authority: CpiHandle<'a>,
@@ -767,7 +910,7 @@ fn cpi_t22_set_transfer_fee<'a>(
     Ok(())
 }
 
-#[inline]
+#[inline(never)]
 fn cpi_system_transfer<'a>(
     from: CpiHandle<'a>,
     to: CpiHandle<'a>,
@@ -900,7 +1043,12 @@ pub fn wrap_internal<'a>(
     let vault_id_le = wrap_vault.vault_id.to_le_bytes();
     let bump_slice = [wrap_vault.bump];
     let min_initial_wrap = wrap_vault.min_initial_wrap;
-    let protocol_fee_bps = wrap_vault.protocol_fee_bps;
+    // Dynamically read live `ProtocolConfig.protocol_fee_bps` whenever provided (`#1010` v2.2)
+    // so vaults never stay frozen at creation-time protocol fee rates!
+    let protocol_fee_bps = protocol_config
+        .as_ref()
+        .map(|cfg| cfg.protocol_fee_bps.min(MAX_PROTOCOL_FEE_BPS))
+        .unwrap_or(wrap_vault.protocol_fee_bps);
     let referral_bps = core::cmp::min(wrap_vault.referral_fee_lever.current_bps, MAX_WRAP_REFERRAL_BPS);
 
     require!(
@@ -979,9 +1127,33 @@ pub fn wrap_internal<'a>(
         .ok_or(ToroError::MathOverflow)?;
     require!(actual_in > 0, ToroError::ZeroOutput);
 
-    // 2. Native PR #1508 SlotReferenceFee repetition ratchet (0 for normal humans!).
-    //    Mandatory whenever `slot_ref_config.is_enabled()` so bots can NEVER omit `actor_ref` (#766).
-    let mut slot_ref_fee_taken = 0u64;
+    // 2. Realtime dynamic wrap/mint fee (`#999` v2.2) + mandatory PR #1508 SlotReferenceFee ratchet!
+    //    When `WRAP_FEE_FLAG_AUTO_STEP` is active and vault already has supply, step `wrap_fee_bps`
+    //    in real time from `twap_ring` right on `wrap` (`disc 11`) before pricing this mint!
+    if (wrap_vault.wrap_fee_flags & WRAP_FEE_FLAG_AUTO_STEP) != 0 && supply_before > 0 {
+        if let Ok(nav_pre_x64) = floor_nav_x64(escrow_before, supply_before) {
+            if let Ok(pre_snap) = record_twap_observation(
+                &mut wrap_vault.twap_ring,
+                nav_pre_x64,
+                nav_pre_x64,
+                actual_in,
+                now_ts,
+                now_slot,
+            ) {
+                let _ = step_realtime_wrap_fee(&mut *wrap_vault, &pre_snap);
+                let _ = wrap_vault.unwrap_fee_lever.apply_twap_snapshot(&pre_snap);
+            }
+        }
+    }
+
+    let base_wrap_bps = if (wrap_vault.wrap_fee_flags & WRAP_FEE_FLAG_ENABLED) != 0 {
+        wrap_vault.wrap_fee_bps.min(MAX_WRAP_MINT_FEE_BPS)
+    } else {
+        0
+    };
+
+    // Mandatory whenever `slot_ref_config.is_enabled()` so bots can NEVER omit `actor_ref` (#766).
+    let mut slot_ref_bps = 0u16;
     if wrap_vault.slot_ref_config.is_enabled() {
         let actor_state = actor_ref.ok_or(ToroError::MissingSinkAccounts)?;
         let quote = apply_single_actor_reference(
@@ -990,11 +1162,28 @@ pub fn wrap_internal<'a>(
             actual_in,
             now_slot,
         )?;
-        slot_ref_fee_taken = quote.fee_amount;
+        slot_ref_bps = quote.effective_bps;
     }
 
+    // Exact additive stacking (`#999` v2.2): `effective = base_realtime_bps + slot_ref_ratchet_bps`!
+    // `base_wrap_fee` stays 100% inside `escrow` with 0 shares minted -> instant floor lift on every mint!
+    let effective_wrap_bps = base_wrap_bps
+        .saturating_add(slot_ref_bps)
+        .min(MAX_COMBINED_WRAP_FEE_BPS);
+    let base_wrap_fee = if base_wrap_bps > 0 {
+        calculate_fee_at(actual_in, base_wrap_bps).ok_or(ToroError::MathOverflow)?
+    } else {
+        0
+    };
+    let total_wrap_fee = if effective_wrap_bps > 0 {
+        calculate_fee_at(actual_in, effective_wrap_bps).ok_or(ToroError::MathOverflow)?
+    } else {
+        0
+    };
+    let slot_ref_fee_taken = total_wrap_fee.saturating_sub(base_wrap_fee);
+
     let net_in = actual_in
-        .checked_sub(slot_ref_fee_taken)
+        .checked_sub(total_wrap_fee)
         .ok_or(ToroError::MathOverflow)?;
     require!(net_in > 0, ToroError::ZeroOutput);
 
@@ -1046,7 +1235,7 @@ pub fn wrap_internal<'a>(
                     unwrapped_decimals,
                     &vault_signers,
                 )?;
-                // Dust-proof Dutch auction clock reset (#766): reset on 0 -> >0, >=2x inflow, or expired auction.
+                // Dust-proof Dutch auction clock + price floor/scale reset (#766/#969/#972).
                 if treas_before == 0
                     || proto_rep >= treas_before
                     || now_ts
@@ -1054,7 +1243,7 @@ pub fn wrap_internal<'a>(
                             .auction_start_ts
                             .saturating_add(wrap_vault.auction_duration_secs as i64)
                 {
-                    wrap_vault.auction_start_ts = now_ts;
+                    reset_auction_clock_and_price(&mut *wrap_vault, treas_before, proto_rep, now_ts);
                 }
                 wrap_vault.total_protocol_fees_unwrapped = wrap_vault
                     .total_protocol_fees_unwrapped
@@ -1186,8 +1375,6 @@ pub fn unwrap_internal<'a>(
     let unwrapped_decimals = wrap_vault.unwrapped_decimals;
     let vault_id_le = wrap_vault.vault_id.to_le_bytes();
     let bump_slice = [wrap_vault.bump];
-    let lever_unwrap_bps =
-        core::cmp::min(wrap_vault.unwrap_fee_lever.current_bps, MAX_WRAP_UNWRAP_FEE_BPS);
 
     require!(
         anchor_lang::address_eq(unwrapped_mint.address(), &unwrapped_mint_key),
@@ -1249,7 +1436,26 @@ pub fn unwrap_internal<'a>(
     // 1. Gross PR #694 payout.
     let (gross_unwrapped, _) = quote_unwrap_exact(amount, escrow_before, supply_before, 0)?;
 
-    // 2. Evaluate optional `unwrap_fee_lever` + mandatory PR #1508 `SlotReferenceFee` ratchet (#766).
+    // 2. Realtime TWAP step (when auto-step active) + optional `unwrap_fee_lever`
+    //    + mandatory PR #1508 `SlotReferenceFee` ratchet (`#766` / `#999` v2.2).
+    if (wrap_vault.wrap_fee_flags & WRAP_FEE_FLAG_AUTO_STEP) != 0 && supply_before > 0 {
+        if let Ok(nav_pre_x64) = floor_nav_x64(escrow_before, supply_before) {
+            if let Ok(pre_snap) = record_twap_observation(
+                &mut wrap_vault.twap_ring,
+                nav_pre_x64,
+                nav_pre_x64,
+                gross_unwrapped,
+                now_ts,
+                now_slot,
+            ) {
+                let _ = step_realtime_wrap_fee(&mut *wrap_vault, &pre_snap);
+                let _ = wrap_vault.unwrap_fee_lever.apply_twap_snapshot(&pre_snap);
+            }
+        }
+    }
+    let lever_unwrap_bps =
+        core::cmp::min(wrap_vault.unwrap_fee_lever.current_bps, MAX_WRAP_UNWRAP_FEE_BPS);
+
     let mut slot_ref_fee_bps = 0u16;
     if wrap_vault.slot_ref_config.is_enabled() {
         let actor_state = actor_ref.ok_or(ToroError::MissingSinkAccounts)?;
@@ -1262,13 +1468,21 @@ pub fn unwrap_internal<'a>(
         slot_ref_fee_bps = q.effective_bps;
     }
 
+    // Exact additive stacking (`#999` v2.2): `effective = base_realtime_bps + slot_ref_ratchet_bps`!
     let effective_fee_bps = if amount == supply_before {
         // Final 100% exit: do not strand dust in empty vault.
         0
     } else {
-        core::cmp::max(lever_unwrap_bps, slot_ref_fee_bps)
+        lever_unwrap_bps
+            .saturating_add(slot_ref_fee_bps)
+            .min(MAX_COMBINED_WRAP_FEE_BPS)
     };
 
+    let base_unwrap_fee = if effective_fee_bps > 0 && lever_unwrap_bps > 0 {
+        calculate_fee_at(gross_unwrapped, lever_unwrap_bps).ok_or(ToroError::MathOverflow)?
+    } else {
+        0
+    };
     let retained_fee_unwrapped = if effective_fee_bps > 0 {
         calculate_fee_at(gross_unwrapped, effective_fee_bps).ok_or(ToroError::MathOverflow)?
     } else {
@@ -1283,10 +1497,11 @@ pub fn unwrap_internal<'a>(
         wrap_vault.total_unwrap_fees_retained = wrap_vault
             .total_unwrap_fees_retained
             .saturating_add(retained_fee_unwrapped);
-        if slot_ref_fee_bps > lever_unwrap_bps {
+        let slot_ref_part = retained_fee_unwrapped.saturating_sub(base_unwrap_fee);
+        if slot_ref_part > 0 {
             wrap_vault.total_slot_ref_fees = wrap_vault
                 .total_slot_ref_fees
-                .saturating_add(retained_fee_unwrapped);
+                .saturating_add(slot_ref_part);
         }
     }
 
@@ -1366,89 +1581,106 @@ pub fn unwrap_internal<'a>(
     })
 }
 
-/// Direct zero-CPI hook called by `liq_manager.rs` (`crank_60_40`) to harvest withheld
-/// Token-2022 transfer fees from `wrapped_mint` straight into the verified `ManagedPair`
-/// PDA's wrapped-token vault with **0% transfer fee loss and 0 EOA custody**!
+/// Borrow-safe zero-CPI hook called by `liq_manager.rs` (`crank_60_40`, `#924` P2-3 / `#932`)
+/// using raw `wrap_vault_view: &AccountView`:
+/// - Verifies `WrapVault` owner, writable, exact `DISCRIMINATOR`, exact byte length, and canonical PDA.
+/// - Drops borrow BEFORE Token-2022 CPIs (zero `AccountBorrowFailed`!).
+/// - Harvests optional `source_accounts` and withdraws withheld T22 transfer fees from `wrapped_mint`
+///   straight into the verified 0-custody `ManagedPair` PDA vault (`0%` T22 fee loss!).
+/// - Binds `wrap_vault.managed_pair = *expected_managed_pair` if previously unbound.
+#[inline(never)]
 pub fn harvest_wrapped_fees_for_liq_manager(
-    wrap_vault: &mut Account<WrapVault>,
-    mut wrapped_mint: AccountView,
-    mut dest_pda_vault: AccountView,
+    wrap_vault_view: &AccountView,
+    wrapped_mint: AccountView,
+    dest_pda_vault: AccountView,
     expected_managed_pair: &Address,
     source_accounts: &[AccountView],
 ) -> Result<u64> {
-    let wrapped_mint_key = wrap_vault.wrapped_mint;
-    let unwrapped_mint_key = wrap_vault.unwrapped_mint;
-    let vault_id_le = wrap_vault.vault_id.to_le_bytes();
-    let bump_slice = [wrap_vault.bump];
-
     require!(
-        anchor_lang::address_eq(wrapped_mint.address(), &wrapped_mint_key),
-        ToroError::InvalidMint
+        wrap_vault_view.owned_by(&crate::ID) && wrap_vault_view.is_writable(),
+        ToroError::InvalidAccountOwner
     );
     require!(
         !anchor_lang::address_eq(expected_managed_pair, &Address::default()),
         ToroError::Unauthorized
     );
-    if anchor_lang::address_eq(&wrap_vault.managed_pair, &Address::default()) {
-        wrap_vault.managed_pair = *expected_managed_pair;
-    } else {
+
+    let (unwrapped_mint_key, wrapped_mint_key, vault_id, bump, stored_mp) = {
+        let data = wrap_vault_view.try_borrow()?;
         require!(
-            anchor_lang::address_eq(&wrap_vault.managed_pair, expected_managed_pair),
+            data.len() == 8 + core::mem::size_of::<WrapVault>()
+                && &data[0..8] == WrapVault::DISCRIMINATOR,
+            ToroError::InvalidAccountOwner
+        );
+        let v: &WrapVault =
+            bytemuck::try_from_bytes(&data[8..]).map_err(|_| ToroError::InvalidAccountOwner)?;
+        (
+            v.unwrapped_mint,
+            v.wrapped_mint,
+            v.vault_id,
+            v.bump,
+            v.managed_pair,
+        )
+    };
+
+    require!(
+        anchor_lang::address_eq(wrapped_mint.address(), &wrapped_mint_key),
+        ToroError::InvalidMint
+    );
+    if !anchor_lang::address_eq(&stored_mp, &Address::default()) {
+        require!(
+            anchor_lang::address_eq(&stored_mp, expected_managed_pair),
             ToroError::Unauthorized
         );
     }
 
-    let dest_acc_before = read_parsed_token_account(
-        &dest_pda_vault,
-        &TOKEN_2022_PROGRAM_ID,
-        &wrapped_mint_key,
-    )?;
+    let vault_id_le = vault_id.to_le_bytes();
+    let (expected_vault_pda, expected_bump) = Address::find_program_address(
+        &[WRAP_VAULT_SEED, unwrapped_mint_key.as_ref(), &vault_id_le],
+        &crate::ID,
+    );
     require!(
-        anchor_lang::address_eq(&dest_acc_before.owner, expected_managed_pair)
-            && !dest_acc_before.has_delegate
-            && !dest_acc_before.has_close_authority,
-        ToroError::CustodyViolation
+        anchor_lang::address_eq(wrap_vault_view.address(), &expected_vault_pda)
+            && bump == expected_bump,
+        ToroError::InvalidAccountOwner
     );
 
-    for &src_view in source_accounts {
-        let mut src = src_view;
-        let src_acc = read_parsed_token_account(
-            &src,
-            &TOKEN_2022_PROGRAM_ID,
-            &wrapped_mint_key,
-        )?;
-        if src_acc.withheld_amount > 0 {
-            cpi_t22_harvest_withheld_single(
-                CpiHandle::writable(&mut wrapped_mint),
-                CpiHandle::writable(&mut src),
-            )?;
-        }
+    let before = crate::cpi::verify_pda_token_account(
+        &dest_pda_vault,
+        &wrapped_mint_key,
+        expected_managed_pair,
+        &TOKEN_2022_PROGRAM_ID,
+    )?;
+
+    if !source_accounts.is_empty() {
+        crate::cpi::harvest_withheld_tokens_to_mint(&wrapped_mint, source_accounts)?;
     }
 
+    let bump_slice = [bump];
     let vault_seeds: [&[u8]; 4] = [
         WRAP_VAULT_SEED,
         unwrapped_mint_key.as_ref(),
         &vault_id_le,
         &bump_slice,
     ];
-    let vault_signers: [&[&[u8]]; 1] = [&vault_seeds];
-
-    cpi_t22_withdraw_withheld_from_mint(
-        CpiHandle::writable(&mut wrapped_mint),
-        CpiHandle::writable(&mut dest_pda_vault),
-        wrap_vault.to_cpi_handle(),
-        &vault_signers,
+    crate::cpi::withdraw_withheld_tokens_from_mint(
+        &wrapped_mint,
+        &dest_pda_vault,
+        wrap_vault_view,
+        &vault_seeds,
     )?;
 
-    let dest_after = read_parsed_token_account(
-        &dest_pda_vault,
-        &TOKEN_2022_PROGRAM_ID,
-        &wrapped_mint_key,
-    )?
-    .amount;
-    let harvested = dest_after
-        .checked_sub(dest_acc_before.amount)
-        .ok_or(ToroError::MathOverflow)?;
+    let after = crate::cpi::read_token_balance(&dest_pda_vault)?;
+    let harvested = after.checked_sub(before).ok_or(ToroError::MathOverflow)?;
+
+    if anchor_lang::address_eq(&stored_mp, &Address::default()) {
+        let mut wrap_vault_mut = *wrap_vault_view;
+        let mut data = wrap_vault_mut.try_borrow_mut()?;
+        let v: &mut WrapVault =
+            bytemuck::try_from_bytes_mut(&mut data[8..]).map_err(|_| ToroError::InvalidAccountOwner)?;
+        v.managed_pair = *expected_managed_pair;
+    }
+
     Ok(harvested)
 }
 
@@ -1887,7 +2119,7 @@ pub fn handle_create_wrapped_mint(
         params.burn_share_bps
     };
     require!(
-        (MIN_BURN_SHARE_BPS..=10_000).contains(&burn_share_bps),
+        (MIN_BURN_SHARE_BPS..=MAX_WRAP_BURN_SHARE_BPS).contains(&burn_share_bps),
         ToroError::InvalidBps
     );
 
@@ -1924,18 +2156,41 @@ pub fn handle_create_wrapped_mint(
     let (transfer_fee_lever, resolved_preset) =
         build_transfer_fee_lever(&params, mode, creator_bytes)?;
 
+    // Realtime dynamic wrap/mint + unwrap/burn fee bounds (`#999` v2.2):
+    // - When `params.unwrap_fee_bps == 0`: locked at `[0, 0]` (pure 1:1 PR #694 zero-mint/burn-fee mode).
+    // - When `params.unwrap_fee_bps > 0`: initializes dynamic `[min, max]` band from `resolved_preset`
+    //   (`Chill: 10..50`, `Balanced: 25..100`, `MostAggro: 50..200`, clamped to include `params.unwrap_fee_bps`
+    //   and hard cap `<= MAX_WRAP_MINT_FEE_BPS = 1_000`) for BOTH `wrap_fee_bps` and `unwrap_fee_lever`!
+    let (preset_min, preset_max, _, preset_step) = resolved_preset.stake_pool_mint_burn_params();
+    let (_, _, _, _, preset_target_vol, preset_flash) = resolved_preset.t22_params();
+    let (wrap_fee_flags, wrap_fee_bps, wrap_fee_min_bps, wrap_fee_max_bps) =
+        if params.unwrap_fee_bps == 0 {
+            (0u8, 0u16, 0u16, 0u16)
+        } else {
+            let wf_min = core::cmp::min(preset_min, params.unwrap_fee_bps);
+            let wf_max =
+                core::cmp::max(preset_max, params.unwrap_fee_bps).min(MAX_WRAP_MINT_FEE_BPS);
+            let wf_init = params.unwrap_fee_bps.clamp(wf_min, wf_max);
+            let wf_flags = if mode == FeeLeverMode::CreatorSet {
+                WRAP_FEE_FLAG_ENABLED
+            } else {
+                WRAP_FEE_FLAG_ENABLED | WRAP_FEE_FLAG_AUTO_STEP
+            };
+            (wf_flags, wf_init, wf_min, wf_max)
+        };
+
     let unwrap_fee_lever = FeeLever::new_checked(
         FeeLeverConfig {
             mode,
             preset: resolved_preset,
             creator: creator_bytes,
-            initial_bps: params.unwrap_fee_bps,
-            min_bps: 0,
-            max_bps: params.unwrap_fee_bps.min(MAX_WRAP_UNWRAP_FEE_BPS),
-            base_bps: 0,
-            max_step_bps: 25,
-            target_vol_bps: 400,
-            flash_detonate_bps: 1_000,
+            initial_bps: wrap_fee_bps,
+            min_bps: wrap_fee_min_bps,
+            max_bps: wrap_fee_max_bps,
+            base_bps: wrap_fee_min_bps,
+            max_step_bps: preset_step,
+            target_vol_bps: preset_target_vol,
+            flash_detonate_bps: preset_flash,
         },
         MAX_WRAP_UNWRAP_FEE_BPS,
     )
@@ -2265,7 +2520,10 @@ pub fn handle_create_wrapped_mint(
     v.fee_vault_bump = ctx.bumps.fee_vault;
     v.treasury_bump = ctx.bumps.protocol_fee_treasury;
     v.wrap_depth = wrap_depth;
-    v._reserved_depth = [0u8; 7];
+    v.wrap_fee_flags = wrap_fee_flags;
+    v.wrap_fee_bps = wrap_fee_bps;
+    v.wrap_fee_min_bps = wrap_fee_min_bps;
+    v.wrap_fee_max_bps = wrap_fee_max_bps;
 
     ctx.accounts.protocol_config.total_launches =
         ctx.accounts.protocol_config.total_launches.saturating_add(1);
@@ -2357,14 +2615,30 @@ pub fn handle_wrap(
     let user_wrapped_addr = *ctx.accounts.user_wrapped_ata.address();
     let slot_ref_enabled = ctx.accounts.wrap_vault.slot_ref_config.is_enabled();
 
-    let (rem_ref, mut rem_actor, rem_treasury) = {
+    let (rem_ref, mut rem_actor, rem_treasury, rem_proto_cfg) = {
         let rem = ctx.remaining_accounts();
         (
             rem.first().copied(),
             rem.get(1).copied(),
             rem.get(2).copied(),
+            rem.get(3).copied(),
         )
     };
+    // Optional live `ProtocolConfig` sync at `remaining[3]` (`#1010` v2.2; zero breaking account drift!).
+    if let Some(pc_acc) = rem_proto_cfg {
+        let (expected_pc, _) = Address::find_program_address(&[PROTOCOL_CONFIG_SEED], &crate::ID);
+        if anchor_lang::address_eq(pc_acc.address(), &expected_pc) && pc_acc.owned_by(&crate::ID) {
+            if let Ok(pc_data) = pc_acc.try_borrow() {
+                if pc_data.len() == 8 + core::mem::size_of::<ProtocolConfig>()
+                    && &pc_data[..8] == ProtocolConfig::DISCRIMINATOR
+                {
+                    let pc: &ProtocolConfig = bytemuck::from_bytes(&pc_data[8..]);
+                    ctx.accounts.wrap_vault.protocol_fee_bps =
+                        pc.protocol_fee_bps.min(MAX_PROTOCOL_FEE_BPS);
+                }
+            }
+        }
+    }
 
     let (referrer_view, referrer_addr) = match rem_ref {
         Some(acc) if !anchor_lang::address_eq(acc.address(), &user_wrapped_addr) => {
@@ -2520,6 +2794,8 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
         creator_harvest_bps,
         creator_fee_account,
         protocol_fee_bps,
+        stored_burn_share_bps,
+        stored_managed_pair,
         auction_start_ts,
         auction_duration_secs,
     ) = {
@@ -2559,7 +2835,11 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
             v.crank_tip_bps,
             v.creator_harvest_bps,
             v.creator_fee_account,
-            v.protocol_fee_bps,
+            // Dynamically read LIVE `ProtocolConfig.protocol_fee_bps` (`#1010` v2.2) — never frozen
+            // at vault creation when `ProtocolConfig` updates via TWAP crank or governance!
+            ctx.accounts.protocol_config.protocol_fee_bps.min(MAX_PROTOCOL_FEE_BPS),
+            v.burn_share_bps,
+            v.managed_pair,
             v.auction_start_ts,
             v.auction_duration_secs,
         )
@@ -2574,15 +2854,92 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
     ];
     let vault_signers: [&[&[u8]]; 1] = [&vault_seeds];
 
-    // 1. Harvest withheld T22 fees from any caller-supplied source accounts in `remaining_accounts`.
-    let rem_len = ctx.remaining_accounts().len();
-    for i in 0..rem_len {
-        let mut acc = ctx.remaining_accounts()[i];
-        let src_info = read_parsed_token_account(&acc, &TOKEN_2022_PROGRAM_ID, &wrapped_mint_key)?;
-        if src_info.withheld_amount > 0 {
-            cpi_t22_harvest_withheld_single(
-                ctx.accounts.wrapped_mint.try_to_cpi_handle_mut()?.into(),
-                CpiHandle::writable(&mut acc),
+    // 1. Detect optional trailing `(ManagedPair, managed_pair_wrapped_ata)` pair in
+    //    `remaining_accounts` (#924 P2-1), preserving 100% backward compatibility when omitted!
+    //    Accepts `[...sources..., managed_pair, pair_wrapped_ata]` (canonical) or
+    //    `[...sources..., pair_wrapped_ata, managed_pair]`.
+    let (expected_managed_pair, _) = Address::find_program_address(
+        &[MANAGED_PAIR_SEED, wrapped_mint_key.as_ref()],
+        &crate::ID,
+    );
+    let fee_vault_key = *ctx.accounts.fee_vault.address();
+    let escrow_key = *ctx.accounts.escrow.address();
+
+    let (harvest_end, mut opt_managed_pair, mut opt_pair_ata) = {
+        let rem = ctx.remaining_accounts();
+        let len = rem.len();
+        if len >= 2 && anchor_lang::address_eq(rem[len - 2].address(), &expected_managed_pair) {
+            if rem[len - 2].owned_by(&crate::ID) {
+                (len - 2, Some(rem[len - 2]), Some(rem[len - 1]))
+            } else {
+                // Uninitialized ManagedPair PDA passed speculatively before disc 20 bootstrap
+                (len - 2, None, None)
+            }
+        } else if len >= 1 && anchor_lang::address_eq(rem[len - 1].address(), &expected_managed_pair)
+        {
+            if rem[len - 1].owned_by(&crate::ID) {
+                require!(len >= 2, ToroError::InvalidTokenAccount);
+                (len - 2, Some(rem[len - 1]), Some(rem[len - 2]))
+            } else {
+                (len - 1, None, None)
+            }
+        } else {
+            (len, None, None)
+        }
+    };
+
+    if let (Some(mp_view), Some(pair_ata_view)) = (opt_managed_pair, opt_pair_ata) {
+        require!(mp_view.is_writable() && pair_ata_view.is_writable(), ToroError::Unauthorized);
+        if !anchor_lang::address_eq(&stored_managed_pair, &Address::default()) {
+            require!(
+                anchor_lang::address_eq(&stored_managed_pair, &expected_managed_pair),
+                ToroError::Unauthorized
+            );
+        }
+        let expected_pair_ata = {
+            let mp_data = mp_view.try_borrow()?;
+            require!(
+                mp_data.len() == 8 + core::mem::size_of::<crate::liq_manager::ManagedPair>()
+                    && &mp_data[0..8] == crate::liq_manager::ManagedPair::DISCRIMINATOR,
+                ToroError::InvalidAccountOwner
+            );
+            let mp: &crate::liq_manager::ManagedPair = bytemuck::try_from_bytes(&mp_data[8..])
+                .map_err(|_| ToroError::InvalidAccountOwner)?;
+            require!(
+                anchor_lang::address_eq(&mp.asset_mint, &wrapped_mint_key),
+                ToroError::InvalidMint
+            );
+            mp.pair_asset_ata
+        };
+        require!(
+            anchor_lang::address_eq(pair_ata_view.address(), &expected_pair_ata)
+                && !anchor_lang::address_eq(pair_ata_view.address(), &fee_vault_key)
+                && !anchor_lang::address_eq(pair_ata_view.address(), &escrow_key),
+            ToroError::InvalidTokenAccount
+        );
+        let _ = crate::cpi::verify_pda_token_account(
+            &pair_ata_view,
+            &wrapped_mint_key,
+            &expected_managed_pair,
+            &TOKEN_2022_PROGRAM_ID,
+        )?;
+    }
+
+    // Harvest withheld T22 fees from all caller-supplied source accounts in ONE CPI (+ pair ATA if withheld).
+    if harvest_end > 0 {
+        let rem = ctx.remaining_accounts();
+        crate::cpi::harvest_withheld_tokens_to_mint(
+            ctx.accounts.wrapped_mint.account(),
+            &rem[..harvest_end],
+        )?;
+    }
+    if let Some(pair_ata_view) = opt_pair_ata {
+        let pair_info =
+            read_parsed_token_account(&pair_ata_view, &TOKEN_2022_PROGRAM_ID, &wrapped_mint_key)?;
+        if pair_info.withheld_amount > 0 {
+            crate::cpi::harvest_withheld_tokens_to_mint(
+                ctx.accounts.wrapped_mint.account(),
+                &[pair_ata_view],
             )?;
         }
     }
@@ -2611,7 +2968,10 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
         read_parsed_mint(ctx.accounts.wrapped_mint.account(), &TOKEN_2022_PROGRAM_ID)?.supply;
     require!(supply_before > available, ToroError::MathOverflow);
 
-    // 4. Compute #709 waterfall (standalone burn mode: 100% of remainder goes to holder burn!).
+    // 4. Compute #709 + #924 waterfall:
+    //    - When `ManagedPair` + `managed_pair_wrapped_ata` are verified: honor `v.burn_share_bps`
+    //      (clamped `5000..=9000`, default `6000` Burn / `4000` Auto-LP)!
+    //    - Fallback to `100%` Burn (`10_000 / 0`) ONLY when no `ManagedPair` is passed yet!
     //    Keeper tip ONLY pays when `available >= min_harvest_threshold` AND valid cranker ATA provided (#730).
     let cranker_wants_tip = !anchor_lang::address_eq(
         ctx.accounts.cranker_wrapped_ata.address(),
@@ -2641,7 +3001,8 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
             &TOKEN_2022_PROGRAM_ID,
             &wrapped_mint_key,
         )
-        .is_ok()
+        .map(|a| a.state == 1)
+        .unwrap_or(false)
     } else {
         false
     };
@@ -2651,13 +3012,27 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
         0
     };
 
+    let (eff_burn_bps, eff_add_liq_bps) = if opt_managed_pair.is_some() {
+        let burn_bps = stored_burn_share_bps.clamp(MIN_BURN_SHARE_BPS, MAX_WRAP_BURN_SHARE_BPS);
+        (burn_bps, 10_000u16.saturating_sub(burn_bps))
+    } else {
+        (10_000u16, 0u16)
+    };
+
+    // Cap live protocol fee against `MAX_WATERFALL_TOP_CUT_BPS` so >= 60% ALWAYS flows to burn/LP!
+    let eff_protocol_fee_bps = protocol_fee_bps.min(
+        MAX_WATERFALL_TOP_CUT_BPS
+            .saturating_sub(eff_tip_bps)
+            .saturating_sub(eff_creator_bps),
+    );
+
     let wf = compute_fee_waterfall(
         available,
-        protocol_fee_bps,
+        eff_protocol_fee_bps,
         eff_tip_bps,
         eff_creator_bps,
-        10_000,
-        0,
+        eff_burn_bps,
+        eff_add_liq_bps,
     )
     .map_err(|_| ToroError::MathOverflow)?;
 
@@ -2695,7 +3070,7 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
         )?;
     }
 
-    // 7. Transfer optional cranker tip & creator harvest cut strictly from `fee_vault` surplus (NEVER escrow!).
+    // 7. Transfer optional cranker tip, creator harvest cut, AND 40% Auto-LP slice strictly from `fee_vault`!
     if wf.crank_tip > 0 {
         let _ = read_parsed_token_account(
             ctx.accounts.cranker_wrapped_ata.account(),
@@ -2730,11 +3105,43 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
             &vault_signers,
         )?;
     }
+    // 7b. 40% Auto-LP share -> strictly PDA-to-PDA into 0-custody ManagedPair vault,
+    //     measuring exact net-of-T22-transfer-fee delta and crediting `pending_add_liq_asset` (#924 P2-1)!
+    let mut actual_add_liq_received = 0u64;
+    if wf.add_liq_amount > 0 {
+        if let Some(ref mut pair_ata_view) = opt_pair_ata {
+            let pair_ata_before = crate::cpi::read_token_balance(pair_ata_view)?;
+            cpi_transfer_checked(
+                &TOKEN_2022_PROGRAM_ID,
+                ctx.accounts.fee_vault.try_to_cpi_handle_mut()?.into(),
+                ctx.accounts.wrapped_mint.to_cpi_handle(),
+                CpiHandle::writable(pair_ata_view),
+                ctx.accounts.wrap_vault.to_cpi_handle(),
+                wf.add_liq_amount,
+                unwrapped_decimals,
+                &vault_signers,
+            )?;
+            let pair_ata_after = crate::cpi::read_token_balance(pair_ata_view)?;
+            actual_add_liq_received = pair_ata_after
+                .checked_sub(pair_ata_before)
+                .ok_or(ToroError::MathOverflow)?;
+        }
+    }
+    if let Some(ref mut mp_view) = opt_managed_pair {
+        let mut mp_data = mp_view.try_borrow_mut()?;
+        let mp: &mut crate::liq_manager::ManagedPair =
+            bytemuck::try_from_bytes_mut(&mut mp_data[8..])
+                .map_err(|_| ToroError::InvalidAccountOwner)?;
+        mp.pending_add_liq_asset = mp
+            .pending_add_liq_asset
+            .saturating_add(actual_add_liq_received);
+    }
 
     // 8. Route `protocol_unwrapped` -> direct `burnt-toroSOL` burn if underlying IS `toroSOL`,
     //    else stage in `protocol_fee_treasury` (for `flush_wsol_protocol_fees` or Dutch auction!).
     let mut torosol_burned = 0u64;
     let mut reset_auction_ts = false;
+    let mut treasury_before_for_reset = 0u64;
     if protocol_unwrapped > 0 {
         let canonical_torosol = ctx.accounts.protocol_config.torosol_mint;
         if anchor_lang::address_eq(&unwrapped_mint_key, &canonical_torosol) {
@@ -2781,13 +3188,14 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
                 unwrapped_decimals,
                 &vault_signers,
             )?;
-            // Dust-proof Dutch auction clock reset (#766): reset on 0 -> >0, >=2x inflow, or expired auction.
+            // Dust-proof Dutch auction clock + price floor/scale reset (#766/#969/#972).
             if treasury_before == 0
                 || protocol_unwrapped >= treasury_before
                 || clock.unix_timestamp
                     >= auction_start_ts.saturating_add(auction_duration_secs as i64)
             {
                 reset_auction_ts = true;
+                treasury_before_for_reset = treasury_before;
             }
         }
     }
@@ -2802,6 +3210,8 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
 
     let nav_x64 = floor_nav_x64(escrow_after, supply_after)?;
     let vault_mut = &mut *ctx.accounts.wrap_vault;
+    // Keep cached `WrapVault.protocol_fee_bps` synced with live `ProtocolConfig` (`#1010`).
+    vault_mut.protocol_fee_bps = eff_protocol_fee_bps;
     vault_mut.total_wrapped_burned = vault_mut.total_wrapped_burned.saturating_add(wf.burn_amount);
     vault_mut.total_torosol_burned = vault_mut.total_torosol_burned.saturating_add(torosol_burned);
     vault_mut.total_protocol_fees_unwrapped = vault_mut
@@ -2811,8 +3221,8 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
         .total_creator_harvested
         .saturating_add(wf.creator_share);
     vault_mut.total_keeper_tips_paid = vault_mut.total_keeper_tips_paid.saturating_add(wf.crank_tip);
-    if reset_auction_ts {
-        vault_mut.auction_start_ts = clock.unix_timestamp;
+    if opt_managed_pair.is_some() {
+        vault_mut.managed_pair = expected_managed_pair;
     }
     let _ = record_twap_observation(
         &mut vault_mut.twap_ring,
@@ -2822,6 +3232,14 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
         clock.unix_timestamp,
         clock.slot,
     );
+    if reset_auction_ts {
+        reset_auction_clock_and_price(
+            vault_mut,
+            treasury_before_for_reset,
+            protocol_unwrapped,
+            clock.unix_timestamp,
+        );
+    }
 
     let ev = WrappedFeesHarvestedAndBurned {
         wrap_vault: *ctx.accounts.wrap_vault.account().address(),
@@ -3211,10 +3629,17 @@ pub fn handle_buy_protocol_fees_with_torosol(
         ToroError::SlippageExceeded
     );
 
-    // 4. Self-calibrate next Dutch auction starting price = 2x clearing price (zero admin, zero oracle!).
-    let next_start = required_torosol
+    // 4. Self-calibrate next Dutch auction starting price = 2x clearing price scaled by live
+    //    `TwapRingBuffer` volatility (`#1010` v2.2; exact 2x when calm, surge-buffered when volatile!).
+    let base_next = required_torosol
         .saturating_mul(2)
         .max(v.auction_min_torosol_bid.saturating_mul(2));
+    let twap_vol_bps = v.twap_ring.current_twap_vol_bps(clock.unix_timestamp);
+    let next_start = if twap_vol_bps > 0 {
+        mul_div_ceil(base_next, 10_000u128 + u128::from(twap_vol_bps), 10_000).unwrap_or(u64::MAX)
+    } else {
+        base_next
+    };
 
     let wrap_vault_addr = *ctx.accounts.wrap_vault.account().address();
     ctx.accounts.protocol_config.total_torosol_burned = ctx
@@ -3303,8 +3728,9 @@ pub fn handle_crank_wrap_fee_levers(ctx: &mut Context<CrankWrapFeeLevers>) -> Re
         read_parsed_mint(ctx.accounts.wrapped_mint.account(), &TOKEN_2022_PROGRAM_ID)?.supply;
     let nav_x64 = floor_nav_x64(escrow_bal, supply)?;
 
-    // Record ONE observation into shared `twap_ring`, then apply snapshot across all 3 levers!
-    let (snap, t22_out, unwrap_out, ref_out) = {
+    // Record ONE observation into shared `twap_ring`, then apply snapshot across all levers
+    // including realtime `wrap_fee_bps` (`#999` v2.2)!
+    let (snap, t22_cpi_bps, t22_changed, unwrap_changed, ref_changed, wrap_fee_changed) = {
         let vm = &mut *ctx.accounts.wrap_vault;
         let snap = record_twap_observation(
             &mut vm.twap_ring,
@@ -3314,18 +3740,24 @@ pub fn handle_crank_wrap_fee_levers(ctx: &mut Context<CrankWrapFeeLevers>) -> Re
             clock.unix_timestamp,
             clock.slot,
         )?;
-        let o1 = vm.transfer_fee_lever.apply_twap_snapshot(&snap).map_err(map_lever_err)?;
+        // Deadband (`>= 10 bps` or exact min/max bound) on upstream epoch+2 delayed T22 `SetTransferFee`
+        // prevents oscillating `newerTransferFee` on sub-10bp noise (`#999`).
+        let o1 = vm
+            .transfer_fee_lever
+            .apply_twap_snapshot_with_deadband(&snap, T22_SET_FEE_DEADBAND_BPS)
+            .map_err(map_lever_err)?;
         let o2 = vm.unwrap_fee_lever.apply_twap_snapshot(&snap).map_err(map_lever_err)?;
         let o3 = vm.referral_fee_lever.apply_twap_snapshot(&snap).map_err(map_lever_err)?;
-        (snap, o1, o2, o3)
+        let o4 = step_realtime_wrap_fee(vm, &snap);
+        (snap, o1.new_bps, o1.fee_changed, o2.fee_changed, o3.fee_changed, o4)
     };
 
-    // If T22 transfer fee stepped, invoke Token-2022 `SetTransferFee` (takes effect epoch+2)!
-    if t22_out.fee_changed {
+    // If T22 transfer fee stepped beyond deadband, invoke Token-2022 `SetTransferFee` (takes effect epoch+2)!
+    if t22_changed {
         cpi_t22_set_transfer_fee(
             ctx.accounts.wrapped_mint.try_to_cpi_handle_mut()?.into(),
             ctx.accounts.wrap_vault.to_cpi_handle(),
-            t22_out.new_bps,
+            t22_cpi_bps,
             max_fee,
             &vault_signers,
         )?;
@@ -3333,7 +3765,7 @@ pub fn handle_crank_wrap_fee_levers(ctx: &mut Context<CrankWrapFeeLevers>) -> Re
 
     // Pay bounded micro-bounty strictly from `fee_vault` surplus ONLY on genuine state transition (#730)!
     let genuine_transition =
-        snap.observed && (t22_out.fee_changed || unwrap_out.fee_changed || ref_out.fee_changed);
+        snap.observed && (t22_changed || unwrap_changed || ref_changed || wrap_fee_changed);
     let mut keeper_bounty_paid = 0u64;
     if genuine_transition
         && !anchor_lang::address_eq(
@@ -3441,9 +3873,13 @@ pub fn handle_creator_set_wrap_fee_levers(
             t22_changed = updated != prev;
         }
         if params.unwrap_fee_bps != u16::MAX {
-            vm.unwrap_fee_lever
+            let updated_u = vm
+                .unwrap_fee_lever
                 .creator_set_bps(&signer_bytes, params.unwrap_fee_bps)
                 .map_err(map_lever_err)?;
+            if (vm.wrap_fee_flags & WRAP_FEE_FLAG_ENABLED) != 0 {
+                vm.wrap_fee_bps = updated_u.clamp(vm.wrap_fee_min_bps, vm.wrap_fee_max_bps);
+            }
         }
         if params.referral_fee_bps != u16::MAX {
             vm.referral_fee_lever
@@ -3572,8 +4008,90 @@ mod tests {
     fn wrap_pod_layouts_zero_padding_and_compact() {
         assert_eq!(core::mem::size_of::<WrapVault>(), 1_736);
         assert_eq!(core::mem::align_of::<WrapVault>(), 8);
+        assert_eq!(core::mem::offset_of!(WrapVault, wrap_depth), 1_728);
+        assert_eq!(core::mem::offset_of!(WrapVault, wrap_fee_flags), 1_729);
+        assert_eq!(core::mem::offset_of!(WrapVault, wrap_fee_bps), 1_730);
+        assert_eq!(core::mem::offset_of!(WrapVault, wrap_fee_min_bps), 1_732);
+        assert_eq!(core::mem::offset_of!(WrapVault, wrap_fee_max_bps), 1_734);
         assert_eq!(core::mem::size_of::<ActorRefCounter>(), 112);
         assert_eq!(core::mem::align_of::<ActorRefCounter>(), 8);
+    }
+
+    #[test]
+    fn realtime_wrap_fee_stepping_deadzone_surge_and_flash() {
+        let mut vault: WrapVault = bytemuck::Zeroable::zeroed();
+        vault.wrap_fee_flags = WRAP_FEE_FLAG_ENABLED | WRAP_FEE_FLAG_AUTO_STEP;
+        vault.wrap_fee_bps = 50;
+        vault.wrap_fee_min_bps = 50;
+        vault.wrap_fee_max_bps = 200;
+        vault.unwrap_fee_lever.max_step_bps = 35;
+        vault.unwrap_fee_lever.target_vol_bps = 200;
+        vault.unwrap_fee_lever.flash_detonate_bps = 400;
+
+        // Unobserved snapshot -> strict no-op
+        let no_obs = TwapSnapshot {
+            observed: false,
+            twap_price_x64: Q64,
+            twap_vol_bps: 300,
+            window_fee_volume: 0,
+        };
+        assert!(!step_realtime_wrap_fee(&mut vault, &no_obs));
+        assert_eq!(vault.wrap_fee_bps, 50);
+
+        // Moderate vol (100 bps = 50% of target_vol=200) -> target = 50 + 75 = 125, stepped by +35 -> 85
+        let mod_vol = TwapSnapshot {
+            observed: true,
+            twap_price_x64: Q64,
+            twap_vol_bps: 100,
+            window_fee_volume: 0,
+        };
+        assert!(step_realtime_wrap_fee(&mut vault, &mod_vol));
+        assert_eq!(vault.wrap_fee_bps, 85);
+
+        // Flash vol (>= 400 bps) -> instant snap to max_bps (200), bypassing max_step!
+        let flash_vol = TwapSnapshot {
+            observed: true,
+            twap_price_x64: Q64,
+            twap_vol_bps: 450,
+            window_fee_volume: 0,
+        };
+        assert!(step_realtime_wrap_fee(&mut vault, &flash_vol));
+        assert_eq!(vault.wrap_fee_bps, 200);
+
+        // Calm deadzone (vol == 0) -> steps down smoothly by max_step (35) toward min_bps (50)
+        let calm = TwapSnapshot {
+            observed: true,
+            twap_price_x64: Q64,
+            twap_vol_bps: 0,
+            window_fee_volume: 0,
+        };
+        assert!(step_realtime_wrap_fee(&mut vault, &calm));
+        assert_eq!(vault.wrap_fee_bps, 165);
+
+        // Disabled auto-step flag -> strict no-op
+        vault.wrap_fee_flags = WRAP_FEE_FLAG_ENABLED;
+        assert!(!step_realtime_wrap_fee(&mut vault, &calm));
+        assert_eq!(vault.wrap_fee_bps, 165);
+    }
+
+    #[test]
+    fn dutch_auction_twap_calibration_tracks_nav_and_vol() {
+        let mut ring = TwapRingBuffer::default();
+        ring.init(15, 120, Q64, 1_000, 100).unwrap();
+        // Calm baseline at 1.0x -> exact base_start (10_000_000)
+        assert_eq!(
+            calibrate_auction_start_from_twap(DEFAULT_AUCTION_START_PRICE_TOROSOL, &ring, 1_000),
+            DEFAULT_AUCTION_START_PRICE_TOROSOL
+        );
+        // Record exact +12.5% NAV jump (`Q64 + Q64/8`, zero Q64 truncation) at t=1_020:
+        // lag-integrated obs1 stores `last_abs_delta_bps = 1_250`.
+        let nav_1125 = Q64 + (Q64 >> 3);
+        let _ = ring.record_observation(nav_1125, nav_1125, 0, 1_020, 150).unwrap();
+        // Sustain +12.5% NAV at t=1_040 -> exact `twap_price = 1.0625x`, `twap_vol = 625 bps`!
+        let _ = ring.record_observation(nav_1125, nav_1125, 0, 1_040, 200).unwrap();
+        let cal = calibrate_auction_start_from_twap(DEFAULT_AUCTION_START_PRICE_TOROSOL, &ring, 1_040);
+        // ceil(10_000_000 * 1.0625) = 10_625_000; ceil(10_625_000 * 10_625 / 10_000) = 11_289_063
+        assert_eq!(cal, 11_289_063);
     }
 
     #[test]

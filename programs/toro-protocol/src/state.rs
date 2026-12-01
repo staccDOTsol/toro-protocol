@@ -188,11 +188,27 @@ pub struct LaunchedLst {
     pub has_managed_pair: u8,
     /// Optional flag for `TokenBadge` / Jupiter Ultra / OKX TransferHook mints (#720).
     pub transfer_hook_enabled: u8,
-    pub _pad: [u8; 5],
+    /// Bit 0 (`0x01`): StakePool `manager == LaunchedLst` PDA; Bit 1 (`0x02`): pool fees tracked (#999/#1002).
+    pub pool_fee_flags: u8,
+    /// Realtime StakePool `SolDeposit`/`StakeDeposit` fee (bps, same-slot effective; 2B-aligned @ off 420!).
+    pub sol_deposit_fee_bps: u16,
+    /// Epoch-bounded StakePool `SolWithdrawal`/`StakeWithdrawal` fee (bps, <= 1.5x step-up; @ off 422!).
+    pub sol_withdrawal_fee_bps: u16,
     pub transfer_fee_lever: FeeLever,
     pub slot_ref_config: SlotReferenceFeeConfig,
     pub twap_ring: TwapRingBuffer,
 }
+
+/// Bit flags for `LaunchedLst::pool_fee_flags` (#999).
+pub const POOL_FEE_FLAG_PDA_MANAGER: u8 = 0x01;
+pub const POOL_FEE_FLAG_INITIALIZED: u8 = 0x02;
+
+// Compile-time zero-drift Pod layout guard (matches frozen live mainnet `1,616 B = 8 + 1,608`!).
+const _: () = assert!(core::mem::size_of::<LaunchedLst>() == 1_608);
+const _: () = assert!(core::mem::offset_of!(LaunchedLst, pool_fee_flags) == 419);
+const _: () = assert!(core::mem::offset_of!(LaunchedLst, sol_deposit_fee_bps) == 420);
+const _: () = assert!(core::mem::offset_of!(LaunchedLst, sol_withdrawal_fee_bps) == 422);
+const _: () = assert!(core::mem::offset_of!(LaunchedLst, transfer_fee_lever) == 424);
 
 /// Per-actor PR #1508 `SlotReferenceFee` tracking PDA (`[ACTOR_REF_SEED, scope, actor]`).
 #[account]

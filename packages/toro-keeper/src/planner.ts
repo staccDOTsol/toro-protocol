@@ -1244,6 +1244,7 @@ export const ORCA_MIN_SQRT_PRICE_X64 = 4_295_048_016n
 export const ORCA_MAX_SQRT_PRICE_X64 = 79_226_673_515_401_279_992_447_579_055n
 export const FEE_LEVER_MODE_CREATOR_SET = 0
 export const DEFAULT_FEE_LEVER_MIN_INTERVAL_SECS = 60n
+export const DEFAULT_FEE_LEVER_MAINTENANCE_MIN_INTERVAL_SECS = 1_800n // 30m anti-jitter cadence for zero-bounty maintenance fee-lever cranks
 export const DEFAULT_MAX_AUCTION_TOROSOL_SPEND = 500_000_000n
 
 /**
@@ -1417,8 +1418,10 @@ export interface PlannerOptions {
   keeperTorosolBalance?: bigint
   /** Max toroSOL raw atoms willing to spend on a single disc 15 Dutch auction (default 0.5 toroSOL) */
   maxAuctionTorosolSpend?: bigint
-  /** Minimum interval in seconds between fee-lever cranks (default 60s) */
+  /** Minimum interval in seconds between profitable fee-lever cranks (default 60s) */
   feeLeverMinIntervalSecs?: bigint
+  /** Minimum interval in seconds between zero-bounty maintenance fee-lever cranks (default 1800s = 30m to eliminate 2m tx-fee jitter) */
+  feeLeverMaintenanceMinIntervalSecs?: bigint
   /** Prefer `recenter_to_floor` (disc 23) over `rebalance_range` (disc 22) when a ManagedPair is OOR */
   preferRecenterToFloor?: boolean
 }
@@ -1502,6 +1505,8 @@ export function planProfitableCranks(
   const allowWlMaintenance = options.allowWlMaintenanceCranks ?? false
   const enableV21 = options.enableV21Extensions ?? true
   const feeLeverMinInterval = options.feeLeverMinIntervalSecs ?? DEFAULT_FEE_LEVER_MIN_INTERVAL_SECS
+  const feeLeverMaintMinInterval =
+    options.feeLeverMaintenanceMinIntervalSecs ?? DEFAULT_FEE_LEVER_MAINTENANCE_MIN_INTERVAL_SECS
   const maxAuctionSpend = options.maxAuctionTorosolSpend ?? DEFAULT_MAX_AUCTION_TOROSOL_SPEND
   const keeperTorosolBal =
     options.keeperTorosolBalance ?? state.keeperTokenBalances?.get(TOROSOL_MINT.toBase58()) ?? 0n
@@ -1519,8 +1524,13 @@ export function planProfitableCranks(
   const valLamports = (atoms: bigint, mint: PublicKey): bigint => valueAtomsInLamports(atoms, mint, state, options)
   const safetyFor = (mint: PublicKey) => checkUnderlyingSafety(mint, state, { extraWhitelist: options.extraWhitelist })
 
-  const twapSpacingElapsed = (lastTs: bigint | undefined, minObsSpacingSecs: number | undefined): boolean => {
-    const spacing = BigInt(Math.max(Number(feeLeverMinInterval), minObsSpacingSecs ?? 0))
+  const twapSpacingElapsed = (
+    lastTs: bigint | undefined,
+    minObsSpacingSecs: number | undefined,
+    isMaintenanceCrank = false,
+  ): boolean => {
+    const floorInterval = isMaintenanceCrank ? Number(feeLeverMaintMinInterval) : Number(feeLeverMinInterval)
+    const spacing = BigInt(Math.max(floorInterval, minObsSpacingSecs ?? 0))
     if (lastTs === undefined || lastTs === 0n) return true
     return state.unixTimestamp >= lastTs + spacing
   }
@@ -1641,12 +1651,13 @@ export function planProfitableCranks(
     }
 
     // A3. P1-3 disc 5 crank_lst_fee_lever (AutoTwap/Hybrid TWAP observation + adaptive T22 transfer fee)
+    // Enforces 30m maintenance cadence (`isMaintenanceCrank=true`) to stop 2m tx-fee jitter on quiet pools.
     const lstLeverMode = lst.transferFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET
     if (
       allowWlMaintenance &&
       safety.whitelisted &&
       lstLeverMode !== FEE_LEVER_MODE_CREATOR_SET &&
-      twapSpacingElapsed(lst.twapLastCrankTs, lst.twapMinObsSpacingSecs)
+      twapSpacingElapsed(lst.twapLastCrankTs, lst.twapMinObsSpacingSecs, true)
     ) {
       actions.push({
         kind: 'crank_lst_fee_lever',
@@ -1838,13 +1849,17 @@ export function planProfitableCranks(
       (vault.transferFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET ||
       (vault.unwrapFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET ||
       (vault.referralFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET
-    if (anyWrapLeverAuto && twapSpacingElapsed(vault.twapLastCrankTs, vault.twapMinObsSpacingSecs)) {
+    if (anyWrapLeverAuto && twapSpacingElapsed(vault.twapLastCrankTs, vault.twapMinObsSpacingSecs, false)) {
       const bountyAtoms =
         feeVaultBal > 0n && vault.crankTipBps > 0
           ? (feeVaultBal * BigInt(Math.min(vault.crankTipBps, MAX_CRANK_TIP_BPS))) / 10_000n
           : 0n
       const prof = evaluateProfitability(valLamports(bountyAtoms, vault.wrappedMint), txFee, minProfit)
-      if (prof.profitable || (allowWlMaintenance && safety.whitelisted)) {
+      const maintDue =
+        allowWlMaintenance &&
+        safety.whitelisted &&
+        twapSpacingElapsed(vault.twapLastCrankTs, vault.twapMinObsSpacingSecs, true)
+      if (prof.profitable || maintDue) {
         actions.push({
           kind: 'crank_wrap_fee_levers',
           targetAccount: vault.address,
@@ -2374,7 +2389,7 @@ export function planProfitableCranks(
     const protoAuto =
       (state.protocolConfig.protocolFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET ||
       (state.protocolConfig.routerFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET
-    if (protoAuto && twapSpacingElapsed(state.protocolConfig.twapLastCrankTs, state.protocolConfig.twapMinObsSpacingSecs)) {
+    if (protoAuto && twapSpacingElapsed(state.protocolConfig.twapLastCrankTs, state.protocolConfig.twapMinObsSpacingSecs, true)) {
       actions.push({
         kind: 'crank_protocol_fee_lever',
         targetAccount: state.protocolConfig.address,
@@ -2405,11 +2420,14 @@ export function planProfitableCranks(
     // D2. P1-3 disc 43 crank_router_fee_lever (v2.1 1-byte `[43]` with v2.0 41-byte fallback)
     const routerLeverAuto =
       (state.routerConfig.feeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET
-    if (routerLeverAuto && twapSpacingElapsed(state.routerConfig.twapLastCrankTs, state.routerConfig.twapMinObsSpacingSecs)) {
+    if (routerLeverAuto && twapSpacingElapsed(state.routerConfig.twapLastCrankTs, state.routerConfig.twapMinObsSpacingSecs, false)) {
       const bountyLamports =
         routerDistributable >= MIN_SINK_BURN_LAMPORTS ? (routerDistributable * routerTipBps) / 10_000n : 0n
       const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
-      if (prof.profitable || allowWlMaintenance) {
+      const routerMaintDue =
+        allowWlMaintenance &&
+        twapSpacingElapsed(state.routerConfig.twapLastCrankTs, state.routerConfig.twapMinObsSpacingSecs, true)
+      if (prof.profitable || routerMaintDue) {
         const primaryIx = buildCrankRouterFeeLeverIx({
           caller: options.keeper,
           referenceWhirlpool: state.routerConfig.referenceWhirlpool,

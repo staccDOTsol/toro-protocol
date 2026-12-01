@@ -26,13 +26,11 @@ use pinocchio::{
 };
 use toro_common::{
     derive_stake_pool_withdraw_authority, encode_deposit_sol, encode_deposit_sol_with_slippage,
-    encode_withdraw_sol, encode_withdraw_sol_with_slippage, is_pinned_stake_pool_program,
-    is_supported_token_program, ParsedMint, ParsedPosition, ParsedStakePool, ParsedTokenAccount,
-    ParsedWhirlpool, IX_CLOSE_POSITION_WITH_TOKEN_EXTENSIONS, IX_COLLECT_FEES_V2,
-    IX_DECREASE_LIQUIDITY_V2, IX_INCREASE_LIQUIDITY_V2, IX_INITIALIZE_POOL_V2,
-    IX_OPEN_POSITION_WITH_TOKEN_EXTENSIONS, IX_REPOSITION_LIQUIDITY_V2, IX_SET_FEE_RATE,
-    IX_SET_MANAGER, IX_SWAP_V2, IX_UPDATE_FEES_AND_REWARDS, IX_UPDATE_STAKE_POOL_BALANCE,
-    ORCA_WHIRLPOOL_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+    encode_set_fee_fraction, encode_set_referral_fee, encode_withdraw_sol,
+    encode_withdraw_sol_with_slippage, is_pinned_stake_pool_program, is_supported_token_program,
+    ParsedMint, ParsedStakePool, ParsedTokenAccount, ParsedWhirlpool, IX_SET_MANAGER, IX_SWAP_V2,
+    IX_UPDATE_STAKE_POOL_BALANCE, ORCA_WHIRLPOOL_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID,
 };
 
 use crate::state::{ToroError, EVENT_AUTHORITY_SEED};
@@ -147,14 +145,17 @@ fn invoke_dynamic(
 // =============================================================================
 
 #[inline(never)]
-fn emit_raw_opt_cpi(
+fn emit_raw(
+    log: bool,
     event_authority: Option<(&AccountView, u8)>,
     full_cpi_data: &[u8],
 ) -> Result<()> {
     if full_cpi_data.len() < 8 {
         return Err(ToroError::MathOverflow.into());
     }
-    anchor_lang::event::sol_log_data(&[&full_cpi_data[8..]]);
+    if log {
+        anchor_lang::event::sol_log_data(&[&full_cpi_data[8..]]);
+    }
     if let Some((ev_auth, ev_bump)) = event_authority {
         let bump = [ev_bump];
         let seeds: &[&[u8]] = &[EVENT_AUTHORITY_SEED, &bump];
@@ -182,7 +183,7 @@ pub fn emit_log_and_opt_cpi<E: anchor_lang::Event>(
     buf.try_extend_from_slice(anchor_lang::event::EVENT_IX_TAG_LE)
         .map_err(|_| ToroError::MathOverflow)?;
     anchor_lang::Event::try_write_data(event, &mut buf)?;
-    emit_raw_opt_cpi(event_authority, buf.as_slice())
+    emit_raw(true, event_authority, buf.as_slice())
 }
 
 /// Emits any Anchor `Event` via BOTH `Program data:` (`emit!`) AND truncation-proof self-CPI
@@ -208,16 +209,7 @@ pub fn try_emit_self_cpi_event<E: anchor_lang::Event>(
     buf.try_extend_from_slice(anchor_lang::event::EVENT_IX_TAG_LE)
         .map_err(|_| ToroError::MathOverflow)?;
     anchor_lang::Event::try_write_data(event, &mut buf)?;
-    let bump = [event_authority_bump];
-    let seeds: &[&[u8]] = &[EVENT_AUTHORITY_SEED, &bump];
-    invoke_slice(
-        &crate::ID,
-        &[event_authority],
-        &[false],
-        &[true],
-        buf.as_slice(),
-        seeds,
-    )
+    emit_raw(false, Some((event_authority, event_authority_bump)), buf.as_slice())
 }
 
 // =============================================================================
@@ -332,29 +324,6 @@ pub fn system_transfer(
     )
 }
 
-pub fn system_create_account(
-    payer: &AccountView,
-    new_account: &AccountView,
-    lamports: u64,
-    space: u64,
-    owner: &Address,
-    new_account_seeds: &[&[u8]],
-) -> Result<()> {
-    let mut data = [0u8; 52];
-    data[0..4].copy_from_slice(&0u32.to_le_bytes()); // SystemInstruction::CreateAccount
-    data[4..12].copy_from_slice(&lamports.to_le_bytes());
-    data[12..20].copy_from_slice(&space.to_le_bytes());
-    data[20..52].copy_from_slice(owner.as_ref());
-    invoke_fixed(
-        &SYSTEM_PROGRAM_ID,
-        [payer, new_account],
-        [true, true],
-        [true, true],
-        &data,
-        new_account_seeds,
-    )
-}
-
 // =============================================================================
 // SPL Token & Token-2022 Raw CPIs
 // =============================================================================
@@ -406,59 +375,6 @@ pub fn token_burn(
     invoke_fixed(
         token_program,
         [account, mint, authority],
-        [true, true, false],
-        [false, false, true],
-        &data,
-        pda_seeds,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn token_burn_checked(
-    token_program: &Address,
-    account: &AccountView,
-    mint: &AccountView,
-    authority: &AccountView,
-    amount: u64,
-    decimals: u8,
-    pda_seeds: &[&[u8]],
-) -> Result<()> {
-    require!(
-        is_supported_token_program(token_program),
-        ToroError::InvalidTokenProgram
-    );
-    let mut data = [0u8; 10];
-    data[0] = 15; // BurnChecked
-    data[1..9].copy_from_slice(&amount.to_le_bytes());
-    data[9] = decimals;
-    invoke_fixed(
-        token_program,
-        [account, mint, authority],
-        [true, true, false],
-        [false, false, true],
-        &data,
-        pda_seeds,
-    )
-}
-
-pub fn token_mint_to(
-    token_program: &Address,
-    mint: &AccountView,
-    destination: &AccountView,
-    authority: &AccountView,
-    amount: u64,
-    pda_seeds: &[&[u8]],
-) -> Result<()> {
-    require!(
-        is_supported_token_program(token_program),
-        ToroError::InvalidTokenProgram
-    );
-    let mut data = [0u8; 9];
-    data[0] = 7; // MintTo
-    data[1..9].copy_from_slice(&amount.to_le_bytes());
-    invoke_fixed(
-        token_program,
-        [mint, destination, authority],
         [true, true, false],
         [false, false, true],
         &data,
@@ -636,40 +552,6 @@ pub fn withdraw_withheld_tokens_from_mint(
         [true, true, false],
         [false, false, true],
         &[26, 2],
-        pda_seeds,
-    )
-}
-
-/// Token-2022 TransferFeeExtension (26) sub-ix 3 = `WithdrawWithheldTokensFromAccounts`.
-pub fn withdraw_withheld_tokens_from_accounts(
-    mint: &AccountView,
-    destination: &AccountView,
-    authority: &AccountView,
-    sources: &[AccountView],
-    pda_seeds: &[&[u8]],
-) -> Result<()> {
-    if sources.is_empty() || sources.len() > 255 {
-        return Ok(());
-    }
-    let mut accounts: Vec<&AccountView> = Vec::with_capacity(3 + sources.len());
-    let mut writable: Vec<bool> = Vec::with_capacity(3 + sources.len());
-    accounts.push(mint);
-    writable.push(false);
-    accounts.push(destination);
-    writable.push(true);
-    accounts.push(authority);
-    writable.push(false);
-    for src in sources {
-        accounts.push(src);
-        writable.push(true);
-    }
-    let data = [26u8, 3, sources.len() as u8];
-    invoke_dynamic(
-        &TOKEN_2022_PROGRAM_ID,
-        &accounts,
-        &writable,
-        &[2],
-        &data,
         pda_seeds,
     )
 }
@@ -929,36 +811,66 @@ pub fn update_stake_pool_balance(
     )
 }
 
-/// `StakePoolInstruction::SetFee` (tag 12).
-pub fn set_stake_pool_fee(
+/// `StakePoolInstruction::SetFee` (tag 12 — fractional `Fee { denominator: 10_000, numerator: fee_bps }`).
+/// Upstream `FeeType` tags: `3 = StakeWithdrawal`, `4 = SolDeposit` (realtime!), `5 = StakeDeposit`
+/// (realtime!), `6 = SolWithdrawal` (next-epoch <= 1.5x!).
+pub fn set_stake_pool_fee_bps(
     stake_pool_program: &Address,
     stake_pool: &AccountView,
     manager: &AccountView,
-    encoded_data: &[u8],
+    fee_type_tag: u8,
+    fee_bps: u16,
     manager_seeds: &[&[u8]],
 ) -> Result<()> {
     require!(
         is_pinned_stake_pool_program(stake_pool_program),
         ToroError::InvalidStakePoolProgram
     );
+    let data = encode_set_fee_fraction(fee_type_tag, u64::from(fee_bps), 10_000);
     invoke_fixed(
         stake_pool_program,
         [stake_pool, manager],
         [true, false],
         [false, true],
-        encoded_data,
+        &data,
         manager_seeds,
     )
 }
 
-/// `StakePoolInstruction::SetManager` (tag 11).
-pub fn set_stake_pool_manager(
+/// `StakePoolInstruction::SetFee` (tag 12 — referral percentage `0..=100` for `0 = SolReferral`
+/// or `1 = StakeReferral`, same-slot realtime!).
+pub fn set_stake_pool_referral_fee(
     stake_pool_program: &Address,
     stake_pool: &AccountView,
     manager: &AccountView,
+    fee_type_tag: u8,
+    referral_pct: u8,
+    manager_seeds: &[&[u8]],
+) -> Result<()> {
+    require!(
+        is_pinned_stake_pool_program(stake_pool_program),
+        ToroError::InvalidStakePoolProgram
+    );
+    let data = encode_set_referral_fee(fee_type_tag, referral_pct);
+    invoke_fixed(
+        stake_pool_program,
+        [stake_pool, manager],
+        [true, false],
+        [false, true],
+        &data,
+        manager_seeds,
+    )
+}
+
+/// `StakePoolInstruction::SetManager` (tag 11): transfers StakePool `manager` + `manager_fee_account`
+/// requiring BOTH `current_manager (signer)` AND `new_manager (LaunchedLst PDA signer)` (#1003).
+pub fn set_stake_pool_manager(
+    stake_pool_program: &Address,
+    stake_pool: &AccountView,
+    current_manager: &AccountView,
     new_manager: &AccountView,
     new_manager_fee_ata: &AccountView,
-    pda_seeds: &[&[u8]],
+    new_manager_seeds: &[&[u8]],
 ) -> Result<()> {
     require!(
         is_pinned_stake_pool_program(stake_pool_program),
@@ -966,11 +878,11 @@ pub fn set_stake_pool_manager(
     );
     invoke_fixed(
         stake_pool_program,
-        [stake_pool, manager, new_manager, new_manager_fee_ata],
+        [stake_pool, current_manager, new_manager, new_manager_fee_ata],
         [true, false, false, false],
         [false, true, true, false],
         &[IX_SET_MANAGER],
-        pda_seeds,
+        new_manager_seeds,
     )
 }
 
@@ -985,240 +897,6 @@ pub fn orca_parse_whirlpool(account: &AccountView) -> Result<ParsedWhirlpool> {
     );
     let data = account.try_borrow()?;
     ParsedWhirlpool::parse(&data).map_err(|_| ToroError::InvalidPool.into())
-}
-
-pub fn orca_parse_position(account: &AccountView) -> Result<ParsedPosition> {
-    require!(
-        account.owned_by(&ORCA_WHIRLPOOL_PROGRAM_ID),
-        ToroError::InvalidPosition
-    );
-    let data = account.try_borrow()?;
-    ParsedPosition::parse(&data).map_err(|_| ToroError::InvalidPosition.into())
-}
-
-/// `[config, mint_a, mint_b, badge_a, badge_b, funder(s,w), whirlpool(w),
-///   vault_a(s,w), vault_b(s,w), fee_tier, tp_a, tp_b, system, rent]`
-pub fn orca_initialize_pool_v2(
-    accounts: [&AccountView; 14],
-    tick_spacing: u16,
-    initial_sqrt_price: u128,
-    pda_seeds: &[&[u8]],
-) -> Result<()> {
-    let mut data = [0u8; 8 + 2 + 16];
-    data[0..8].copy_from_slice(&IX_INITIALIZE_POOL_V2);
-    data[8..10].copy_from_slice(&tick_spacing.to_le_bytes());
-    data[10..26].copy_from_slice(&initial_sqrt_price.to_le_bytes());
-    invoke_fixed(
-        &ORCA_WHIRLPOOL_PROGRAM_ID,
-        accounts,
-        [
-            false, false, false, false, false, true, true, true, true, false, false, false, false,
-            false,
-        ],
-        [
-            false, false, false, false, false, true, false, true, true, false, false, false, false,
-            false,
-        ],
-        &data,
-        pda_seeds,
-    )
-}
-
-/// `[funder(s,w), owner, position(w), pos_mint(s,w), pos_ata(w), whirlpool, tp_22, system, ata_prog, meta_update_auth]`
-pub fn orca_open_position_with_token_extensions(
-    accounts: [&AccountView; 10],
-    tick_lower_index: i32,
-    tick_upper_index: i32,
-    with_token_metadata: bool,
-    pda_seeds: &[&[u8]],
-) -> Result<()> {
-    let mut data = [0u8; 8 + 4 + 4 + 1];
-    data[0..8].copy_from_slice(&IX_OPEN_POSITION_WITH_TOKEN_EXTENSIONS);
-    data[8..12].copy_from_slice(&tick_lower_index.to_le_bytes());
-    data[12..16].copy_from_slice(&tick_upper_index.to_le_bytes());
-    data[16] = with_token_metadata as u8;
-    invoke_fixed(
-        &ORCA_WHIRLPOOL_PROGRAM_ID,
-        accounts,
-        [
-            true, false, true, true, true, false, false, false, false, false,
-        ],
-        [
-            true, false, false, true, false, false, false, false, false, false,
-        ],
-        &data,
-        pda_seeds,
-    )
-}
-
-/// `[position_authority(s), receiver(w), position(w), pos_mint(w), pos_ata(w), tp_22]`
-pub fn orca_close_position_with_token_extensions(
-    accounts: [&AccountView; 6],
-    pda_seeds: &[&[u8]],
-) -> Result<()> {
-    invoke_fixed(
-        &ORCA_WHIRLPOOL_PROGRAM_ID,
-        accounts,
-        [false, true, true, true, true, false],
-        [true, false, false, false, false, false],
-        &IX_CLOSE_POSITION_WITH_TOKEN_EXTENSIONS,
-        pda_seeds,
-    )
-}
-
-/// `[whirlpool(w), tp_a, tp_b, memo, authority(s), position(w), pos_ata, mint_a, mint_b,
-///   owner_a(w), owner_b(w), vault_a(w), vault_b(w), tick_arr_lower(w), tick_arr_upper(w)]`
-pub fn orca_increase_liquidity_v2(
-    accounts: [&AccountView; 15],
-    liquidity_amount: u128,
-    token_max_a: u64,
-    token_max_b: u64,
-    pda_seeds: &[&[u8]],
-) -> Result<()> {
-    let mut data = [0u8; 8 + 16 + 8 + 8 + 1];
-    data[0..8].copy_from_slice(&IX_INCREASE_LIQUIDITY_V2);
-    data[8..24].copy_from_slice(&liquidity_amount.to_le_bytes());
-    data[24..32].copy_from_slice(&token_max_a.to_le_bytes());
-    data[32..40].copy_from_slice(&token_max_b.to_le_bytes());
-    data[40] = 0; // remaining_accounts_info = None
-    invoke_fixed(
-        &ORCA_WHIRLPOOL_PROGRAM_ID,
-        accounts,
-        [
-            true, false, false, false, false, true, false, false, false, true, true, true, true,
-            true, true,
-        ],
-        [
-            false, false, false, false, true, false, false, false, false, false, false, false,
-            false, false, false,
-        ],
-        &data,
-        pda_seeds,
-    )
-}
-
-/// `[whirlpool(w), tp_a, tp_b, memo, authority(s), position(w), pos_ata, mint_a, mint_b,
-///   owner_a(w), owner_b(w), vault_a(w), vault_b(w), tick_arr_lower(w), tick_arr_upper(w)]`
-pub fn orca_decrease_liquidity_v2(
-    accounts: [&AccountView; 15],
-    liquidity_amount: u128,
-    token_min_a: u64,
-    token_min_b: u64,
-    pda_seeds: &[&[u8]],
-) -> Result<()> {
-    let mut data = [0u8; 8 + 16 + 8 + 8 + 1];
-    data[0..8].copy_from_slice(&IX_DECREASE_LIQUIDITY_V2);
-    data[8..24].copy_from_slice(&liquidity_amount.to_le_bytes());
-    data[24..32].copy_from_slice(&token_min_a.to_le_bytes());
-    data[32..40].copy_from_slice(&token_min_b.to_le_bytes());
-    data[40] = 0;
-    invoke_fixed(
-        &ORCA_WHIRLPOOL_PROGRAM_ID,
-        accounts,
-        [
-            true, false, false, false, false, true, false, false, false, true, true, true, true,
-            true, true,
-        ],
-        [
-            false, false, false, false, true, false, false, false, false, false, false, false,
-            false, false, false,
-        ],
-        &data,
-        pda_seeds,
-    )
-}
-
-/// `[whirlpool(w), tp_a, tp_b, memo, authority(s), funder(s,w), position(w), pos_ata, mint_a, mint_b,
-///   owner_a(w), owner_b(w), vault_a(w), vault_b(w), old_lo(w), old_hi(w), new_lo(w), new_hi(w), system]`
-#[allow(clippy::too_many_arguments)]
-pub fn orca_reposition_liquidity_v2(
-    accounts: [&AccountView; 19],
-    new_tick_lower_index: i32,
-    new_tick_upper_index: i32,
-    new_liquidity_amount: u128,
-    existing_min_a: u64,
-    existing_min_b: u64,
-    new_max_a: u64,
-    new_max_b: u64,
-    pda_seeds: &[&[u8]],
-) -> Result<()> {
-    let mut data = [0u8; 8 + 4 + 4 + 1 + 16 + 8 + 8 + 8 + 8 + 1];
-    data[0..8].copy_from_slice(&IX_REPOSITION_LIQUIDITY_V2);
-    data[8..12].copy_from_slice(&new_tick_lower_index.to_le_bytes());
-    data[12..16].copy_from_slice(&new_tick_upper_index.to_le_bytes());
-    data[16] = 0; // RepositionLiquidityMethod::ByLiquidity
-    data[17..33].copy_from_slice(&new_liquidity_amount.to_le_bytes());
-    data[33..41].copy_from_slice(&existing_min_a.to_le_bytes());
-    data[41..49].copy_from_slice(&existing_min_b.to_le_bytes());
-    data[49..57].copy_from_slice(&new_max_a.to_le_bytes());
-    data[57..65].copy_from_slice(&new_max_b.to_le_bytes());
-    data[65] = 0;
-    invoke_fixed(
-        &ORCA_WHIRLPOOL_PROGRAM_ID,
-        accounts,
-        [
-            true, false, false, false, false, true, true, false, false, false, true, true, true,
-            true, true, true, true, true, false,
-        ],
-        [
-            false, false, false, false, true, true, false, false, false, false, false, false,
-            false, false, false, false, false, false, false,
-        ],
-        &data,
-        pda_seeds,
-    )
-}
-
-/// `[whirlpool(w), position(w), tick_arr_lower, tick_arr_upper]`
-pub fn orca_update_fees_and_rewards(accounts: [&AccountView; 4]) -> Result<()> {
-    invoke_fixed(
-        &ORCA_WHIRLPOOL_PROGRAM_ID,
-        accounts,
-        [true, true, false, false],
-        [false, false, false, false],
-        &IX_UPDATE_FEES_AND_REWARDS,
-        &[],
-    )
-}
-
-/// `[whirlpool, authority(s), position(w), pos_ata, mint_a, mint_b, owner_a(w), vault_a(w),
-///   owner_b(w), vault_b(w), tp_a, tp_b, memo]`
-pub fn orca_collect_fees_v2(accounts: [&AccountView; 13], pda_seeds: &[&[u8]]) -> Result<()> {
-    let mut data = [0u8; 9];
-    data[0..8].copy_from_slice(&IX_COLLECT_FEES_V2);
-    data[8] = 0;
-    invoke_fixed(
-        &ORCA_WHIRLPOOL_PROGRAM_ID,
-        accounts,
-        [
-            false, false, true, false, false, false, true, true, true, true, false, false, false,
-        ],
-        [
-            false, true, false, false, false, false, false, false, false, false, false, false,
-            false,
-        ],
-        &data,
-        pda_seeds,
-    )
-}
-
-/// `[config, whirlpool(w), fee_authority(s)]`
-pub fn orca_set_fee_rate(
-    accounts: [&AccountView; 3],
-    fee_rate: u16,
-    pda_seeds: &[&[u8]],
-) -> Result<()> {
-    let mut data = [0u8; 10];
-    data[0..8].copy_from_slice(&IX_SET_FEE_RATE);
-    data[8..10].copy_from_slice(&fee_rate.to_le_bytes());
-    invoke_fixed(
-        &ORCA_WHIRLPOOL_PROGRAM_ID,
-        accounts,
-        [false, true, false],
-        [false, false, true],
-        &data,
-        pda_seeds,
-    )
 }
 
 /// `[tp_a, tp_b, memo, token_authority(s), whirlpool(w), mint_a, mint_b,
