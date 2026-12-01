@@ -1,6 +1,19 @@
 import bs58 from 'bs58'
 import { Connection, PublicKey } from '@solana/web3.js'
 import {
+  AccountState,
+  getAssociatedTokenAddressSync,
+  getDefaultAccountState,
+  getNonTransferable,
+  getPermanentDelegate,
+  getTransferFeeAmount,
+  getTransferFeeConfig,
+  getTransferHook,
+  unpackAccount,
+  unpackMint,
+} from '@solana/spl-token'
+import type { MintSafetySnapshot } from './safety.js'
+import {
   ACCOUNT_DISCRIM,
   DEFAULT_MAX_ORACLE_AGE_SECS,
   MAX_PYTH_CONF_BPS,
@@ -9,6 +22,7 @@ import {
   ORCA_WHIRLPOOL_PROGRAM_ID,
   PYTH_PRICE_UPDATE_V2_DISC,
   PYTH_RECEIVER_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
   TOROSOL_MINT,
   TORO_PROTOCOL_PROGRAM_ID,
 } from './constants.js'
@@ -26,7 +40,9 @@ export const MANAGED_PAIR_SIZE = 1_984
 export const PYTH_PRICE_UPDATE_V2_MIN_SIZE = 101
 export const ORCA_WHIRLPOOL_MIN_SIZE = 245
 export const ORCA_WHIRLPOOLS_CONFIG_MIN_SIZE = 106
+export const ORCA_POSITION_MIN_SIZE = 144
 export const TOKEN_ACCOUNT_MIN_SIZE = 72
+export const STAKE_POOL_MIN_SIZE = 274
 
 // =============================================================================
 // Decoded Zero-Copy Account Types
@@ -252,6 +268,42 @@ export interface DecodedTokenBalance {
   amount: bigint
 }
 
+export interface DecodedOrcaPosition {
+  address: PublicKey
+  whirlpool: PublicKey
+  positionMint: PublicKey
+  liquidity: bigint
+  tickLowerIndex: number
+  tickUpperIndex: number
+  feeOwedA: bigint
+  feeOwedB: bigint
+}
+
+export interface WithheldSourceAccount {
+  address: PublicKey
+  owner: PublicKey
+  withheldAmount: bigint
+}
+
+export interface MintWithheldSummary {
+  mint: PublicKey
+  decimals: number
+  supply: bigint
+  transferFeeBps: number
+  mintWithheld: bigint
+  /** All Token-2022 holder accounts & Orca Whirlpool vaults with withheldAmount > 0, sorted DESC. */
+  sourceAccounts: WithheldSourceAccount[]
+  totalHarvestable: bigint
+  safetySnapshot?: MintSafetySnapshot
+}
+
+export interface DecodedStakePoolState {
+  address: PublicKey
+  owner: PublicKey
+  totalLamports: bigint
+  poolTokenSupply: bigint
+}
+
 export interface DiscoveredProtocolState {
   programId: PublicKey
   slot: number
@@ -264,6 +316,11 @@ export interface DiscoveredProtocolState {
   whirlpools: Map<string, DecodedOrcaWhirlpool>
   whirlpoolsConfigs: Map<string, DecodedOrcaWhirlpoolsConfig>
   tokenBalances: Map<string, DecodedTokenBalance>
+  positions?: Map<string, DecodedOrcaPosition>
+  withheldByMint?: Map<string, MintWithheldSummary>
+  stakePoolOwners?: Map<string, PublicKey>
+  stakePoolStates?: Map<string, DecodedStakePoolState>
+  mintSafety?: Map<string, MintSafetySnapshot>
 }
 
 // =============================================================================
@@ -594,6 +651,23 @@ export function decodeOrcaWhirlpoolsConfig(address: PublicKey, raw: Uint8Array):
   }
 }
 
+export function decodeOrcaPosition(address: PublicKey, raw: Uint8Array): DecodedOrcaPosition {
+  const buf = toBuffer(raw)
+  if (buf.length < ORCA_POSITION_MIN_SIZE) {
+    throw new Error(`Invalid Orca Position account ${address.toBase58()} (len=${buf.length})`)
+  }
+  return {
+    address,
+    whirlpool: readPubkey(buf, 8),
+    positionMint: readPubkey(buf, 40),
+    liquidity: readU128LE(buf, 72),
+    tickLowerIndex: buf.readInt32LE(88),
+    tickUpperIndex: buf.readInt32LE(92),
+    feeOwedA: buf.readBigUInt64LE(112),
+    feeOwedB: buf.readBigUInt64LE(136),
+  }
+}
+
 export function decodeTokenAccountBalance(address: PublicKey, raw: Uint8Array): DecodedTokenBalance {
   const buf = toBuffer(raw)
   if (buf.length < TOKEN_ACCOUNT_MIN_SIZE) {
@@ -673,6 +747,103 @@ async function batchGetMultipleAccounts(
   return result
 }
 
+export function decodeStakePoolState(
+  address: PublicKey,
+  owner: PublicKey,
+  raw: Uint8Array,
+): DecodedStakePoolState {
+  const buf = toBuffer(raw)
+  if (buf.length < STAKE_POOL_MIN_SIZE) {
+    throw new Error(`Invalid StakePool account ${address.toBase58()} (len=${buf.length})`)
+  }
+  return {
+    address,
+    owner,
+    totalLamports: buf.readBigUInt64LE(258),
+    poolTokenSupply: buf.readBigUInt64LE(266),
+  }
+}
+
+export async function scanMintWithheldAccounts(
+  connection: Connection,
+  mint: PublicKey,
+  currentEpoch?: number,
+): Promise<MintWithheldSummary | null> {
+  const [mintInfo, rawAccounts] = await Promise.all([
+    connection.getAccountInfo(mint, 'confirmed'),
+    connection.getProgramAccounts(TOKEN_2022_PROGRAM_ID, {
+      commitment: 'confirmed',
+      filters: [{ memcmp: { offset: 0, bytes: mint.toBase58() } }],
+    }),
+  ])
+  if (!mintInfo || !mintInfo.owner.equals(TOKEN_2022_PROGRAM_ID)) return null
+
+  const unpackedMint = unpackMint(mint, mintInfo, TOKEN_2022_PROGRAM_ID)
+  const feeCfg = getTransferFeeConfig(unpackedMint)
+  const mintWithheld = feeCfg?.withheldAmount ?? 0n
+  const transferFeeBps = feeCfg?.newerTransferFee.transferFeeBasisPoints ?? 0
+  const activeFeeBps = feeCfg
+    ? currentEpoch !== undefined
+      ? BigInt(currentEpoch) >= feeCfg.newerTransferFee.epoch
+        ? feeCfg.newerTransferFee.transferFeeBasisPoints
+        : feeCfg.olderTransferFee.transferFeeBasisPoints
+      : Math.max(feeCfg.olderTransferFee.transferFeeBasisPoints, feeCfg.newerTransferFee.transferFeeBasisPoints)
+    : 0
+
+  const permanentDelegate = getPermanentDelegate(unpackedMint)
+  const nonTransferable = getNonTransferable(unpackedMint)
+  const defaultState = getDefaultAccountState(unpackedMint)
+  const transferHook = getTransferHook(unpackedMint)
+  const hookProgram =
+    transferHook && !transferHook.programId.equals(PublicKey.default) ? transferHook.programId : null
+
+  const safetySnapshot: MintSafetySnapshot = {
+    mint,
+    mintAuthority: unpackedMint.mintAuthority,
+    freezeAuthority: unpackedMint.freezeAuthority,
+    hasPermanentDelegate: Boolean(permanentDelegate && !permanentDelegate.delegate.equals(PublicKey.default)),
+    hasNonTransferable: Boolean(nonTransferable),
+    hasFrozenDefaultState: defaultState?.state === AccountState.Frozen,
+    activeFeeBps,
+    transferHookProgramId: hookProgram,
+  }
+
+  const sourceAccounts: WithheldSourceAccount[] = []
+  let accWithheldTotal = 0n
+  for (const row of rawAccounts) {
+    try {
+      const unpacked = unpackAccount(row.pubkey, row.account, TOKEN_2022_PROGRAM_ID)
+      const feeAmt = getTransferFeeAmount(unpacked)
+      if (feeAmt && feeAmt.withheldAmount > 0n) {
+        sourceAccounts.push({
+          address: row.pubkey,
+          owner: unpacked.owner,
+          withheldAmount: feeAmt.withheldAmount,
+        })
+        accWithheldTotal += feeAmt.withheldAmount
+      }
+    } catch {
+      // Skip non-standard or closed account gracefully
+    }
+  }
+
+  sourceAccounts.sort((a, b) => {
+    if (a.withheldAmount !== b.withheldAmount) return a.withheldAmount > b.withheldAmount ? -1 : 1
+    return a.address.toBase58().localeCompare(b.address.toBase58())
+  })
+
+  return {
+    mint,
+    decimals: unpackedMint.decimals,
+    supply: unpackedMint.supply,
+    transferFeeBps,
+    mintWithheld,
+    sourceAccounts,
+    totalHarvestable: mintWithheld + accWithheldTotal,
+    safetySnapshot,
+  }
+}
+
 export async function discoverProtocolAccounts(
   connection: Connection,
   programId = TORO_PROTOCOL_PROGRAM_ID,
@@ -725,27 +896,66 @@ export async function discoverProtocolAccounts(
     }
   }
 
-  // Enrich Whirlpools, WhirlpoolsConfigs, and fee/treasury token accounts in one batched RPC sweep
+  // Enrich Whirlpools, Positions, WhirlpoolsConfigs, and fee/treasury token accounts in one batched RPC sweep
   const whirlpoolKeys: PublicKey[] = []
+  const positionKeys: PublicKey[] = []
   const configKeys: PublicKey[] = []
   const tokenKeys: PublicKey[] = []
+  const stakePoolKeys: PublicKey[] = []
+  const unwrappedMintKeys: PublicKey[] = []
+  const t22MintsToScan = new Map<string, PublicKey>()
 
+  for (const lst of launchedLsts) {
+    const lstFeeAta = getAssociatedTokenAddressSync(lst.mint, lst.address, true, TOKEN_2022_PROGRAM_ID)
+    tokenKeys.push(lstFeeAta)
+    stakePoolKeys.push(lst.stakePool)
+    t22MintsToScan.set(lst.mint.toBase58(), lst.mint)
+  }
   for (const vault of wrapVaults) {
     tokenKeys.push(vault.escrow, vault.feeVault, vault.protocolFeeTreasury)
+    unwrappedMintKeys.push(vault.unwrappedMint)
+    t22MintsToScan.set(vault.wrappedMint.toBase58(), vault.wrappedMint)
   }
   for (const pair of managedPairs) {
     whirlpoolKeys.push(pair.whirlpool)
+    positionKeys.push(pair.position)
     configKeys.push(pair.whirlpoolsConfig)
     tokenKeys.push(pair.pairAssetAta, pair.pairTorosolAta)
   }
 
-  const fetched = await batchGetMultipleAccounts(connection, [...whirlpoolKeys, ...configKeys, ...tokenKeys])
+  const [fetched, scannedWithheld] = await Promise.all([
+    batchGetMultipleAccounts(connection, [
+      ...whirlpoolKeys,
+      ...positionKeys,
+      ...configKeys,
+      ...tokenKeys,
+      ...stakePoolKeys,
+      ...unwrappedMintKeys,
+    ]),
+    Promise.all(
+      Array.from(t22MintsToScan.values()).map(async (mint) => {
+        try {
+          return await scanMintWithheldAccounts(connection, mint, epochInfo.epoch)
+        } catch {
+          return null
+        }
+      }),
+    ),
+  ])
 
   const whirlpools = new Map<string, DecodedOrcaWhirlpool>()
   for (const pk of whirlpoolKeys) {
     const entry = fetched.get(pk.toBase58())
     if (entry && entry.owner.equals(ORCA_WHIRLPOOL_PROGRAM_ID) && entry.data.length >= ORCA_WHIRLPOOL_MIN_SIZE) {
       whirlpools.set(pk.toBase58(), decodeOrcaWhirlpool(pk, entry.data))
+    }
+  }
+
+  const positions = new Map<string, DecodedOrcaPosition>()
+  for (const pk of positionKeys) {
+    const entry = fetched.get(pk.toBase58())
+    if (entry && entry.owner.equals(ORCA_WHIRLPOOL_PROGRAM_ID) && entry.data.length >= ORCA_POSITION_MIN_SIZE) {
+      positions.set(pk.toBase58(), decodeOrcaPosition(pk, entry.data))
     }
   }
 
@@ -769,6 +979,71 @@ export async function discoverProtocolAccounts(
     }
   }
 
+  const stakePoolOwners = new Map<string, PublicKey>()
+  const stakePoolStates = new Map<string, DecodedStakePoolState>()
+  for (const pk of stakePoolKeys) {
+    const entry = fetched.get(pk.toBase58())
+    if (entry) {
+      stakePoolOwners.set(pk.toBase58(), entry.owner)
+      if (entry.data.length >= STAKE_POOL_MIN_SIZE) {
+        stakePoolStates.set(pk.toBase58(), decodeStakePoolState(pk, entry.owner, entry.data))
+      }
+    }
+  }
+
+  const withheldByMint = new Map<string, MintWithheldSummary>()
+  const mintSafety = new Map<string, MintSafetySnapshot>()
+  for (const summary of scannedWithheld) {
+    if (summary) {
+      withheldByMint.set(summary.mint.toBase58(), summary)
+      if (summary.safetySnapshot) {
+        mintSafety.set(summary.mint.toBase58(), summary.safetySnapshot)
+      }
+    }
+  }
+  for (const pk of unwrappedMintKeys) {
+    const key = pk.toBase58()
+    if (mintSafety.has(key)) continue
+    const entry = fetched.get(key)
+    if (!entry || !entry.owner.equals(TOKEN_2022_PROGRAM_ID)) continue
+    try {
+      const unpacked = unpackMint(
+        pk,
+        {
+          data: entry.data,
+          executable: false,
+          lamports: 0,
+          owner: entry.owner,
+        },
+        TOKEN_2022_PROGRAM_ID,
+      )
+      const feeCfg = getTransferFeeConfig(unpacked)
+      const activeFeeBps = feeCfg
+        ? BigInt(epochInfo.epoch) >= feeCfg.newerTransferFee.epoch
+          ? feeCfg.newerTransferFee.transferFeeBasisPoints
+          : feeCfg.olderTransferFee.transferFeeBasisPoints
+        : 0
+      const permanentDelegate = getPermanentDelegate(unpacked)
+      const nonTransferable = getNonTransferable(unpacked)
+      const defaultState = getDefaultAccountState(unpacked)
+      const transferHook = getTransferHook(unpacked)
+      const hookProgram =
+        transferHook && !transferHook.programId.equals(PublicKey.default) ? transferHook.programId : null
+      mintSafety.set(key, {
+        mint: pk,
+        mintAuthority: unpacked.mintAuthority,
+        freezeAuthority: unpacked.freezeAuthority,
+        hasPermanentDelegate: Boolean(permanentDelegate && !permanentDelegate.delegate.equals(PublicKey.default)),
+        hasNonTransferable: Boolean(nonTransferable),
+        hasFrozenDefaultState: defaultState?.state === AccountState.Frozen,
+        activeFeeBps,
+        transferHookProgramId: hookProgram,
+      })
+    } catch {
+      // Skip non-mint or malformed account gracefully
+    }
+  }
+
   return {
     programId,
     slot: epochInfo.absoluteSlot,
@@ -781,5 +1056,10 @@ export async function discoverProtocolAccounts(
     whirlpools,
     whirlpoolsConfigs,
     tokenBalances,
+    positions,
+    withheldByMint,
+    stakePoolOwners,
+    stakePoolStates,
+    mintSafety,
   }
 }

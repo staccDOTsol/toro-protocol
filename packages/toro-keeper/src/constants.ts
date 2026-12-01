@@ -10,10 +10,18 @@ export const TORO_PROTOCOL_PROGRAM_ID = new PublicKey('toroWtvp7DNVwSBp3RiYf3g8y
 export const TOROSOL_MINT = new PublicKey('Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt')
 export const TOROSOL_STAKE_POOL = new PublicKey('3X1zrKG6mkWPrbKNuBckNEwUKeQkEB3FEcbSAUdzzAfp')
 export const TOROSOL_STAKE_POOL_PROGRAM = new PublicKey('SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY')
+export const SPL_STAKE_POOL_PROGRAM = new PublicKey('SPoo1Ku8WFXoNDMHPsrGSTSG1Y47rzgn41SLUNakuHy')
 export const TOROSOL_RESERVE_STAKE = new PublicKey('FewUSFpSCUorumAgnUjTTSG1zaQXTnKwNQjFo2fSRhuS')
 export const TOROSOL_MANAGER_FEE_ATA = new PublicKey('DruV37zLUcsTdDmPzMWZSw2jXKBrogcTo9BYCc2TQgLj')
 
 export const WSOL_MINT = new PublicKey('So11111111111111111111111111111111111111112')
+export const USDC_MINT = new PublicKey('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')
+export const USDT_MINT = new PublicKey('Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB')
+export const PYUSD_MINT = new PublicKey('2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo')
+export const USDG_MINT = new PublicKey('2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH')
+export const USDS_MINT = new PublicKey('USDSwr9ApdHk5bvJKMjzff41FfuX8bSxdKcR81vTwcA')
+export const MAX_WRAP_CHAIN_DEPTH = 8
+export const ATA_RENT_LAMPORTS = 2_074_080n
 export const ORCA_WHIRLPOOL_PROGRAM_ID = new PublicKey('whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc')
 export const MEMO_PROGRAM_ID = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr')
 export const TOKEN_PROGRAM_ID = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA')
@@ -44,6 +52,9 @@ export const MEMBER_PRIORITY_BOUNTY_BONUS_BPS = 50
 export const DEFAULT_SOL_DEPLOY_FLOOR_SOL = 0.25
 export const DEFAULT_MAX_ORACLE_AGE_SECS = 120
 export const MAX_PYTH_CONF_BPS = 500 // <= 5% confidence band
+export const MAX_WITHHELD_ACCOUNTS_PER_TX = 16
+export const DEFAULT_SOL_USD = 85
+export const PAIR_FLAG_HAS_FEE_AUTHORITY = 1
 
 // =============================================================================
 // Anchor v2 Single-Byte Instruction Discriminators (#[discrim = N])

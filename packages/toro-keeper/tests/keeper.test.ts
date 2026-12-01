@@ -17,11 +17,14 @@ import {
   ORCA_MAINNET_WHIRLPOOLS_CONFIG,
   PYTH_PRICE_UPDATE_V2_DISC,
   PYTH_RECEIVER_PROGRAM_ID,
+  PYUSD_MINT,
   TOKEN_2022_PROGRAM_ID,
   TOROSOL_MINT,
   TOROSOL_STAKE_POOL,
   TOROSOL_STAKE_POOL_PROGRAM,
   TORO_PROTOCOL_PROGRAM_ID,
+  USDC_MINT,
+  USDG_MINT,
   WSOL_MINT,
   deriveEventAuthorityPda,
   deriveLaunchedLstPda,
@@ -29,6 +32,11 @@ import {
   deriveProtocolConfigPda,
   deriveWrapVaultPda,
 } from '../src/constants.js'
+import {
+  EXPLICIT_UNDERLYING_WHITELIST,
+  checkUnderlyingSafety,
+  summarizeProtocolSafety,
+} from '../src/safety.js'
 import {
   LAUNCHED_LST_SIZE,
   MANAGED_PAIR_SIZE,
@@ -61,6 +69,7 @@ import {
   evaluateProfitability,
   planProfitableCranks,
   rankGraphExpansionCandidates,
+  valueAtomsInLamports,
   type GraphEdgeCandidate,
 } from '../src/planner.js'
 import { V1_MAX_TX_BYTES, V1_VERSION_PREFIX, compileAndSignTransactionV1, inspectTransactionV1Wire } from '../src/txv1.js'
@@ -772,5 +781,368 @@ describe('profitability planner, 331n sidecar guard, and fail-closed CLI', () =>
     expect(() => parseCliArgs(['--interval-ms', '500'], {})).toThrow()
     expect(() => parseCliArgs(['--floor-sol', '-1'], {})).toThrow()
     expect(formatCliHelp()).toContain('@staccdot/toro-keeper')
+  })
+
+  test('auto-harvests T22 withheld fees from Orca vaults with 6-dec USD recursive floor valuation & explicit WL safety', () => {
+    const keeper = Keypair.generate().publicKey
+    const toroUsdcMint = Keypair.generate().publicKey
+    const toro2UsdcMint = Keypair.generate().publicKey
+    const lstMint = Keypair.generate().publicKey
+    const scamMemeMint = Keypair.generate().publicKey
+    const toroScamMint = Keypair.generate().publicKey
+
+    const [wrap1Pda] = deriveWrapVaultPda(USDC_MINT, 1n)
+    const buf1 = makeWrapVaultBuffer(USDC_MINT, toroUsdcMint, 1n)
+    buf1.writeBigUInt64LE(100n, 320) // min_harvest_threshold = 100 atoms (live toroUSDC)
+    buf1.writeUInt8(6, 1730)
+    buf1.writeUInt8(1, 1736)
+    const vault1 = decodeWrapVault(wrap1Pda, buf1)
+
+    const [wrap2Pda] = deriveWrapVaultPda(toroUsdcMint, 2n)
+    const buf2 = makeWrapVaultBuffer(toroUsdcMint, toro2UsdcMint, 2n)
+    buf2.writeBigUInt64LE(100n, 320)
+    buf2.writeUInt8(6, 1730)
+    buf2.writeUInt8(2, 1736)
+    const vault2 = decodeWrapVault(wrap2Pda, buf2)
+
+    // Non-whitelisted arbitrary meme WrapVault (must NEVER be valued at SOL parity to grief keeper SOL!)
+    const [scamWrapPda] = deriveWrapVaultPda(scamMemeMint, 3n)
+    const bufScam = makeWrapVaultBuffer(scamMemeMint, toroScamMint, 3n)
+    bufScam.writeBigUInt64LE(100n, 320)
+    bufScam.writeUInt8(9, 1730)
+    bufScam.writeUInt8(1, 1736)
+    const scamVault = decodeWrapVault(scamWrapPda, bufScam)
+
+    const [lstPda] = deriveLaunchedLstPda(lstMint)
+    const lst = decodeLaunchedLst(lstPda, makeLaunchedLstBuffer(lstMint, Keypair.generate().publicKey))
+
+    const orcaVaultWithheld = Keypair.generate().publicKey
+    const lstVaultWithheld = Keypair.generate().publicKey
+    const scamVaultWithheld = Keypair.generate().publicKey
+    const [cfgPda] = deriveProtocolConfigPda()
+    const protocolConfig = decodeProtocolConfig(cfgPda, makeProtocolConfigBuffer(Keypair.generate().publicKey))
+
+    const state: DiscoveredProtocolState = {
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_030_000,
+      epoch: 1101,
+      unixTimestamp: 1_796_100_000n,
+      protocolConfig,
+      launchedLsts: [lst],
+      wrapVaults: [vault1, vault2, scamVault],
+      managedPairs: [],
+      whirlpools: new Map(),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map([
+        [vault1.escrow.toBase58(), { address: vault1.escrow, mint: USDC_MINT, owner: vault1.address, amount: 2_300_000n }],
+        [vault2.escrow.toBase58(), { address: vault2.escrow, mint: toroUsdcMint, owner: vault2.address, amount: 530_000n }],
+      ]),
+      withheldByMint: new Map([
+        [
+          toroUsdcMint.toBase58(),
+          {
+            mint: toroUsdcMint,
+            decimals: 6,
+            supply: 2_270_000n, // ~1.0132x USDC floor
+            transferFeeBps: 300,
+            mintWithheld: 0n,
+            sourceAccounts: [{ address: orcaVaultWithheld, owner: Keypair.generate().publicKey, withheldAmount: 80_000n }],
+            totalHarvestable: 80_000n,
+          },
+        ],
+        [
+          toro2UsdcMint.toBase58(),
+          {
+            mint: toro2UsdcMint,
+            decimals: 6,
+            supply: 520_000n, // ~1.0192x toroUSDC -> ~1.0327x stacked USDC floor!
+            transferFeeBps: 300,
+            mintWithheld: 0n,
+            sourceAccounts: [],
+            totalHarvestable: 0n,
+          },
+        ],
+        [
+          toroScamMint.toBase58(),
+          {
+            mint: toroScamMint,
+            decimals: 9,
+            supply: 1_000_000_000_000n,
+            transferFeeBps: 500,
+            mintWithheld: 0n,
+            sourceAccounts: [{ address: scamVaultWithheld, owner: Keypair.generate().publicKey, withheldAmount: 500_000_000n }],
+            totalHarvestable: 500_000_000n,
+          },
+        ],
+        [
+          lstMint.toBase58(),
+          {
+            mint: lstMint,
+            decimals: 9,
+            supply: 100_000_000n,
+            transferFeeBps: 200,
+            mintWithheld: 0n,
+            sourceAccounts: [{ address: lstVaultWithheld, owner: Keypair.generate().publicKey, withheldAmount: 2_000_000n }],
+            totalHarvestable: 2_000_000n,
+          },
+        ],
+      ]),
+    }
+
+    // Explicit Whitelist checks (recursive toro2USDC -> toroUSDC -> USDC passes; arbitrary meme fails closed!)
+    expect(EXPLICIT_UNDERLYING_WHITELIST.length).toBeGreaterThanOrEqual(20)
+    const safety2 = checkUnderlyingSafety(toro2UsdcMint, state)
+    expect(safety2.whitelisted).toBe(true)
+    expect(safety2.wrapDepth).toBe(2)
+    expect(safety2.rootUnderlying).toBe(USDC_MINT.toBase58())
+    expect(safety2.category).toBe('usd_stable')
+
+    const safetyScam = checkUnderlyingSafety(toroScamMint, state)
+    expect(safetyScam.whitelisted).toBe(false)
+    expect(safetyScam.reason).toBe('NON_WHITELISTED_UNDERLYING')
+    expect(valueAtomsInLamports(500_000_000n, toroScamMint, state, { solUsd: 85 })).toBe(0n)
+
+    const safetyLst = checkUnderlyingSafety(lstMint, state)
+    expect(safetyLst.whitelisted).toBe(true)
+    expect(safetyLst.category).toBe('canonical_launched_lst')
+
+    const summary = summarizeProtocolSafety(state)
+    expect(summary).toEqual({
+      whitelistedVaults: 2,
+      nonWhitelistedVaults: 1,
+      whitelistedLsts: 1,
+      nonWhitelistedLsts: 0,
+    })
+
+    // 1.00 toro2USDC (1_000_000 atoms) at SOL=$85 with stacked floor ~1.0327x -> ~12,149,000 lamports (~0.01215 SOL!)
+    const stackedVal = valueAtomsInLamports(1_000_000n, toro2UsdcMint, state, { solUsd: 85 })
+    expect(stackedVal).toBeGreaterThan(12_000_000n)
+    expect(stackedVal).toBeLessThan(12_300_000n)
+
+    const actions = planProfitableCranks(state, {
+      keeper,
+      estimatedTxFeeLamports: 5_000n,
+      minProfitLamports: 3_000n,
+      solUsd: 85,
+    })
+
+    const wrapHarvest = actions.find((a) => a.kind === 'wrap_crank_harvest_and_burn' && a.targetAccount.equals(wrap1Pda))
+    expect(wrapHarvest).toBeDefined()
+    expect(wrapHarvest!.whitelisted).toBe(true)
+    expect(wrapHarvest!.rootUnderlying).toBe(USDC_MINT.toBase58())
+    // Orca vault with withheld T22 fee MUST be passed in remaining_accounts after [__event_authority, program_id]!
+    expect(wrapHarvest!.instructions[0]!.keys.some((k) => k.pubkey.equals(orcaVaultWithheld) && k.isWritable)).toBe(true)
+
+    // Non-whitelisted meme vault MUST NOT burn keeper SOL for unpriced token bounties!
+    expect(actions.some((a) => a.targetAccount.equals(scamWrapPda))).toBe(false)
+
+    const lstHarvest = actions.find((a) => a.kind === 'crank_harvest_and_burn')
+    expect(lstHarvest).toBeDefined()
+    expect(lstHarvest!.whitelisted).toBe(true)
+    expect(lstHarvest!.instructions[0]!.keys.some((k) => k.pubkey.equals(lstVaultWithheld) && k.isWritable)).toBe(true)
+
+    // Gotcha #1 (#848/#849): Explicit-WL Paxos PYUSD with issuer permanentDelegate + freezeAuthority + 0bp fee + null hook PASSES,
+    // while non-zero fee or non-null TransferHook on PYUSD HARD-REJECTS!
+    const toroPyusdMint = Keypair.generate().publicKey
+    const [pyusdWrapPda] = deriveWrapVaultPda(PYUSD_MINT, 10n)
+    const pyusdBuf = makeWrapVaultBuffer(PYUSD_MINT, toroPyusdMint, 10n)
+    pyusdBuf.writeUInt8(6, 1730)
+    pyusdBuf.writeUInt8(1, 1736)
+    const pyusdVault = decodeWrapVault(pyusdWrapPda, pyusdBuf)
+    const paxosAuth = Keypair.generate().publicKey
+
+    const paxosCleanState: DiscoveredProtocolState = {
+      ...state,
+      wrapVaults: [...state.wrapVaults, pyusdVault],
+      mintSafety: new Map([
+        [
+          PYUSD_MINT.toBase58(),
+          {
+            mint: PYUSD_MINT,
+            mintAuthority: paxosAuth,
+            freezeAuthority: paxosAuth,
+            hasPermanentDelegate: true,
+            hasNonTransferable: false,
+            hasFrozenDefaultState: false,
+            activeFeeBps: 0,
+            transferHookProgramId: null,
+          },
+        ],
+      ]),
+    }
+    const pyusdPass = checkUnderlyingSafety(toroPyusdMint, paxosCleanState)
+    expect(pyusdPass.whitelisted).toBe(true)
+    expect(pyusdPass.category).toBe('usd_stable')
+    expect(pyusdPass.symbol).toBe('PYUSD')
+
+    const paxosFeeFlipState: DiscoveredProtocolState = {
+      ...paxosCleanState,
+      mintSafety: new Map([
+        [
+          PYUSD_MINT.toBase58(),
+          {
+            mint: PYUSD_MINT,
+            mintAuthority: paxosAuth,
+            freezeAuthority: paxosAuth,
+            hasPermanentDelegate: true,
+            hasNonTransferable: false,
+            hasFrozenDefaultState: false,
+            activeFeeBps: 25,
+            transferHookProgramId: null,
+          },
+        ],
+      ]),
+    }
+    const pyusdFeeReject = checkUnderlyingSafety(toroPyusdMint, paxosFeeFlipState)
+    expect(pyusdFeeReject.whitelisted).toBe(false)
+    expect(pyusdFeeReject.reason).toBe('ROOT_UNDERLYING_NONZERO_FEE')
+
+    const paxosHookState: DiscoveredProtocolState = {
+      ...paxosCleanState,
+      mintSafety: new Map([
+        [
+          PYUSD_MINT.toBase58(),
+          {
+            mint: PYUSD_MINT,
+            mintAuthority: paxosAuth,
+            freezeAuthority: paxosAuth,
+            hasPermanentDelegate: true,
+            hasNonTransferable: false,
+            hasFrozenDefaultState: false,
+            activeFeeBps: 0,
+            transferHookProgramId: Keypair.generate().publicKey,
+          },
+        ],
+      ]),
+    }
+    const pyusdHookReject = checkUnderlyingSafety(toroPyusdMint, paxosHookState)
+    expect(pyusdHookReject.whitelisted).toBe(false)
+    expect(pyusdHookReject.reason).toBe('ROOT_UNDERLYING_TRANSFER_HOOK')
+
+    // USDG (Paxos) and cbBTC (Coinbase freezeAuthority) also PASS explicit WL
+    const usdgPass = checkUnderlyingSafety(USDG_MINT, {
+      ...state,
+      mintSafety: new Map([
+        [
+          USDG_MINT.toBase58(),
+          {
+            mint: USDG_MINT,
+            mintAuthority: paxosAuth,
+            freezeAuthority: paxosAuth,
+            hasPermanentDelegate: true,
+            hasNonTransferable: false,
+            hasFrozenDefaultState: false,
+            activeFeeBps: 0,
+            transferHookProgramId: null,
+          },
+        ],
+      ]),
+    })
+    expect(usdgPass.whitelisted).toBe(true)
+    expect(usdgPass.symbol).toBe('USDG')
+
+    const cbbtcMint = new PublicKey('cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij')
+    const cbbtcPass = checkUnderlyingSafety(cbbtcMint, {
+      ...state,
+      mintSafety: new Map([
+        [
+          cbbtcMint.toBase58(),
+          {
+            mint: cbbtcMint,
+            mintAuthority: paxosAuth,
+            freezeAuthority: paxosAuth,
+            hasPermanentDelegate: false,
+            hasNonTransferable: false,
+            hasFrozenDefaultState: false,
+            activeFeeBps: 0,
+            transferHookProgramId: null,
+          },
+        ],
+      ]),
+    })
+    expect(cbbtcPass.whitelisted).toBe(true)
+    expect(cbbtcPass.symbol).toBe('cbBTC')
+
+    // WrapVault unexpected TransferHook rejects (#852 Item #2)
+    const wrapUnexpectedHook = checkUnderlyingSafety(toroPyusdMint, {
+      ...paxosCleanState,
+      mintSafety: new Map([
+        ...paxosCleanState.mintSafety!.entries(),
+        [
+          toroPyusdMint.toBase58(),
+          {
+            mint: toroPyusdMint,
+            mintAuthority: pyusdWrapPda,
+            freezeAuthority: null,
+            hasPermanentDelegate: false,
+            hasNonTransferable: false,
+            hasFrozenDefaultState: false,
+            activeFeeBps: 300,
+            transferHookProgramId: Keypair.generate().publicKey,
+          },
+        ],
+      ]),
+    })
+    expect(wrapUnexpectedHook.whitelisted).toBe(false)
+    expect(wrapUnexpectedHook.reason).toBe('WRAPPED_MINT_UNEXPECTED_TRANSFER_HOOK')
+
+    // LaunchedLst fail-closed verification (#852 Item #2): missing stakePoolStates / mintSafety / NAV < 1.0 SOL reject; >= 1.0 SOL passes!
+    expect(
+      checkUnderlyingSafety(lstMint, {
+        ...state,
+        stakePoolOwners: new Map(),
+      }).reason,
+    ).toBe('STAKE_POOL_UNVERIFIED')
+
+    expect(
+      checkUnderlyingSafety(lstMint, {
+        ...state,
+        stakePoolOwners: new Map([[lst.stakePool.toBase58(), TOROSOL_STAKE_POOL_PROGRAM]]),
+        stakePoolStates: new Map([
+          [
+            lst.stakePool.toBase58(),
+            {
+              address: lst.stakePool,
+              owner: TOROSOL_STAKE_POOL_PROGRAM,
+              totalLamports: 900_000_000n,
+              poolTokenSupply: 1_000_000_000n,
+            },
+          ],
+        ]),
+      }).reason,
+    ).toBe('STAKE_POOL_NAV_BELOW_PAR')
+
+    const lstVerified = checkUnderlyingSafety(lstMint, {
+      ...state,
+      stakePoolOwners: new Map([[lst.stakePool.toBase58(), TOROSOL_STAKE_POOL_PROGRAM]]),
+      stakePoolStates: new Map([
+        [
+          lst.stakePool.toBase58(),
+          {
+            address: lst.stakePool,
+            owner: TOROSOL_STAKE_POOL_PROGRAM,
+            totalLamports: 1_015_192_000n,
+            poolTokenSupply: 1_000_000_000n,
+          },
+        ],
+      ]),
+      mintSafety: new Map([
+        [
+          lstMint.toBase58(),
+          {
+            mint: lstMint,
+            mintAuthority: lst.withdrawAuthority,
+            freezeAuthority: null,
+            hasPermanentDelegate: false,
+            hasNonTransferable: false,
+            hasFrozenDefaultState: false,
+            activeFeeBps: 200,
+            transferHookProgramId: null,
+          },
+        ],
+      ]),
+    })
+    expect(lstVerified.whitelisted).toBe(true)
+    expect(lstVerified.reason).toBe('CANONICAL_SOL_STAKE_POOL_LST')
   })
 })

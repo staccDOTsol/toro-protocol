@@ -1,9 +1,16 @@
 import fs from 'fs'
 import bs58 from 'bs58'
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
-import { DEFAULT_SOL_DEPLOY_FLOOR_SOL, TORO_PROTOCOL_PROGRAM_ID } from './constants.js'
+import { createAssociatedTokenAccountIdempotentInstruction } from '@solana/spl-token'
+import {
+  ATA_RENT_LAMPORTS,
+  DEFAULT_SOL_DEPLOY_FLOOR_SOL,
+  DEFAULT_SOL_USD,
+  TORO_PROTOCOL_PROGRAM_ID,
+} from './constants.js'
 import { DiscoveredProtocolState, discoverProtocolAccounts } from './discovery.js'
 import { PlannedCrankAction, PlannerOptions, planProfitableCranks } from './planner.js'
+import { summarizeProtocolSafety } from './safety.js'
 import { checkSidecarBalanceFloor } from './splice.js'
 import { V1_MAX_TX_BYTES, compileAndSignTransactionV1, inspectTransactionV1Wire } from './txv1.js'
 
@@ -126,6 +133,9 @@ export interface KeeperActionReport {
   kind: PlannedCrankAction['kind']
   targetAccount: string
   description: string
+  whitelisted: boolean
+  rootUnderlying: string
+  safetyReason: string
   wireBytes: number
   headerHex: string
   expectedBountyLamports: string
@@ -161,12 +171,44 @@ export class ToroKeeperRunner {
   private readonly floorSol: number
   private readonly logger: (entry: Record<string, unknown>) => void
   private stopped = false
+  private cachedSolUsd = DEFAULT_SOL_USD
+  private cachedTorosolNavSol = 2.15
+  private lastPriceFetchMs = 0
+  /** Cooldown map preventing repeated simulation of reverting/hostile accounts */
+  private readonly simQuarantineUntilMs = new Map<string, number>()
+  private readonly simQuarantineMs = 60_000
 
   constructor(private readonly config: KeeperRunnerConfig) {
     this.connection = new Connection(config.rpcUrl, 'confirmed')
     this.programId = config.programId ?? TORO_PROTOCOL_PROGRAM_ID
     this.floorSol = config.floorSol ?? DEFAULT_SOL_DEPLOY_FLOOR_SOL
     this.logger = config.logger ?? ((entry) => console.log(JSON.stringify(entry)))
+  }
+
+  private async refreshMarketPricingIfStale(): Promise<void> {
+    const now = Date.now()
+    if (now - this.lastPriceFetchMs < 300_000) return
+    this.lastPriceFetchMs = now
+    try {
+      const res = await fetch('https://torosol.fun/api/state')
+      if (res.ok) {
+        const d = (await res.json()) as {
+          solUsd?: number
+          navSol?: number
+          prices?: { solUsd?: number; navSol?: number }
+        }
+        const solUsd = d.prices?.solUsd ?? d.solUsd
+        const navSol = d.prices?.navSol ?? d.navSol
+        if (typeof solUsd === 'number' && Number.isFinite(solUsd) && solUsd > 1) {
+          this.cachedSolUsd = solUsd
+        }
+        if (typeof navSol === 'number' && Number.isFinite(navSol) && navSol > 0.5) {
+          this.cachedTorosolNavSol = navSol
+        }
+      }
+    } catch {
+      // Keep last cached pricing safely if offline
+    }
   }
 
   public stop(): void {
@@ -177,7 +219,7 @@ export class ToroKeeperRunner {
     action: PlannedCrankAction,
     recentBlockhash: string,
   ): { wireBytes: Uint8Array; headerHex: string; signatureBase58: string } {
-    const cuLimit = this.config.computeUnitLimit ?? 400_000
+    const cuLimit = this.config.computeUnitLimit ?? 600_000
     const priorityMicro = this.config.priorityMicroLamports ?? 0
     const priorityFeeLamports =
       priorityMicro > 0 ? BigInt(Math.ceil((cuLimit * priorityMicro) / 1_000_000)) : undefined
@@ -238,34 +280,99 @@ export class ToroKeeperRunner {
       return summary
     }
 
+    await this.refreshMarketPricingIfStale()
+
     const plannerOptions: PlannerOptions = {
       keeper: keeperPubkey,
       estimatedTxFeeLamports: this.config.estimatedTxFeeLamports ?? 5_000n,
       minProfitLamports: this.config.minProfitLamports ?? 10_000n,
+      solUsd: this.cachedSolUsd,
+      torosolNavSol: this.cachedTorosolNavSol,
     }
     const planned = planProfitableCranks(state, plannerOptions)
     summary.plannedCount = planned.length
+    const safetySummary = summarizeProtocolSafety(state)
 
     if (planned.length === 0) {
+      let withheldSources = 0
+      for (const m of state.withheldByMint?.values() ?? []) {
+        withheldSources += m.sourceAccounts.length
+      }
       this.logger({
         event: 'keeper_cycle_idle',
         slot: state.slot,
         epoch: state.epoch,
+        solUsd: this.cachedSolUsd,
+        withheldSources,
+        safety: safetySummary,
         discovered: summary.discovered,
       })
       return summary
     }
 
+    // Batch-check existence of any required keeper bounty ATAs so net-new launches never revert or lose rent
+    const ataCheckList: PublicKey[] = []
+    const ataSeen = new Set<string>()
+    for (const action of planned) {
+      for (const req of action.requiredKeeperAtas ?? []) {
+        const key = req.ata.toBase58()
+        if (!ataSeen.has(key)) {
+          ataSeen.add(key)
+          ataCheckList.push(req.ata)
+        }
+      }
+    }
+    const existingAtas = new Set<string>()
+    if (ataCheckList.length > 0) {
+      const infos = await this.connection.getMultipleAccountsInfo(ataCheckList, 'confirmed')
+      for (let i = 0; i < ataCheckList.length; i += 1) {
+        if (infos[i] !== null) existingAtas.add(ataCheckList[i]!.toBase58())
+      }
+    }
+
     const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash('confirmed')
+    const nowMs = Date.now()
+    const txFee = this.config.estimatedTxFeeLamports ?? 5_000n
+    const minProfit = this.config.minProfitLamports ?? 10_000n
 
     for (const action of planned) {
       if (this.stopped) break
-      const built = this.buildSignedActionTxV1(action, blockhash)
+      const qKey = `${action.kind}:${action.targetAccount.toBase58()}`
+      const quarantineUntil = this.simQuarantineUntilMs.get(qKey) ?? 0
+      if (nowMs < quarantineUntil) continue
+
+      const missingAtas = (action.requiredKeeperAtas ?? []).filter((r) => !existingAtas.has(r.ata.toBase58()))
+      let effectiveAction = action
+      if (missingAtas.length > 0) {
+        const rentNeeded = ATA_RENT_LAMPORTS * BigInt(missingAtas.length)
+        if (action.profitability.expectedBountyLamports <= txFee + rentNeeded + minProfit) {
+          // Strict +EV gate: never spend 0.00207 SOL rent opening a keeper ATA for dust bounties
+          continue
+        }
+        const createIxs = missingAtas.map((r) =>
+          createAssociatedTokenAccountIdempotentInstruction(
+            keeperPubkey,
+            r.ata,
+            keeperPubkey,
+            r.mint,
+            r.tokenProgram,
+          ),
+        )
+        effectiveAction = {
+          ...action,
+          instructions: [...createIxs, ...action.instructions],
+        }
+      }
+
+      const built = this.buildSignedActionTxV1(effectiveAction, blockhash)
       const sim = await simulateTransactionV1(this.config.rpcUrl, built.wireBytes)
       const report: KeeperActionReport = {
         kind: action.kind,
         targetAccount: action.targetAccount.toBase58(),
         description: action.description,
+        whitelisted: action.whitelisted,
+        rootUnderlying: action.rootUnderlying,
+        safetyReason: action.safetyReason,
         wireBytes: built.wireBytes.length,
         headerHex: built.headerHex,
         expectedBountyLamports: action.profitability.expectedBountyLamports.toString(),
@@ -277,6 +384,7 @@ export class ToroKeeperRunner {
 
       if (!sim.ok) {
         report.error = typeof sim.err === 'string' ? sim.err : JSON.stringify(sim.err)
+        this.simQuarantineUntilMs.set(qKey, nowMs + this.simQuarantineMs)
       } else if (this.config.execute) {
         try {
           const sig = await sendTransactionV1(this.config.rpcUrl, built.wireBytes)
@@ -286,8 +394,10 @@ export class ToroKeeperRunner {
           )
           report.submitted = true
           report.signature = sig
+          for (const r of missingAtas) existingAtas.add(r.ata.toBase58())
         } catch (err) {
           report.error = err instanceof Error ? err.message : String(err)
+          this.simQuarantineUntilMs.set(qKey, nowMs + this.simQuarantineMs)
         }
       }
 
