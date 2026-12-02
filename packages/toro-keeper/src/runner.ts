@@ -250,9 +250,11 @@ export class ToroKeeperRunner {
   private cachedSolUsd = DEFAULT_SOL_USD
   private cachedTorosolNavSol = 2.15
   private lastPriceFetchMs = 0
-  /** Cooldown map preventing repeated simulation of reverting/hostile accounts */
+  /** Cooldown map preventing repeated simulation of reverting/hostile accounts (exponential backoff up to 10m) */
   private readonly simQuarantineUntilMs = new Map<string, number>()
+  private readonly simQuarantineStreak = new Map<string, number>()
   private readonly simQuarantineMs = 60_000
+  private readonly simQuarantineMaxMs = 600_000
   /** Per-target cooldown map preventing rapid re-firing of WL maintenance cranks */
   private readonly maintenanceCooldownUntilMs = new Map<string, number>()
   private readonly proceedsSplitTracker?: ProceedsSplitTracker
@@ -629,8 +631,12 @@ export class ToroKeeperRunner {
 
       if (!sim.ok) {
         report.error = typeof sim.err === 'string' ? sim.err : JSON.stringify(sim.err)
-        this.simQuarantineUntilMs.set(qKey, nowMs + this.simQuarantineMs)
+        const streak = (this.simQuarantineStreak.get(qKey) ?? 0) + 1
+        this.simQuarantineStreak.set(qKey, streak)
+        const backoffMs = Math.min(this.simQuarantineMaxMs, this.simQuarantineMs * 2 ** Math.min(streak - 1, 4))
+        this.simQuarantineUntilMs.set(qKey, nowMs + backoffMs)
       } else {
+        this.simQuarantineStreak.delete(qKey)
         if (action.isMaintenance) {
           maintenanceProcessed += 1
         }
