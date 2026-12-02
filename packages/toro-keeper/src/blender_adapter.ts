@@ -1,4 +1,5 @@
-import { PublicKey } from '@solana/web3.js'
+import { PublicKey, TransactionInstruction } from '@solana/web3.js'
+import { TOKEN_2022_PROGRAM_ID } from './constants.js'
 
 /**
  * Permissionless BlenderVaults & BlenderBinary crank adapter for toro-keeper.
@@ -11,7 +12,28 @@ import { PublicKey } from '@solana/web3.js'
 
 export const BLENDER_VAULTS_PROGRAM_ID = new PublicKey('AQeDeGx8Q6q8UBNXT5KjN88DTxHUb3Ema7UxMD4KDw86')
 export const BLENDER_BINARY_PROGRAM_ID = new PublicKey('B4st1ZkyyT3M8Zzrk3txBuVUgbxR8qn7Gx6oQgFHDMWK')
+export const BLENDER_VENUE_PROGRAM_ID = new PublicKey('B4XVbbeyZD1x6WS7ZBLH68uFySYDsa94TRtJFr3UnDQw')
 export const PREDICT_PM_AMM_PROGRAM_ID = new PublicKey('EvWE8LGzzyZRDASKLnLBy9qZRuL8iaJYiPf2mRZh75yV')
+
+export const BLENDER_VAULTS_IX_DISCRIM = {
+  initShortPool: 0,
+  mintShortReceipt: 1,
+  burnShortReceipt: 2,
+  crankRebalanceShort: 3,
+  initVault: 4,
+  deposit: 5,
+  withdraw: 6,
+  crankRebalance: 7,
+  buyBinaryHedge: 8,
+  redeemBinaryHedge: 9,
+  updateVaultParams: 10,
+  setDepositsPaused: 11,
+  harvestFees: 12,
+  initLongPool: 13,
+  mintLongReceipt: 14,
+  burnLongReceipt: 15,
+  crankRebalanceLong: 16,
+} as const
 
 const BPS = 10_000n
 
@@ -131,4 +153,202 @@ export function planBlenderCranks(params: {
 
   out.sort((a, b) => (b.netProfitLamports > a.netProfitLamports ? 1 : b.netProfitLamports < a.netProfitLamports ? -1 : 0))
   return out
+}
+
+function u64LeBytes(value: bigint | number): Uint8Array {
+  const buf = new Uint8Array(8)
+  const view = new DataView(buf.buffer)
+  view.setBigUint64(0, BigInt(value), true)
+  return buf
+}
+
+export interface BlenderTorosolVaultPdas {
+  vault: PublicKey
+  vaultShareMint: PublicKey
+  quoteVault: PublicKey
+  baseVault: PublicKey
+  shortReceiptVault: PublicKey
+  shortPool: PublicKey
+  shortShareMint: PublicKey
+  shortQuoteVault: PublicKey
+  venueMarket: PublicKey
+  venueBaseVault: PublicKey
+  venueQuoteVault: PublicKey
+  venuePerpVault: PublicKey
+  perpPosition: PublicKey
+  lpPosition: PublicKey
+  shortPerpPosition: PublicKey
+}
+
+/**
+ * Derives canonical BlenderVaults + BlenderVenue PDAs for any (quoteMint, baseMint) pair
+ * (e.g. quoteMint=WSOL or USDC, baseMint=toroSOL) matching staccDOTsol/blender-vaults/packages/sdk/src/pdas.ts.
+ */
+export function deriveBlenderTorosolVaultPdas(params: {
+  quoteMint: PublicKey
+  baseMint: PublicKey
+  vaultId?: bigint | number
+  shortPoolId?: bigint | number
+  vaultsProgramId?: PublicKey
+  venueProgramId?: PublicKey
+}): BlenderTorosolVaultPdas {
+  const vaultsProgram = params.vaultsProgramId ?? BLENDER_VAULTS_PROGRAM_ID
+  const venueProgram = params.venueProgramId ?? BLENDER_VENUE_PROGRAM_ID
+  const vaultId = params.vaultId ?? 0n
+  const shortPoolId = params.shortPoolId ?? 0n
+  const enc = new TextEncoder()
+
+  const [vault] = PublicKey.findProgramAddressSync(
+    [enc.encode('vault'), params.quoteMint.toBytes(), params.baseMint.toBytes(), u64LeBytes(vaultId)],
+    vaultsProgram,
+  )
+  const [vaultShareMint] = PublicKey.findProgramAddressSync(
+    [enc.encode('vault_mint'), vault.toBytes()],
+    vaultsProgram,
+  )
+  const [quoteVault] = PublicKey.findProgramAddressSync(
+    [enc.encode('vault_qvault'), vault.toBytes()],
+    vaultsProgram,
+  )
+  const [baseVault] = PublicKey.findProgramAddressSync(
+    [enc.encode('vault_bvault'), vault.toBytes()],
+    vaultsProgram,
+  )
+  const [shortReceiptVault] = PublicKey.findProgramAddressSync(
+    [enc.encode('vault_short_rcpt'), vault.toBytes()],
+    vaultsProgram,
+  )
+
+  const [shortPool] = PublicKey.findProgramAddressSync(
+    [enc.encode('short_pool'), params.quoteMint.toBytes(), params.baseMint.toBytes(), u64LeBytes(shortPoolId)],
+    vaultsProgram,
+  )
+  const [shortShareMint] = PublicKey.findProgramAddressSync(
+    [enc.encode('short_mint'), shortPool.toBytes()],
+    vaultsProgram,
+  )
+  const [shortQuoteVault] = PublicKey.findProgramAddressSync(
+    [enc.encode('short_qvault'), shortPool.toBytes()],
+    vaultsProgram,
+  )
+
+  const [venueMarket] = PublicKey.findProgramAddressSync(
+    [enc.encode('venue_market'), params.baseMint.toBytes(), params.quoteMint.toBytes()],
+    venueProgram,
+  )
+  const [venueBaseVault] = PublicKey.findProgramAddressSync(
+    [enc.encode('venue_base_vault'), venueMarket.toBytes()],
+    venueProgram,
+  )
+  const [venueQuoteVault] = PublicKey.findProgramAddressSync(
+    [enc.encode('venue_quote_vault'), venueMarket.toBytes()],
+    venueProgram,
+  )
+  const [venuePerpVault] = PublicKey.findProgramAddressSync(
+    [enc.encode('venue_perp_vault'), venueMarket.toBytes()],
+    venueProgram,
+  )
+  const [perpPosition] = PublicKey.findProgramAddressSync(
+    [enc.encode('perp_pos'), venueMarket.toBytes(), vault.toBytes()],
+    venueProgram,
+  )
+  const [lpPosition] = PublicKey.findProgramAddressSync(
+    [enc.encode('lp_pos'), venueMarket.toBytes(), vault.toBytes()],
+    venueProgram,
+  )
+  const [shortPerpPosition] = PublicKey.findProgramAddressSync(
+    [enc.encode('perp_pos'), venueMarket.toBytes(), shortPool.toBytes()],
+    venueProgram,
+  )
+
+  return {
+    vault,
+    vaultShareMint,
+    quoteVault,
+    baseVault,
+    shortReceiptVault,
+    shortPool,
+    shortShareMint,
+    shortQuoteVault,
+    venueMarket,
+    venueBaseVault,
+    venueQuoteVault,
+    venuePerpVault,
+    perpPosition,
+    lpPosition,
+    shortPerpPosition,
+  }
+}
+
+/**
+ * Builds the Anchor v2 1-byte discriminator (disc=7) permissionless crank_rebalance instruction
+ * for blender_vaults (exact 22-account layout from staccDOTsol/blender-vaults/packages/sdk/src/instructions/vaults.ts).
+ */
+export function buildBlenderCrankRebalanceIx(args: {
+  keeper: PublicKey
+  keeperQuoteAccount: PublicKey
+  quoteMint: PublicKey
+  baseMint: PublicKey
+  pdas: BlenderTorosolVaultPdas
+  venueProgram?: PublicKey
+  quoteTokenProgram?: PublicKey
+  baseTokenProgram?: PublicKey
+  shareTokenProgram?: PublicKey
+  programId?: PublicKey
+}): TransactionInstruction {
+  const programId = args.programId ?? BLENDER_VAULTS_PROGRAM_ID
+  return new TransactionInstruction({
+    programId,
+    keys: [
+      { pubkey: args.keeper, isSigner: true, isWritable: false },
+      { pubkey: args.keeperQuoteAccount, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.vault, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.quoteVault, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.baseVault, isSigner: false, isWritable: true },
+      { pubkey: args.quoteMint, isSigner: false, isWritable: false },
+      { pubkey: args.baseMint, isSigner: false, isWritable: false },
+      { pubkey: args.pdas.venueMarket, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.venueBaseVault, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.venueQuoteVault, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.venuePerpVault, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.perpPosition, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.lpPosition, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.shortPool, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.shortShareMint, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.shortQuoteVault, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.shortPerpPosition, isSigner: false, isWritable: true },
+      { pubkey: args.pdas.shortReceiptVault, isSigner: false, isWritable: true },
+      { pubkey: args.venueProgram ?? BLENDER_VENUE_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.quoteTokenProgram ?? TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.baseTokenProgram ?? TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: args.shareTokenProgram ?? TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: Buffer.from([BLENDER_VAULTS_IX_DISCRIM.crankRebalance]),
+  })
+}
+
+/**
+ * Builds the Anchor v2 1-byte discriminator (disc=12) permissionless harvest_fees instruction
+ * for blender_vaults (exact 5-account layout).
+ */
+export function buildBlenderHarvestFeesIx(args: {
+  caller: PublicKey
+  vault: PublicKey
+  shareMint: PublicKey
+  feeRecipientShareAccount: PublicKey
+  shareTokenProgram?: PublicKey
+  programId?: PublicKey
+}): TransactionInstruction {
+  const programId = args.programId ?? BLENDER_VAULTS_PROGRAM_ID
+  return new TransactionInstruction({
+    programId,
+    keys: [
+      { pubkey: args.caller, isSigner: true, isWritable: false },
+      { pubkey: args.vault, isSigner: false, isWritable: true },
+      { pubkey: args.shareMint, isSigner: false, isWritable: true },
+      { pubkey: args.feeRecipientShareAccount, isSigner: false, isWritable: true },
+      { pubkey: args.shareTokenProgram ?? TOKEN_2022_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: Buffer.from([BLENDER_VAULTS_IX_DISCRIM.harvestFees]),
+  })
 }
