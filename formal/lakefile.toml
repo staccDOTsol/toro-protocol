@@ -1,0 +1,11 @@
+name = "toro-formal"
+version = "0.1.0"
+defaultTargets = ["ToroFormal"]
+
+[[require]]
+name = "lean-svm"
+git = "https://github.com/aeyakovenko/lean-svm.git"
+rev = "8abb4ca1c14082a67390cc28200eed3ff230c3d0"
+
+[[lean_lib]]
+name = "ToroFormal"

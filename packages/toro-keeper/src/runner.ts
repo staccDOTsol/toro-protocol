@@ -6,9 +6,15 @@ import {
   ATA_RENT_LAMPORTS,
   DEFAULT_SOL_DEPLOY_FLOOR_SOL,
   DEFAULT_SOL_USD,
+  GRAPH_MODE_WIDTH_EXPAND,
   TORO_PROTOCOL_PROGRAM_ID,
 } from './constants.js'
-import { DiscoveredProtocolState, discoverProtocolAccounts } from './discovery.js'
+import {
+  DiscoveredProtocolState,
+  DiscoveryCache,
+  createDiscoveryCache,
+  discoverProtocolAccounts,
+} from './discovery.js'
 import { PlannedCrankAction, PlannerOptions, planProfitableCranks } from './planner.js'
 import {
   ProceedsSplitConfig,
@@ -108,7 +114,8 @@ export async function sendTransactionV1(rpcUrl: string, wireBytes: Uint8Array): 
     b64,
     {
       encoding: 'base64',
-      skipPreflight: false,
+      // Called strictly after simulateTransactionV1(sigVerify: true) passed -> skip redundant double-preflight!
+      skipPreflight: true,
       preflightCommitment: 'confirmed',
       maxRetries: 2,
     },
@@ -149,6 +156,21 @@ export interface KeeperRunnerConfig {
   logger?: (entry: Record<string, unknown>) => void
 }
 
+export const MIN_TIGHT_CU_LIMIT = 25_000
+export const TIGHT_CU_HEADROOM_FLAT = 10_000
+
+/**
+ * Tightens TransactionV1 CU limit from verified simulation `unitsConsumed`:
+ * `clamp(ceil(unitsConsumed * 5 / 4) + 10_000, 25_000, maxCuLimit)`.
+ * Guarantees `tightCu <= maxCuLimit` and (when `unitsConsumed <= maxCuLimit`) `tightCu >= unitsConsumed`.
+ */
+export function computeTightCuLimit(unitsConsumed: number, maxCuLimit: number): number {
+  const safeMax = Math.max(MIN_TIGHT_CU_LIMIT, Math.floor(maxCuLimit))
+  if (!Number.isFinite(unitsConsumed) || unitsConsumed <= 0) return safeMax
+  const padded = Math.ceil((Math.floor(unitsConsumed) * 5) / 4) + TIGHT_CU_HEADROOM_FLAT
+  return Math.min(safeMax, Math.max(MIN_TIGHT_CU_LIMIT, padded))
+}
+
 export interface KeeperActionReport {
   kind: PlannedCrankAction['kind']
   targetAccount: string
@@ -162,6 +184,7 @@ export interface KeeperActionReport {
   netProfitLamports: string
   simulatedOk: boolean
   unitsConsumed: number
+  computeUnitLimit?: number
   submitted: boolean
   isMaintenance?: boolean
   usedV20Fallback?: boolean
@@ -207,6 +230,7 @@ export class ToroKeeperRunner {
   /** Per-target cooldown map preventing rapid re-firing of WL maintenance cranks */
   private readonly maintenanceCooldownUntilMs = new Map<string, number>()
   private readonly proceedsSplitTracker?: ProceedsSplitTracker
+  private readonly discoveryCache: DiscoveryCache = createDiscoveryCache()
 
   constructor(private readonly config: KeeperRunnerConfig) {
     this.connection = new Connection(config.rpcUrl, 'confirmed')
@@ -216,6 +240,10 @@ export class ToroKeeperRunner {
     if (config.proceedsSplit) {
       this.proceedsSplitTracker = new ProceedsSplitTracker(config.proceedsSplit)
     }
+  }
+
+  public getDiscoveryCache(): DiscoveryCache {
+    return this.discoveryCache
   }
 
   public getProceedsSplitTracker(): ProceedsSplitTracker | undefined {
@@ -287,8 +315,9 @@ export class ToroKeeperRunner {
   public buildSignedActionTxV1(
     action: PlannedCrankAction,
     recentBlockhash: string,
-  ): { wireBytes: Uint8Array; headerHex: string; signatureBase58: string } {
-    const cuLimit = this.config.computeUnitLimit ?? 600_000
+    cuLimitOverride?: number,
+  ): { wireBytes: Uint8Array; headerHex: string; signatureBase58: string; computeUnitLimit: number } {
+    const cuLimit = cuLimitOverride ?? this.config.computeUnitLimit ?? 600_000
     const priorityMicro = this.config.priorityMicroLamports ?? 0
     const priorityFeeLamports =
       priorityMicro > 0 ? BigInt(Math.ceil((cuLimit * priorityMicro) / 1_000_000)) : undefined
@@ -311,16 +340,23 @@ export class ToroKeeperRunner {
       wireBytes: compiled.signedTxBytes,
       headerHex: `0x${inspected.versionByte.toString(16)}`,
       signatureBase58: compiled.signatureBase58,
+      computeUnitLimit: cuLimit,
     }
   }
 
   public async runOnce(preloadedState?: DiscoveredProtocolState): Promise<KeeperCycleSummary> {
     const keeperPubkey = this.config.keypair.publicKey
-    const balanceLamports = BigInt(await this.connection.getBalance(keeperPubkey, 'confirmed'))
-    const floorCheck = checkSidecarBalanceFloor(balanceLamports, this.floorSol)
-
     const state =
-      preloadedState ?? (await discoverProtocolAccounts(this.connection, this.programId, { keeper: keeperPubkey }))
+      preloadedState ??
+      (await discoverProtocolAccounts(this.connection, this.programId, {
+        keeper: keeperPubkey,
+        cache: this.discoveryCache,
+      }))
+    const balanceLamports =
+      state.keeperBalanceLamports !== undefined
+        ? state.keeperBalanceLamports
+        : BigInt(await this.connection.getBalance(keeperPubkey, 'confirmed'))
+    const floorCheck = checkSidecarBalanceFloor(balanceLamports, this.floorSol)
 
     let totalGraphEdges = 0
     for (const edges of state.graphEdgePositionsByPair?.values() ?? []) {
@@ -360,7 +396,7 @@ export class ToroKeeperRunner {
 
     await this.refreshMarketPricingIfStale()
 
-    const allowWlMaintenance = this.config.allowWlMaintenanceCranks ?? true
+    const allowWlMaintenance = this.config.allowWlMaintenanceCranks ?? false
     const enableV21 = this.config.enableV21Extensions ?? true
     const maintenanceCooldownMs = this.config.maintenanceCooldownMs ?? 120_000
     const maxMaintenancePerCycle = this.config.maxMaintenanceActionsPerCycle ?? 3
@@ -375,6 +411,7 @@ export class ToroKeeperRunner {
       enableV21Extensions: enableV21,
       maxAuctionTorosolSpend: this.config.maxAuctionTorosolSpend,
       feeLeverMaintenanceMinIntervalSecs: this.config.feeLeverMaintenanceMinIntervalSecs,
+      preferRecenterToFloor: true,
     }
     const planned = planProfitableCranks(state, plannerOptions)
     summary.plannedCount = planned.length
@@ -398,10 +435,51 @@ export class ToroKeeperRunner {
       return summary
     }
 
+    // Pre-filter sim quarantine & maintenance cooldowns BEFORE calling getMultipleAccountsInfo(ataCheckList)
+    // and getLatestBlockhash, eliminating wasted RPCs on quarantined/cooldown cycles!
+    const nowMs = Date.now()
+    let skippedQuarantine = 0
+    let skippedCooldown = 0
+    let skippedRentGate = 0
+    let skippedMaintCap = 0
+    const eligibleActions: PlannedCrankAction[] = []
+    for (const action of planned) {
+      const qKey = `${action.kind}:${action.targetAccount.toBase58()}`
+      const quarantineUntil = this.simQuarantineUntilMs.get(qKey) ?? 0
+      if (nowMs < quarantineUntil) {
+        skippedQuarantine += 1
+        continue
+      }
+      if (action.isMaintenance) {
+        const maintUntil = this.maintenanceCooldownUntilMs.get(qKey) ?? 0
+        if (nowMs < maintUntil) {
+          skippedCooldown += 1
+          continue
+        }
+      }
+      eligibleActions.push(action)
+    }
+
+    if (eligibleActions.length === 0) {
+      this.logger({
+        event: 'keeper_cycle_skipped',
+        slot: state.slot,
+        epoch: state.epoch,
+        plannedCount: planned.length,
+        skippedQuarantine,
+        skippedCooldown,
+        skippedRentGate,
+        skippedMaintCap,
+        discovered: summary.discovered,
+      })
+      summary.proceedsSplitFlush = await this.maybeFlushProceedsSplit()
+      return summary
+    }
+
     // Batch-check existence of any required keeper bounty ATAs so net-new launches never revert or lose rent
     const ataCheckList: PublicKey[] = []
     const ataSeen = new Set<string>()
-    for (const action of planned) {
+    for (const action of eligibleActions) {
       for (const req of action.requiredKeeperAtas ?? []) {
         const key = req.ata.toBase58()
         if (!ataSeen.has(key)) {
@@ -419,37 +497,19 @@ export class ToroKeeperRunner {
     }
 
     const { blockhash, lastValidBlockHeight } = await this.connection.getLatestBlockhash('confirmed')
-    const nowMs = Date.now()
     const txFee = this.config.estimatedTxFeeLamports ?? 5_000n
     const minProfit = this.config.minProfitLamports ?? 10_000n
     const floorLamports = BigInt(Math.round(this.floorSol * LAMPORTS_PER_SOL))
     let remainingHeadroomLamports = balanceLamports > floorLamports ? balanceLamports - floorLamports : 0n
 
     let maintenanceProcessed = 0
-    let skippedQuarantine = 0
-    let skippedCooldown = 0
-    let skippedRentGate = 0
-    let skippedMaintCap = 0
 
-    for (const action of planned) {
+    for (const action of eligibleActions) {
       if (this.stopped) break
       const qKey = `${action.kind}:${action.targetAccount.toBase58()}`
-      const quarantineUntil = this.simQuarantineUntilMs.get(qKey) ?? 0
-      if (nowMs < quarantineUntil) {
-        skippedQuarantine += 1
+      if (action.isMaintenance && maintenanceProcessed >= maxMaintenancePerCycle) {
+        skippedMaintCap += 1
         continue
-      }
-
-      if (action.isMaintenance) {
-        const maintUntil = this.maintenanceCooldownUntilMs.get(qKey) ?? 0
-        if (nowMs < maintUntil) {
-          skippedCooldown += 1
-          continue
-        }
-        if (maintenanceProcessed >= maxMaintenancePerCycle) {
-          skippedMaintCap += 1
-          continue
-        }
       }
 
       const missingAtas = (action.requiredKeeperAtas ?? []).filter((r) => !existingAtas.has(r.ata.toBase58()))
@@ -493,7 +553,8 @@ export class ToroKeeperRunner {
         continue
       }
 
-      let built = this.buildSignedActionTxV1(effectiveAction, blockhash)
+      let activeAction = effectiveAction
+      let built = this.buildSignedActionTxV1(activeAction, blockhash)
       let sim = await simulateTransactionV1(this.config.rpcUrl, built.wireBytes)
       let usedV20Fallback = false
 
@@ -505,9 +566,19 @@ export class ToroKeeperRunner {
         const fallbackBuilt = this.buildSignedActionTxV1(fallbackAction, blockhash)
         const fallbackSim = await simulateTransactionV1(this.config.rpcUrl, fallbackBuilt.wireBytes)
         if (fallbackSim.ok) {
+          activeAction = fallbackAction
           built = fallbackBuilt
           sim = fallbackSim
           usedV20Fallback = true
+        }
+      }
+
+      // Sim-driven CU tightening: shrink over-provisioned CU limit (400k-600k -> ~1.25x + 10k)
+      // before broadcast so priority fee reservations and block-packing CU density are optimal.
+      if (sim.ok && sim.unitsConsumed > 0) {
+        const tightCu = computeTightCuLimit(sim.unitsConsumed, built.computeUnitLimit)
+        if (tightCu < built.computeUnitLimit) {
+          built = this.buildSignedActionTxV1(activeAction, blockhash, tightCu)
         }
       }
 
@@ -524,6 +595,7 @@ export class ToroKeeperRunner {
         netProfitLamports: action.profitability.netProfitLamports.toString(),
         simulatedOk: sim.ok,
         unitsConsumed: sim.unitsConsumed,
+        computeUnitLimit: built.computeUnitLimit,
         submitted: false,
         isMaintenance: action.isMaintenance,
         usedV20Fallback,
@@ -572,6 +644,15 @@ export class ToroKeeperRunner {
             }
             if (action.isMaintenance) {
               this.maintenanceCooldownUntilMs.set(qKey, nowMs + maintenanceCooldownMs)
+            }
+            if (
+              action.kind === 'crank_harvest_and_burn' ||
+              action.kind === 'wrap_crank_harvest_and_burn' ||
+              action.kind === 'crank_60_40'
+            ) {
+              this.discoveryCache.invalidateWithheldMint()
+            } else if (action.kind === 'handle_graph' && action.graphMode === GRAPH_MODE_WIDTH_EXPAND) {
+              this.discoveryCache.invalidateGraphEdges()
             }
           } catch (err) {
             report.error = err instanceof Error ? err.message : String(err)

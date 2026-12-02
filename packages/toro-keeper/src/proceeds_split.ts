@@ -61,6 +61,13 @@ export interface ProceedsSplitLedgerEntry {
   sentLamports: string
 }
 
+export interface PendingProceedsSplitFlushTx {
+  signature: string
+  sendLamports: string
+  lastValidBlockHeight: number
+  submittedAt: string
+}
+
 export interface ProceedsSplitLedgerState {
   version: string
   source: string
@@ -76,6 +83,7 @@ export interface ProceedsSplitLedgerState {
   txCount: number
   seenSignatures: string[]
   recentEntries: ProceedsSplitLedgerEntry[]
+  pendingFlushTx?: PendingProceedsSplitFlushTx
 }
 
 export interface AccrueCrankSplitResult {
@@ -213,6 +221,42 @@ function writeLedgerAtomic(statePath: string, state: ProceedsSplitLedgerState): 
   fs.renameSync(tmpPath, statePath)
 }
 
+const LOCK_STALE_MS = 30_000
+
+function acquireLedgerLock(statePath: string): (() => void) | null {
+  const dir = path.dirname(statePath)
+  fs.mkdirSync(dir, { recursive: true })
+  const lockPath = `${statePath}.lock`
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600)
+      fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`)
+      fs.closeSync(fd)
+      return () => {
+        try {
+          fs.unlinkSync(lockPath)
+        } catch {
+          // Lock already removed
+        }
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code !== 'EEXIST') return null
+      try {
+        const stat = fs.statSync(lockPath)
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath)
+          continue
+        }
+      } catch {
+        continue
+      }
+      return null
+    }
+  }
+  return null
+}
+
 function loadLedgerFromDisk(statePath: string, recipient: PublicKey, bps: number): ProceedsSplitLedgerState {
   try {
     if (!fs.existsSync(statePath)) return emptyLedgerState(recipient, bps)
@@ -225,6 +269,21 @@ function loadLedgerFromDisk(statePath: string, recipient: PublicKey, bps: number
       ? parsed.seenSignatures.filter((s): s is string => typeof s === 'string' && s.length > 0).slice(-MAX_SEEN_SIGNATURES)
       : []
     const recent = Array.isArray(parsed.recentEntries) ? parsed.recentEntries.slice(-MAX_RECENT_ENTRIES) : []
+    const rawPendingTx = parsed.pendingFlushTx
+    const pendingFlushTx: PendingProceedsSplitFlushTx | undefined =
+      rawPendingTx &&
+      typeof rawPendingTx.signature === 'string' &&
+      rawPendingTx.signature.length > 0 &&
+      typeof rawPendingTx.lastValidBlockHeight === 'number' &&
+      Number.isFinite(rawPendingTx.lastValidBlockHeight)
+        ? {
+            signature: rawPendingTx.signature,
+            sendLamports: toBigIntSafe(rawPendingTx.sendLamports).toString(),
+            lastValidBlockHeight: rawPendingTx.lastValidBlockHeight,
+            submittedAt:
+              typeof rawPendingTx.submittedAt === 'string' ? rawPendingTx.submittedAt : new Date().toISOString(),
+          }
+        : undefined
     return {
       version: PROCEEDS_SPLIT_LEDGER_VERSION,
       source: 'program-keeper',
@@ -240,6 +299,7 @@ function loadLedgerFromDisk(statePath: string, recipient: PublicKey, bps: number
       txCount: typeof parsed.txCount === 'number' && Number.isFinite(parsed.txCount) ? parsed.txCount : 0,
       seenSignatures: seen,
       recentEntries: recent,
+      ...(pendingFlushTx ? { pendingFlushTx } : {}),
     }
   } catch {
     return emptyLedgerState(recipient, bps)
@@ -311,69 +371,87 @@ export class ProceedsSplitTracker {
         pendingLamports: this.getPendingLamports(),
       }
     }
-    if (this.state.seenSignatures.includes(sig)) {
+    const needLock = !params.dryRun && Boolean(this.statePath)
+    const releaseLock = needLock && this.statePath ? acquireLedgerLock(this.statePath) : null
+    if (needLock && !releaseLock) {
       return {
         accrued: false,
-        duplicate: true,
+        duplicate: false,
         grossLamports: 0n,
         splitLamports: 0n,
         pendingLamports: this.getPendingLamports(),
       }
     }
-    const splitLamports = computeProceedsSplitLamports(params.grossLamports, this.bps)
-    if (params.grossLamports <= 0n || splitLamports <= 0n) {
-      return {
-        accrued: false,
-        duplicate: false,
-        grossLamports: params.grossLamports > 0n ? params.grossLamports : 0n,
-        splitLamports: 0n,
-        pendingLamports: this.getPendingLamports(),
-      }
-    }
-
-    const nextGross = toBigIntSafe(this.state.totalGrossLamports) + params.grossLamports
-    const nextSplitDue = toBigIntSafe(this.state.totalSplitDueLamports) + splitLamports
-    const nextPending = toBigIntSafe(this.state.pendingLamports) + splitLamports
-    const nowIso = new Date().toISOString()
-
-    const nextState: ProceedsSplitLedgerState = {
-      ...this.state,
-      recipient: this.recipient.toBase58(),
-      bps: this.bps,
-      updatedAt: nowIso,
-      totalGrossLamports: nextGross.toString(),
-      totalSplitDueLamports: nextSplitDue.toString(),
-      pendingLamports: nextPending.toString(),
-      pendingSol: roundSol(nextPending),
-      txCount: this.state.txCount + 1,
-      seenSignatures: [...this.state.seenSignatures, sig].slice(-MAX_SEEN_SIGNATURES),
-      recentEntries: [
-        ...this.state.recentEntries,
-        {
-          ts: nowIso,
-          kind: params.kind,
-          targetAccount: params.targetAccount,
-          signature: sig,
-          grossLamports: params.grossLamports.toString(),
-          splitDueLamports: splitLamports.toString(),
-          sentLamports: '0',
-        },
-      ].slice(-MAX_RECENT_ENTRIES),
-    }
-
-    if (!params.dryRun) {
-      this.state = nextState
+    try {
       if (this.statePath) {
-        writeLedgerAtomic(this.statePath, this.state)
+        this.state = loadLedgerFromDisk(this.statePath, this.recipient, this.bps)
       }
-    }
+      if (this.state.seenSignatures.includes(sig)) {
+        return {
+          accrued: false,
+          duplicate: true,
+          grossLamports: 0n,
+          splitLamports: 0n,
+          pendingLamports: this.getPendingLamports(),
+        }
+      }
+      const splitLamports = computeProceedsSplitLamports(params.grossLamports, this.bps)
+      if (params.grossLamports <= 0n || splitLamports <= 0n) {
+        return {
+          accrued: false,
+          duplicate: false,
+          grossLamports: params.grossLamports > 0n ? params.grossLamports : 0n,
+          splitLamports: 0n,
+          pendingLamports: this.getPendingLamports(),
+        }
+      }
 
-    return {
-      accrued: true,
-      duplicate: false,
-      grossLamports: params.grossLamports,
-      splitLamports,
-      pendingLamports: nextPending,
+      const nextGross = toBigIntSafe(this.state.totalGrossLamports) + params.grossLamports
+      const nextSplitDue = toBigIntSafe(this.state.totalSplitDueLamports) + splitLamports
+      const nextPending = toBigIntSafe(this.state.pendingLamports) + splitLamports
+      const nowIso = new Date().toISOString()
+
+      const nextState: ProceedsSplitLedgerState = {
+        ...this.state,
+        recipient: this.recipient.toBase58(),
+        bps: this.bps,
+        updatedAt: nowIso,
+        totalGrossLamports: nextGross.toString(),
+        totalSplitDueLamports: nextSplitDue.toString(),
+        pendingLamports: nextPending.toString(),
+        pendingSol: roundSol(nextPending),
+        txCount: this.state.txCount + 1,
+        seenSignatures: [...this.state.seenSignatures, sig].slice(-MAX_SEEN_SIGNATURES),
+        recentEntries: [
+          ...this.state.recentEntries,
+          {
+            ts: nowIso,
+            kind: params.kind,
+            targetAccount: params.targetAccount,
+            signature: sig,
+            grossLamports: params.grossLamports.toString(),
+            splitDueLamports: splitLamports.toString(),
+            sentLamports: '0',
+          },
+        ].slice(-MAX_RECENT_ENTRIES),
+      }
+
+      if (!params.dryRun) {
+        this.state = nextState
+        if (this.statePath) {
+          writeLedgerAtomic(this.statePath, this.state)
+        }
+      }
+
+      return {
+        accrued: true,
+        duplicate: false,
+        grossLamports: params.grossLamports,
+        splitLamports,
+        pendingLamports: nextPending,
+      }
+    } finally {
+      releaseLock?.()
     }
   }
 
@@ -386,6 +464,48 @@ export class ProceedsSplitTracker {
    * - Zero state mutations when `execute === false`.
    */
   public async maybeFlush(params: {
+    connection: Connection
+    signer: Keypair
+    floorSol: number
+    solUsd: number
+    execute: boolean
+  }): Promise<ProceedsSplitFlushResult> {
+    // Dry-run MUST never create or unlink lockfiles on disk (zero filesystem mutation / zero race with live daemon).
+    const needLock = params.execute && Boolean(this.statePath)
+    const releaseLock = needLock && this.statePath ? acquireLedgerLock(this.statePath) : null
+    if (needLock && !releaseLock) {
+      const pendingCur = this.getPendingLamports()
+      return {
+        action: 'send_failed',
+        execute: params.execute,
+        recipient: this.recipient.toBase58(),
+        solUsd: params.solUsd,
+        minUsd: this.minUsd,
+        minSendLamports: computeProceedsSplitMinSendLamports(params.solUsd, this.minUsd),
+        pendingBeforeLamports: pendingCur,
+        sendLamports: 0n,
+        pendingAfterLamports: pendingCur,
+        simOk: false,
+        broadcast: false,
+        unitsConsumed: 0,
+        wireBytes: 0,
+        payerBeforeLamports: 0n,
+        payerAfterLamports: 0n,
+        recipientDeltaLamports: 0n,
+        error: 'Proceeds split ledger locked by another active flush',
+      }
+    }
+    try {
+      if (this.statePath) {
+        this.state = loadLedgerFromDisk(this.statePath, this.recipient, this.bps)
+      }
+      return await this.maybeFlushUnlocked(params)
+    } finally {
+      releaseLock?.()
+    }
+  }
+
+  private async maybeFlushUnlocked(params: {
     connection: Connection
     signer: Keypair
     floorSol: number
@@ -418,6 +538,117 @@ export class ProceedsSplitTracker {
       recipientDeltaLamports: 0n,
       ...overrides,
     })
+
+    const commitFlushedAmount = (
+      signature: string,
+      flushedLamports: bigint,
+      meta: {
+        unitsConsumed: number
+        wireBytes: number
+        payerBeforeLamports: bigint
+        payerAfterLamports: bigint
+        recipientDeltaLamports: bigint
+      },
+    ): ProceedsSplitFlushResult => {
+      const curPending = this.getPendingLamports()
+      const nextPending = curPending > flushedLamports ? curPending - flushedLamports : 0n
+      const nextSent = toBigIntSafe(this.state.totalSentLamports) + flushedLamports
+      const nowIso = new Date().toISOString()
+
+      const { pendingFlushTx: _cleared, ...restState } = this.state
+      this.state = {
+        ...restState,
+        updatedAt: nowIso,
+        totalSentLamports: nextSent.toString(),
+        totalSentSol: roundSol(nextSent),
+        pendingLamports: nextPending.toString(),
+        pendingSol: roundSol(nextPending),
+        recentEntries: [
+          ...this.state.recentEntries,
+          {
+            ts: nowIso,
+            kind: 'proceeds_split_flush',
+            targetAccount: recipientStr,
+            signature,
+            grossLamports: '0',
+            splitDueLamports: '0',
+            sentLamports: flushedLamports.toString(),
+          },
+        ].slice(-MAX_RECENT_ENTRIES),
+      }
+      if (this.statePath) {
+        writeLedgerAtomic(this.statePath, this.state)
+      }
+
+      return base('flushed_live', {
+        sendLamports: flushedLamports,
+        pendingAfterLamports: nextPending,
+        simOk: true,
+        broadcast: true,
+        signature,
+        ...meta,
+      })
+    }
+
+    // Reconcile any previously submitted in-flight flush tx BEFORE sending another transfer!
+    if (params.execute && this.state.pendingFlushTx) {
+      const inflight = this.state.pendingFlushTx
+      const inflightLamports = toBigIntSafe(inflight.sendLamports)
+      if (typeof params.connection.getSignatureStatuses === 'function') {
+        try {
+          const statuses = await params.connection.getSignatureStatuses([inflight.signature], {
+            searchTransactionHistory: true,
+          })
+          const st = statuses?.value?.[0]
+          if (
+            st &&
+            st.err === null &&
+            (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')
+          ) {
+            return commitFlushedAmount(inflight.signature, inflightLamports, {
+              unitsConsumed: 0,
+              wireBytes: 0,
+              payerBeforeLamports: 0n,
+              payerAfterLamports: 0n,
+              recipientDeltaLamports: inflightLamports,
+            })
+          }
+          if (st && st.err !== null) {
+            const { pendingFlushTx: _dropped, ...rest } = this.state
+            this.state = rest
+            if (this.statePath) writeLedgerAtomic(this.statePath, this.state)
+          } else {
+            const curBh =
+              typeof params.connection.getBlockHeight === 'function'
+                ? await params.connection.getBlockHeight('confirmed').catch(() => 0)
+                : 0
+            if (curBh > inflight.lastValidBlockHeight && inflight.lastValidBlockHeight > 0) {
+              const { pendingFlushTx: _expired, ...rest } = this.state
+              this.state = rest
+              if (this.statePath) writeLedgerAtomic(this.statePath, this.state)
+            } else {
+              return base('send_failed', {
+                sendLamports: inflightLamports,
+                signature: inflight.signature,
+                error: `Previous proceeds split flush ${inflight.signature} still in flight (valid <= ${inflight.lastValidBlockHeight})`,
+              })
+            }
+          }
+        } catch (err) {
+          return base('send_failed', {
+            sendLamports: inflightLamports,
+            signature: inflight.signature,
+            error: `Failed to verify pending flush ${inflight.signature}: ${err instanceof Error ? err.message : String(err)}`,
+          })
+        }
+      } else {
+        return base('send_failed', {
+          sendLamports: inflightLamports,
+          signature: inflight.signature,
+          error: `Pending flush ${inflight.signature} cannot be verified without getSignatureStatuses`,
+        })
+      }
+    }
 
     if (this.bps <= 0 || pendingBefore <= 0n) {
       return base('nothing_pending')
@@ -543,6 +774,15 @@ export class ProceedsSplitTracker {
       })
     }
 
+    const commitFlushedLedger = (signature: string): ProceedsSplitFlushResult =>
+      commitFlushedAmount(signature, sendLamports, {
+        unitsConsumed: cu,
+        wireBytes: wireBytes.length,
+        payerBeforeLamports: payerBeforeLam,
+        payerAfterLamports: payerAfterLam,
+        recipientDeltaLamports: recipientDeltaLam,
+      })
+
     let submittedSig: string | undefined
     try {
       const signature = await params.connection.sendRawTransaction(wireBytes, {
@@ -550,57 +790,57 @@ export class ProceedsSplitTracker {
         preflightCommitment: 'confirmed',
       })
       submittedSig = signature
+      // Persist in-flight flush signature BEFORE waiting on confirmTransaction so a crash or
+      // confirm timeout can NEVER double-send the same split transfer on retry!
+      this.state = {
+        ...this.state,
+        pendingFlushTx: {
+          signature,
+          sendLamports: sendLamports.toString(),
+          lastValidBlockHeight: bh.lastValidBlockHeight,
+          submittedAt: new Date().toISOString(),
+        },
+      }
+      if (this.statePath) {
+        writeLedgerAtomic(this.statePath, this.state)
+      }
       const conf = await params.connection.confirmTransaction(
         { signature, blockhash: bh.blockhash, lastValidBlockHeight: bh.lastValidBlockHeight },
         'confirmed',
       )
       if (conf?.value?.err) {
+        const { pendingFlushTx: _failed, ...rest } = this.state
+        this.state = rest
+        if (this.statePath) writeLedgerAtomic(this.statePath, this.state)
         throw new Error(`Confirmed transaction failed on-chain: ${JSON.stringify(conf.value.err)}`)
       }
 
-      // Delta-subtraction debit (preserves any concurrent balance safely)
-      const curPending = this.getPendingLamports()
-      const nextPending = curPending > sendLamports ? curPending - sendLamports : 0n
-      const nextSent = toBigIntSafe(this.state.totalSentLamports) + sendLamports
-      const nowIso = new Date().toISOString()
-
-      this.state = {
-        ...this.state,
-        updatedAt: nowIso,
-        totalSentLamports: nextSent.toString(),
-        totalSentSol: roundSol(nextSent),
-        pendingLamports: nextPending.toString(),
-        pendingSol: roundSol(nextPending),
-        recentEntries: [
-          ...this.state.recentEntries,
-          {
-            ts: nowIso,
-            kind: 'proceeds_split_flush',
-            targetAccount: recipientStr,
-            signature,
-            grossLamports: '0',
-            splitDueLamports: '0',
-            sentLamports: sendLamports.toString(),
-          },
-        ].slice(-MAX_RECENT_ENTRIES),
-      }
-      if (this.statePath) {
-        writeLedgerAtomic(this.statePath, this.state)
-      }
-
-      return base('flushed_live', {
-        sendLamports,
-        pendingAfterLamports: nextPending,
-        simOk: true,
-        broadcast: true,
-        signature,
-        unitsConsumed: cu,
-        wireBytes: wireBytes.length,
-        payerBeforeLamports: payerBeforeLam,
-        payerAfterLamports: payerAfterLam,
-        recipientDeltaLamports: recipientDeltaLam,
-      })
+      return commitFlushedLedger(signature)
     } catch (err) {
+      // If confirmTransaction timed out or threw transiently after sendRawTransaction succeeded,
+      // check final on-chain status once so a landed SOL transfer is never double-sent next cycle!
+      if (submittedSig && typeof params.connection.getSignatureStatuses === 'function') {
+        try {
+          const statuses = await params.connection.getSignatureStatuses([submittedSig], {
+            searchTransactionHistory: true,
+          })
+          const st = statuses?.value?.[0]
+          if (
+            st &&
+            st.err === null &&
+            (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')
+          ) {
+            return commitFlushedLedger(submittedSig)
+          }
+          if (st && st.err !== null) {
+            const { pendingFlushTx: _errored, ...rest } = this.state
+            this.state = rest
+            if (this.statePath) writeLedgerAtomic(this.statePath, this.state)
+          }
+        } catch {
+          // Preserve pendingFlushTx on disk + original send/confirm error below
+        }
+      }
       return base('send_failed', {
         sendLamports,
         simOk: true,

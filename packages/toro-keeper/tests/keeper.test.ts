@@ -1812,17 +1812,25 @@ describe('Wave B: P1-1..P1-4, P1-7, P3-4, v2.1 disc 31 & trailing ManagedPairs',
     expect(c6040.v20FallbackInstructions![0]!.data[1]).toBe(0) // harvestWithheldMint = false on v2.0 fallback
   })
 
-  test('CLI parses Wave B flags (--no-wl-maintenance, --no-v21, --maintenance-cooldown-ms) fail-closed', () => {
+  test('CLI parses external +EV default and --operator-maintenance / --no-wl-maintenance / --no-v21 flags fail-closed', () => {
+    // External default is strictly +EV (allowWlMaintenanceCranks: false) so third-party bots never burn SOL on 0-bounty maintenance
     const def = parseCliArgs([], {})
-    expect(def.allowWlMaintenanceCranks).toBe(true)
+    expect(def.allowWlMaintenanceCranks).toBe(false)
     expect(def.enableV21Extensions).toBe(true)
     expect(def.maintenanceCooldownMs).toBe(120_000)
+
+    const opFlag = parseCliArgs(['--operator-maintenance'], {})
+    expect(opFlag.allowWlMaintenanceCranks).toBe(true)
+
+    const opEnv = parseCliArgs([], { TORO_OPERATOR_MAINTENANCE: '1' })
+    expect(opEnv.allowWlMaintenanceCranks).toBe(true)
 
     const custom = parseCliArgs(['--no-wl-maintenance', '--no-v21', '--maintenance-cooldown-ms', '30000'], {})
     expect(custom.allowWlMaintenanceCranks).toBe(false)
     expect(custom.enableV21Extensions).toBe(false)
     expect(custom.maintenanceCooldownMs).toBe(30_000)
 
+    expect(() => parseCliArgs(['--operator-maintenance', '--no-wl-maintenance'], {})).toThrow()
     expect(() => parseCliArgs(['--maintenance-cooldown-ms', '500'], {})).toThrow()
   })
 

@@ -1,4 +1,3 @@
-import bs58 from 'bs58'
 import { Connection, PublicKey } from '@solana/web3.js'
 import {
   AccountState,
@@ -132,6 +131,12 @@ export interface DecodedLaunchedLst {
   bump: number
   hasManagedPair: boolean
   transferHookEnabled: boolean
+  /** v2.2 bit flags @ acct offset 427 (0x01 = PDA owns StakePool manager, 0x02 = initialized) */
+  poolFeeFlags?: number
+  /** v2.2 realtime StakePool SolDeposit/StakeDeposit fee (bps @ acct offset 428) */
+  solDepositFeeBps?: number
+  /** v2.2 epoch-bounded StakePool SolWithdrawal/StakeWithdrawal fee (bps @ acct offset 430) */
+  solWithdrawalFeeBps?: number
   transferFeeLeverMode?: number
   twapLastCrankTs?: bigint
   twapMinObsSpacingSecs?: number
@@ -360,6 +365,8 @@ export interface MintWithheldSummary {
   transferFeeBps: number
   /** Active epoch-resolved transfer fee in bps for the current epoch. */
   activeFeeBps?: number
+  /** Active epoch-resolved Token-2022 maximumFee cap for the current epoch. */
+  activeMaxFee?: bigint
   /** Scheduled newerTransferFee in bps (takes effect at newerEpoch). */
   scheduledFeeBps?: number
   /** Solana epoch at which scheduledFeeBps activates (0n if no TransferFeeConfig). */
@@ -374,6 +381,7 @@ export interface MintWithheldSummary {
 export interface DecodedStakePoolState {
   address: PublicKey
   owner: PublicKey
+  manager?: PublicKey
   totalLamports: bigint
   poolTokenSupply: bigint
   lastUpdateEpoch?: bigint
@@ -402,6 +410,8 @@ export interface DiscoveredProtocolState {
   mintSafety?: Map<string, MintSafetySnapshot>
   /** Optional keeper-owned token account balances (populated when discoverProtocolAccounts receives options.keeper) */
   keeperTokenBalances?: Map<string, bigint>
+  /** Optional keeper native SOL balance folded into batched discovery (0 extra getBalance RPCs) */
+  keeperBalanceLamports?: bigint
 }
 
 // =============================================================================
@@ -541,6 +551,9 @@ export function decodeLaunchedLst(address: PublicKey, raw: Uint8Array): DecodedL
     bump: buf.readUInt8(424),
     hasManagedPair: buf.readUInt8(425) !== 0,
     transferHookEnabled: buf.readUInt8(426) !== 0,
+    poolFeeFlags: buf.readUInt8(427),
+    solDepositFeeBps: buf.readUInt16LE(428),
+    solWithdrawalFeeBps: buf.readUInt16LE(430),
     ...(hasFull
       ? {
           transferFeeLeverMode: buf.readUInt8(478),
@@ -1019,25 +1032,100 @@ export function buildMemberMintMap(state: Pick<DiscoveredProtocolState, 'launche
 }
 
 // =============================================================================
-// Live RPC Program Auto-Discovery (`getProgramAccounts` + Batched Enrichment)
+// Live RPC Program Auto-Discovery (Merged GPA + TTL Cache + Batched Enrichment)
 // =============================================================================
 
-async function fetchAccountsByDisc(
-  connection: Connection,
-  programId: PublicKey,
-  disc: Uint8Array,
-): Promise<Array<{ pubkey: PublicKey; data: Buffer }>> {
-  const accounts = await connection.getProgramAccounts(programId, {
-    commitment: 'confirmed',
-    filters: [{ memcmp: { offset: 0, bytes: bs58.encode(disc) } }],
-  })
-  return accounts.map((a) => ({ pubkey: a.pubkey, data: toBuffer(a.account.data) }))
+export const DEFAULT_PROGRAM_GPA_TTL_MS = 60_000
+export const DEFAULT_WITHHELD_GPA_TTL_MS = 60_000
+export const DEFAULT_GRAPH_EDGE_TTL_MS = 300_000
+export const DEFAULT_EPOCH_INFO_TTL_MS = 60_000
+
+export interface DiscoveryCacheOptions {
+  /** TTL for full program getProgramAccounts topology scan (default 60_000 ms). */
+  programGpaTtlMs?: number
+  /** TTL for Token-2022 withheld-holder getProgramAccounts scans (default 60_000 ms). */
+  withheldGpaTtlMs?: number
+  /** TTL for ManagedPair external Orca NFT getTokenAccountsByOwner scans (default 300_000 ms). */
+  graphEdgeTtlMs?: number
+  /** TTL for getEpochInfo calls (default 60_000 ms; live slot updates free via context.slot). */
+  epochInfoTtlMs?: number
+}
+
+export interface CachedGraphEdgeCandidate {
+  pairAddress: PublicKey
+  positionTokenAccount: PublicKey
+  positionPda: PublicKey
+}
+
+export interface DiscoveryCache {
+  programGpaTtlMs: number
+  withheldGpaTtlMs: number
+  graphEdgeTtlMs: number
+  epochInfoTtlMs: number
+  programGpaFetchedAtMs: number
+  knownProgramAccountKeys: PublicKey[]
+  withheldGpaFetchedAtMs: number
+  withheldSourcesByMint: Map<string, WithheldSourceAccount[]>
+  graphEdgeFetchedAtMs: number
+  graphEdgeCandidates: CachedGraphEdgeCandidate[]
+  scannedGraphPairKeys: Set<string>
+  epochInfoFetchedAtMs: number
+  cachedEpochInfo?: { epoch: number; absoluteSlot: number }
+  rentExempt0?: number
+  /** Forces immediate T22 withheld refresh for one mint (or all mints when omitted) on the next cycle. */
+  invalidateWithheldMint(mintBase58?: string): void
+  /** Forces immediate ManagedPair external bridge NFT rescan on the next cycle. */
+  invalidateGraphEdges(): void
+  /** Forces immediate unfiltered toroWtvp GPA topology rescan on the next cycle. */
+  invalidateProgramTopology(): void
+}
+
+export function createDiscoveryCache(options: DiscoveryCacheOptions = {}): DiscoveryCache {
+  const cache: DiscoveryCache = {
+    programGpaTtlMs: options.programGpaTtlMs ?? DEFAULT_PROGRAM_GPA_TTL_MS,
+    withheldGpaTtlMs: options.withheldGpaTtlMs ?? DEFAULT_WITHHELD_GPA_TTL_MS,
+    graphEdgeTtlMs: options.graphEdgeTtlMs ?? DEFAULT_GRAPH_EDGE_TTL_MS,
+    epochInfoTtlMs: options.epochInfoTtlMs ?? DEFAULT_EPOCH_INFO_TTL_MS,
+    programGpaFetchedAtMs: 0,
+    knownProgramAccountKeys: [],
+    withheldGpaFetchedAtMs: 0,
+    withheldSourcesByMint: new Map(),
+    graphEdgeFetchedAtMs: 0,
+    graphEdgeCandidates: [],
+    scannedGraphPairKeys: new Set(),
+    epochInfoFetchedAtMs: 0,
+    cachedEpochInfo: undefined,
+    rentExempt0: undefined,
+    invalidateWithheldMint(mintBase58?: string) {
+      if (mintBase58) {
+        cache.withheldSourcesByMint.delete(mintBase58)
+      } else {
+        cache.withheldSourcesByMint.clear()
+        cache.withheldGpaFetchedAtMs = 0
+      }
+    },
+    invalidateGraphEdges() {
+      cache.graphEdgeFetchedAtMs = 0
+      cache.scannedGraphPairKeys.clear()
+    },
+    invalidateProgramTopology() {
+      cache.programGpaFetchedAtMs = 0
+      cache.knownProgramAccountKeys = []
+    },
+  }
+  return cache
+}
+
+interface BatchAccountEntry {
+  owner: PublicKey
+  data: Buffer
+  lamports: number
 }
 
 async function batchGetMultipleAccounts(
   connection: Connection,
   pubkeys: PublicKey[],
-): Promise<Map<string, { owner: PublicKey; data: Buffer }>> {
+): Promise<{ accounts: Map<string, BatchAccountEntry>; contextSlot?: number }> {
   const unique: PublicKey[] = []
   const seen = new Set<string>()
   for (const pk of pubkeys) {
@@ -1047,20 +1135,35 @@ async function batchGetMultipleAccounts(
       unique.push(pk)
     }
   }
-  const result = new Map<string, { owner: PublicKey; data: Buffer }>()
+  const accounts = new Map<string, BatchAccountEntry>()
+  let contextSlot: number | undefined
   const CHUNK_SIZE = 100
+  const hasAndContext = typeof connection.getMultipleAccountsInfoAndContext === 'function'
   for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
     const slice = unique.slice(i, i + CHUNK_SIZE)
-    const infos = await connection.getMultipleAccountsInfo(slice, 'confirmed')
+    let infos: Array<{ owner: PublicKey; data: Buffer | Uint8Array; lamports: number } | null>
+    if (hasAndContext) {
+      const res = await connection.getMultipleAccountsInfoAndContext(slice, 'confirmed')
+      if (typeof res.context?.slot === 'number') {
+        contextSlot = contextSlot === undefined ? res.context.slot : Math.max(contextSlot, res.context.slot)
+      }
+      infos = res.value
+    } else {
+      infos = await connection.getMultipleAccountsInfo(slice, 'confirmed')
+    }
     for (let j = 0; j < slice.length; j += 1) {
       const pk = slice[j]
       const info = infos[j]
-      if (pk && info && info.data.length > 0) {
-        result.set(pk.toBase58(), { owner: info.owner, data: toBuffer(info.data) })
+      if (pk && info) {
+        accounts.set(pk.toBase58(), {
+          owner: info.owner,
+          data: toBuffer(info.data),
+          lamports: info.lamports ?? 0,
+        })
       }
     }
   }
-  return result
+  return { accounts, contextSlot }
 }
 
 export function decodeStakePoolState(
@@ -1075,6 +1178,7 @@ export function decodeStakePoolState(
   return {
     address,
     owner,
+    manager: readPubkey(buf, 1),
     totalLamports: buf.readBigUInt64LE(258),
     poolTokenSupply: buf.readBigUInt64LE(266),
     lastUpdateEpoch: buf.length >= 282 ? buf.readBigUInt64LE(274) : undefined,
@@ -1084,39 +1188,81 @@ export function decodeStakePoolState(
 export function resolveTransferFeeSchedule(
   feeCfg: ReturnType<typeof getTransferFeeConfig>,
   currentEpoch?: number,
-): { activeFeeBps: number; scheduledFeeBps: number; newerEpoch: bigint } {
+): { activeFeeBps: number; activeMaxFee: bigint; scheduledFeeBps: number; newerEpoch: bigint } {
   if (!feeCfg) {
-    return { activeFeeBps: 0, scheduledFeeBps: 0, newerEpoch: 0n }
+    return { activeFeeBps: 0, activeMaxFee: 0n, scheduledFeeBps: 0, newerEpoch: 0n }
   }
   const newerEpoch = feeCfg.newerTransferFee.epoch
   const scheduledFeeBps = feeCfg.newerTransferFee.transferFeeBasisPoints
+  const useNewer = currentEpoch !== undefined ? BigInt(currentEpoch) >= newerEpoch : false
   const activeFeeBps =
     currentEpoch !== undefined
-      ? BigInt(currentEpoch) >= newerEpoch
+      ? useNewer
         ? feeCfg.newerTransferFee.transferFeeBasisPoints
         : feeCfg.olderTransferFee.transferFeeBasisPoints
       : Math.max(feeCfg.olderTransferFee.transferFeeBasisPoints, feeCfg.newerTransferFee.transferFeeBasisPoints)
-  return { activeFeeBps, scheduledFeeBps, newerEpoch }
+  const activeMaxFee =
+    currentEpoch !== undefined
+      ? useNewer
+        ? feeCfg.newerTransferFee.maximumFee
+        : feeCfg.olderTransferFee.maximumFee
+      : feeCfg.newerTransferFee.maximumFee >= feeCfg.olderTransferFee.maximumFee
+        ? feeCfg.newerTransferFee.maximumFee
+        : feeCfg.olderTransferFee.maximumFee
+  return { activeFeeBps, activeMaxFee, scheduledFeeBps, newerEpoch }
 }
 
-export async function scanMintWithheldAccounts(
+export async function scanMintWithheldSourceAccounts(
   connection: Connection,
   mint: PublicKey,
-  currentEpoch?: number,
-): Promise<MintWithheldSummary | null> {
-  const [mintInfo, rawAccounts] = await Promise.all([
-    connection.getAccountInfo(mint, 'confirmed'),
-    connection.getProgramAccounts(TOKEN_2022_PROGRAM_ID, {
-      commitment: 'confirmed',
-      filters: [{ memcmp: { offset: 0, bytes: mint.toBase58() } }],
-    }),
-  ])
-  if (!mintInfo || !mintInfo.owner.equals(TOKEN_2022_PROGRAM_ID)) return null
+): Promise<WithheldSourceAccount[]> {
+  const rawAccounts = await connection.getProgramAccounts(TOKEN_2022_PROGRAM_ID, {
+    commitment: 'confirmed',
+    filters: [{ memcmp: { offset: 0, bytes: mint.toBase58() } }],
+  })
+  const sourceAccounts: WithheldSourceAccount[] = []
+  for (const row of rawAccounts) {
+    try {
+      const unpacked = unpackAccount(row.pubkey, row.account, TOKEN_2022_PROGRAM_ID)
+      const feeAmt = getTransferFeeAmount(unpacked)
+      if (feeAmt && feeAmt.withheldAmount > 0n) {
+        sourceAccounts.push({
+          address: row.pubkey,
+          owner: unpacked.owner,
+          withheldAmount: feeAmt.withheldAmount,
+        })
+      }
+    } catch {
+      // Skip non-standard or closed account gracefully
+    }
+  }
+  sourceAccounts.sort((a, b) => {
+    if (a.withheldAmount !== b.withheldAmount) return a.withheldAmount > b.withheldAmount ? -1 : 1
+    return a.address.toBase58().localeCompare(b.address.toBase58())
+  })
+  return sourceAccounts
+}
 
-  const unpackedMint = unpackMint(mint, mintInfo, TOKEN_2022_PROGRAM_ID)
+export function buildMintWithheldSummaryFromAccount(
+  mint: PublicKey,
+  mintEntry: { owner: PublicKey; data: Buffer; lamports?: number },
+  sourceAccounts: WithheldSourceAccount[],
+  currentEpoch?: number,
+): MintWithheldSummary | null {
+  if (!mintEntry.owner.equals(TOKEN_2022_PROGRAM_ID) || mintEntry.data.length === 0) return null
+  const unpackedMint = unpackMint(
+    mint,
+    {
+      data: mintEntry.data,
+      executable: false,
+      lamports: mintEntry.lamports ?? 0,
+      owner: mintEntry.owner,
+    },
+    TOKEN_2022_PROGRAM_ID,
+  )
   const feeCfg = getTransferFeeConfig(unpackedMint)
   const mintWithheld = feeCfg?.withheldAmount ?? 0n
-  const { activeFeeBps, scheduledFeeBps, newerEpoch } = resolveTransferFeeSchedule(feeCfg, currentEpoch)
+  const { activeFeeBps, activeMaxFee, scheduledFeeBps, newerEpoch } = resolveTransferFeeSchedule(feeCfg, currentEpoch)
   const transferFeeBps = activeFeeBps
 
   const permanentDelegate = getPermanentDelegate(unpackedMint)
@@ -1134,32 +1280,14 @@ export async function scanMintWithheldAccounts(
     hasNonTransferable: Boolean(nonTransferable),
     hasFrozenDefaultState: defaultState?.state === AccountState.Frozen,
     activeFeeBps,
+    activeMaxFee,
     transferHookProgramId: hookProgram,
   }
 
-  const sourceAccounts: WithheldSourceAccount[] = []
   let accWithheldTotal = 0n
-  for (const row of rawAccounts) {
-    try {
-      const unpacked = unpackAccount(row.pubkey, row.account, TOKEN_2022_PROGRAM_ID)
-      const feeAmt = getTransferFeeAmount(unpacked)
-      if (feeAmt && feeAmt.withheldAmount > 0n) {
-        sourceAccounts.push({
-          address: row.pubkey,
-          owner: unpacked.owner,
-          withheldAmount: feeAmt.withheldAmount,
-        })
-        accWithheldTotal += feeAmt.withheldAmount
-      }
-    } catch {
-      // Skip non-standard or closed account gracefully
-    }
+  for (const s of sourceAccounts) {
+    accWithheldTotal += s.withheldAmount
   }
-
-  sourceAccounts.sort((a, b) => {
-    if (a.withheldAmount !== b.withheldAmount) return a.withheldAmount > b.withheldAmount ? -1 : 1
-    return a.address.toBase58().localeCompare(b.address.toBase58())
-  })
 
   return {
     mint,
@@ -1167,6 +1295,7 @@ export async function scanMintWithheldAccounts(
     supply: unpackedMint.supply,
     transferFeeBps,
     activeFeeBps,
+    activeMaxFee,
     scheduledFeeBps,
     newerEpoch,
     mintWithheld,
@@ -1174,6 +1303,24 @@ export async function scanMintWithheldAccounts(
     totalHarvestable: mintWithheld + accWithheldTotal,
     safetySnapshot,
   }
+}
+
+export async function scanMintWithheldAccounts(
+  connection: Connection,
+  mint: PublicKey,
+  currentEpoch?: number,
+): Promise<MintWithheldSummary | null> {
+  const [mintInfo, sourceAccounts] = await Promise.all([
+    connection.getAccountInfo(mint, 'confirmed'),
+    scanMintWithheldSourceAccounts(connection, mint),
+  ])
+  if (!mintInfo || !mintInfo.owner.equals(TOKEN_2022_PROGRAM_ID)) return null
+  return buildMintWithheldSummaryFromAccount(
+    mint,
+    { owner: mintInfo.owner, data: toBuffer(mintInfo.data), lamports: mintInfo.lamports },
+    sourceAccounts,
+    currentEpoch,
+  )
 }
 
 function deriveTickArrayPdaLocal(whirlpool: PublicKey, tickIndex: number, tickSpacing: number): PublicKey {
@@ -1188,86 +1335,159 @@ function deriveTickArrayPdaLocal(whirlpool: PublicKey, tickIndex: number, tickSp
 export async function discoverProtocolAccounts(
   connection: Connection,
   programId = TORO_PROTOCOL_PROGRAM_ID,
-  options?: { keeper?: PublicKey },
+  options?: { keeper?: PublicKey; cache?: DiscoveryCache; nowMs?: number },
 ): Promise<DiscoveredProtocolState> {
   const [routerConfigPda] = deriveRouterConfigPda(programId)
   const [routerFeeVaultPda] = deriveRouterFeeVaultPda(programId)
+  const cache = options?.cache
+  const nowMs = options?.nowMs ?? Date.now()
 
-  const [epochInfo, configRaw, lstsRaw, wrapsRaw, pairsRaw, routerInfos, rentExempt0] = await Promise.all([
-    connection.getEpochInfo('confirmed'),
-    fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.ProtocolConfig),
-    fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.LaunchedLst),
-    fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.WrapVault),
-    fetchAccountsByDisc(connection, programId, ACCOUNT_DISCRIM.ManagedPair),
-    connection.getMultipleAccountsInfo([routerConfigPda, routerFeeVaultPda], 'confirmed').catch(() => [null, null]),
-    connection.getMinimumBalanceForRentExemption(0, 'confirmed').catch(() => 890_880),
+  // 1. Constant rentExempt0 (cached forever), epochInfo (cached 60s; live slot updated free via context.slot),
+  //    and SINGLE merged toroWtvp GPA (cached 60s -> warm cycles use 1 getMultipleAccountsInfo = 1 credit vs 40!)
+  const needEpochInfo =
+    !cache || !cache.cachedEpochInfo || nowMs - cache.epochInfoFetchedAtMs >= cache.epochInfoTtlMs
+  const needRent = !cache || cache.rentExempt0 === undefined
+  const needProgramGpa =
+    !cache ||
+    cache.knownProgramAccountKeys.length === 0 ||
+    nowMs - cache.programGpaFetchedAtMs >= cache.programGpaTtlMs
+
+  let liveSlot = cache?.cachedEpochInfo?.absoluteSlot ?? 0
+
+  const [epochInfo, rentExempt0, rawProgramRows] = await Promise.all([
+    needEpochInfo
+      ? connection.getEpochInfo('confirmed').then((ei) => {
+          if (cache) {
+            cache.cachedEpochInfo = { epoch: ei.epoch, absoluteSlot: ei.absoluteSlot }
+            cache.epochInfoFetchedAtMs = nowMs
+          }
+          return { epoch: ei.epoch, absoluteSlot: ei.absoluteSlot }
+        })
+      : Promise.resolve(cache!.cachedEpochInfo!),
+    needRent
+      ? connection
+          .getMinimumBalanceForRentExemption(0, 'confirmed')
+          .catch(() => 890_880)
+          .then((r) => {
+            if (cache) cache.rentExempt0 = r
+            return r
+          })
+      : Promise.resolve(cache!.rentExempt0!),
+    needProgramGpa
+      ? connection.getProgramAccounts(programId, { commitment: 'confirmed' }).then((rows) => {
+          const parsed = rows.map((a) => ({ pubkey: a.pubkey, data: toBuffer(a.account.data) }))
+          if (cache) {
+            cache.knownProgramAccountKeys = parsed
+              .filter(
+                (r) =>
+                  r.pubkey.equals(routerConfigPda) ||
+                  hasDiscriminator(r.data, ACCOUNT_DISCRIM.ProtocolConfig) ||
+                  hasDiscriminator(r.data, ACCOUNT_DISCRIM.RouterConfig) ||
+                  hasDiscriminator(r.data, ACCOUNT_DISCRIM.LaunchedLst) ||
+                  hasDiscriminator(r.data, ACCOUNT_DISCRIM.WrapVault) ||
+                  hasDiscriminator(r.data, ACCOUNT_DISCRIM.ManagedPair),
+              )
+              .map((r) => r.pubkey)
+            cache.programGpaFetchedAtMs = nowMs
+          }
+          return parsed
+        })
+      : batchGetMultipleAccounts(connection, cache!.knownProgramAccountKeys).then((batch) => {
+          if (batch.contextSlot !== undefined) {
+            liveSlot = Math.max(liveSlot, batch.contextSlot)
+          }
+          const rows: Array<{ pubkey: PublicKey; data: Buffer }> = []
+          for (const pk of cache!.knownProgramAccountKeys) {
+            const entry = batch.accounts.get(pk.toBase58())
+            if (entry && entry.owner.equals(programId) && entry.data.length > 0) {
+              rows.push({ pubkey: pk, data: entry.data })
+            }
+          }
+          return rows
+        }),
   ])
 
-  let unixTimestamp = BigInt(Math.floor(Date.now() / 1000))
-  try {
-    const bt = await connection.getBlockTime(epochInfo.absoluteSlot)
-    if (typeof bt === 'number' && bt > 0) {
-      unixTimestamp = BigInt(bt)
-    }
-  } catch {
-    // Fallback to local wall-clock seconds if RPC blockTime is unavailable for the tip slot.
-  }
+  liveSlot = Math.max(liveSlot, epochInfo.absoluteSlot)
 
-  const firstConfig = configRaw[0]
-  const protocolConfig = firstConfig ? decodeProtocolConfig(firstConfig.pubkey, firstConfig.data) : null
-
-  let routerConfig: DecodedRouterConfig | null = null
-  const routerConfigInfo = routerInfos[0]
-  if (routerConfigInfo && routerConfigInfo.owner.equals(programId) && routerConfigInfo.data.length >= ROUTER_CONFIG_MIN_SIZE) {
+  // Local unix clock avoids 10,800 getBlockTime RPCs/day on cached loop ticks; still optional when uncached
+  let unixTimestamp = BigInt(Math.floor(nowMs / 1000))
+  if (!cache && typeof connection.getBlockTime === 'function') {
     try {
-      routerConfig = decodeRouterConfig(routerConfigPda, routerConfigInfo.data)
+      const bt = await connection.getBlockTime(epochInfo.absoluteSlot)
+      if (typeof bt === 'number' && bt > 0) {
+        unixTimestamp = BigInt(bt)
+      }
     } catch {
-      routerConfig = null
+      // Fallback to local wall-clock seconds if RPC blockTime is unavailable for the tip slot.
     }
   }
-  const routerFeeVaultLamports = BigInt(routerInfos[1]?.lamports ?? 0)
+
+  let protocolConfig: DecodedProtocolConfig | null = null
+  let routerConfig: DecodedRouterConfig | null = null
+  const launchedLsts: DecodedLaunchedLst[] = []
+  const wrapVaults: DecodedWrapVault[] = []
+  const managedPairs: DecodedManagedPair[] = []
+
+  for (const row of rawProgramRows) {
+    if (!protocolConfig && hasDiscriminator(row.data, ACCOUNT_DISCRIM.ProtocolConfig)) {
+      try {
+        protocolConfig = decodeProtocolConfig(row.pubkey, row.data)
+      } catch {
+        // Skip malformed account gracefully
+      }
+    } else if (
+      !routerConfig &&
+      (row.pubkey.equals(routerConfigPda) || hasDiscriminator(row.data, ACCOUNT_DISCRIM.RouterConfig)) &&
+      row.data.length >= ROUTER_CONFIG_MIN_SIZE
+    ) {
+      try {
+        routerConfig = decodeRouterConfig(row.pubkey, row.data)
+      } catch {
+        // Skip malformed account gracefully
+      }
+    } else if (hasDiscriminator(row.data, ACCOUNT_DISCRIM.LaunchedLst)) {
+      try {
+        launchedLsts.push(decodeLaunchedLst(row.pubkey, row.data))
+      } catch {
+        // Skip malformed account gracefully
+      }
+    } else if (hasDiscriminator(row.data, ACCOUNT_DISCRIM.WrapVault)) {
+      try {
+        wrapVaults.push(decodeWrapVault(row.pubkey, row.data))
+      } catch {
+        // Skip malformed account gracefully
+      }
+    } else if (hasDiscriminator(row.data, ACCOUNT_DISCRIM.ManagedPair)) {
+      try {
+        managedPairs.push(decodeManagedPair(row.pubkey, row.data))
+      } catch {
+        // Skip malformed account gracefully
+      }
+    }
+  }
+
   const routerFeeVaultRentExemptLamports = BigInt(rentExempt0)
 
-  const launchedLsts: DecodedLaunchedLst[] = []
-  for (const row of lstsRaw) {
-    try {
-      launchedLsts.push(decodeLaunchedLst(row.pubkey, row.data))
-    } catch {
-      // Skip malformed account gracefully
-    }
-  }
-
-  const wrapVaults: DecodedWrapVault[] = []
-  for (const row of wrapsRaw) {
-    try {
-      wrapVaults.push(decodeWrapVault(row.pubkey, row.data))
-    } catch {
-      // Skip malformed account gracefully
-    }
-  }
-
-  const managedPairs: DecodedManagedPair[] = []
-  for (const row of pairsRaw) {
-    try {
-      managedPairs.push(decodeManagedPair(row.pubkey, row.data))
-    } catch {
-      // Skip malformed account gracefully
-    }
-  }
-
-  // Enrich Whirlpools, Positions, WhirlpoolsConfigs, TickArrays, and fee/treasury token accounts
+  // Enrich Whirlpools, Positions, WhirlpoolsConfigs, TickArrays, T22 mints, fee/treasury token accounts,
+  // routerFeeVaultPda, and optional keeper SOL account in ONE batched getMultipleAccountsInfo call!
   const whirlpoolKeys: PublicKey[] = []
   const positionKeys: PublicKey[] = []
   const configKeys: PublicKey[] = []
   const tokenKeys: PublicKey[] = []
   const stakePoolKeys: PublicKey[] = []
-  const unwrappedMintKeys: PublicKey[] = []
+  // Always inspect canonical TOROSOL_MINT alongside unwrapped mints (0 extra RPC calls, batched)
+  // so live Epoch 1104 activeFeeBps + activeMaxFee are available for handle_graph T22 dust checks!
+  const unwrappedMintKeys: PublicKey[] = [TOROSOL_MINT]
   const tickArrayKeys: PublicKey[] = []
   const t22MintsToScan = new Map<string, PublicKey>()
 
   for (const lst of launchedLsts) {
     const lstFeeAta = getAssociatedTokenAddressSync(lst.mint, lst.address, true, TOKEN_2022_PROGRAM_ID)
     tokenKeys.push(lstFeeAta)
+    // v2.2: also fetch StakePool manager_fee_account so PDA-owned SolDeposit fees trigger auto-burn!
+    if (!lst.managerFeeAccount.equals(lstFeeAta)) {
+      tokenKeys.push(lst.managerFeeAccount)
+    }
     stakePoolKeys.push(lst.stakePool)
     t22MintsToScan.set(lst.mint.toBase58(), lst.mint)
   }
@@ -1276,7 +1496,9 @@ export async function discoverProtocolAccounts(
     unwrappedMintKeys.push(vault.unwrappedMint)
     t22MintsToScan.set(vault.wrappedMint.toBase58(), vault.wrappedMint)
   }
+  const pairByAddr = new Map<string, DecodedManagedPair>()
   for (const pair of managedPairs) {
+    pairByAddr.set(pair.address.toBase58(), pair)
     whirlpoolKeys.push(pair.whirlpool)
     positionKeys.push(pair.position)
     configKeys.push(pair.whirlpoolsConfig)
@@ -1289,19 +1511,37 @@ export async function discoverProtocolAccounts(
     }
   }
 
-  // Optional keeper toroSOL ATA for disc 15 Dutch auction budgeting
+  // Optional keeper toroSOL ATA for disc 15 Dutch auction budgeting + native SOL balance folded into batch
   const keeperAtaKeys: PublicKey[] = []
+  const extraLamportKeys: PublicKey[] = [routerFeeVaultPda]
   if (options?.keeper) {
     const keeperToroAta = getAssociatedTokenAddressSync(TOROSOL_MINT, options.keeper, false, TOKEN_2022_PROGRAM_ID)
     keeperAtaKeys.push(keeperToroAta)
     tokenKeys.push(keeperToroAta)
+    extraLamportKeys.push(options.keeper)
   }
 
   // Dynamically scan each ManagedPair PDA's Token-2022 & SPL NFT accounts to discover ALL external
-  // Width-expansion Orca Position NFTs (zero hardcoded bridge pools!)
+  // Width-expansion Orca Position NFTs (cached 300s when DiscoveryCache is provided -> -97% calls!)
   const scanPairGraphPositionCandidates = async (): Promise<
     Array<{ pair: DecodedManagedPair; positionTokenAccount: PublicKey; positionPda: PublicKey }>
   > => {
+    if (managedPairs.length === 0) return []
+    const hasNewPair =
+      cache !== undefined && managedPairs.some((p) => !cache.scannedGraphPairKeys.has(p.address.toBase58()))
+    const needEdgeScan =
+      !cache ||
+      cache.graphEdgeFetchedAtMs === 0 ||
+      nowMs - cache.graphEdgeFetchedAtMs >= cache.graphEdgeTtlMs ||
+      hasNewPair
+    if (!needEdgeScan && cache) {
+      const hydrated: Array<{ pair: DecodedManagedPair; positionTokenAccount: PublicKey; positionPda: PublicKey }> = []
+      for (const c of cache.graphEdgeCandidates) {
+        const pair = pairByAddr.get(c.pairAddress.toBase58())
+        if (pair) hydrated.push({ pair, positionTokenAccount: c.positionTokenAccount, positionPda: c.positionPda })
+      }
+      return hydrated
+    }
     const discovered: Array<{ pair: DecodedManagedPair; positionTokenAccount: PublicKey; positionPda: PublicKey }> = []
     await Promise.all(
       managedPairs.map(async (pair) => {
@@ -1328,10 +1568,28 @@ export async function discoverProtocolAccounts(
         }
       }),
     )
+    if (cache) {
+      cache.graphEdgeCandidates = discovered.map((d) => ({
+        pairAddress: d.pair.address,
+        positionTokenAccount: d.positionTokenAccount,
+        positionPda: d.positionPda,
+      }))
+      cache.scannedGraphPairKeys = new Set(managedPairs.map((p) => p.address.toBase58()))
+      cache.graphEdgeFetchedAtMs = nowMs
+    }
     return discovered
   }
 
-  const [fetched, scannedWithheld, rawGraphEdgeCandidates] = await Promise.all([
+  // Throttle T22 withheld-holder GPAs to 60s when cached; mint supply/withheld/feeConfig ALWAYS refresh
+  // in the batched getMultipleAccountsInfo call (0 individual getAccountInfo(mint) calls!).
+  const t22MintList = Array.from(t22MintsToScan.values())
+  const withheldGpaExpired =
+    !cache || cache.withheldGpaFetchedAtMs === 0 || nowMs - cache.withheldGpaFetchedAtMs >= cache.withheldGpaTtlMs
+  const mintsNeedingWithheldGpa = t22MintList.filter(
+    (m) => withheldGpaExpired || !cache!.withheldSourcesByMint.has(m.toBase58()),
+  )
+
+  const [enrichBatch, refreshedSources, rawGraphEdgeCandidates] = await Promise.all([
     batchGetMultipleAccounts(connection, [
       ...whirlpoolKeys,
       ...positionKeys,
@@ -1339,19 +1597,55 @@ export async function discoverProtocolAccounts(
       ...tokenKeys,
       ...stakePoolKeys,
       ...unwrappedMintKeys,
+      ...t22MintList,
       ...tickArrayKeys,
+      ...extraLamportKeys,
     ]),
     Promise.all(
-      Array.from(t22MintsToScan.values()).map(async (mint) => {
+      mintsNeedingWithheldGpa.map(async (mint) => {
         try {
-          return await scanMintWithheldAccounts(connection, mint, epochInfo.epoch)
+          const sources = await scanMintWithheldSourceAccounts(connection, mint)
+          return { key: mint.toBase58(), sources }
         } catch {
-          return null
+          return { key: mint.toBase58(), sources: null }
         }
       }),
     ),
     scanPairGraphPositionCandidates(),
   ])
+
+  const fetched = enrichBatch.accounts
+  if (enrichBatch.contextSlot !== undefined) {
+    liveSlot = Math.max(liveSlot, enrichBatch.contextSlot)
+  }
+
+  const freshSourceMap = new Map<string, WithheldSourceAccount[]>()
+  for (const row of refreshedSources) {
+    if (row.sources !== null) {
+      freshSourceMap.set(row.key, row.sources)
+      if (cache) cache.withheldSourcesByMint.set(row.key, row.sources)
+    }
+  }
+  if (cache && withheldGpaExpired && mintsNeedingWithheldGpa.length > 0) {
+    cache.withheldGpaFetchedAtMs = nowMs
+  }
+
+  const routerFeeVaultLamports = BigInt(fetched.get(routerFeeVaultPda.toBase58())?.lamports ?? 0)
+  const keeperBalanceLamports = options?.keeper
+    ? BigInt(fetched.get(options.keeper.toBase58())?.lamports ?? 0)
+    : undefined
+
+  const scannedWithheld: Array<MintWithheldSummary | null> = t22MintList.map((mint) => {
+    const key = mint.toBase58()
+    const mintEntry = fetched.get(key)
+    if (!mintEntry) return null
+    const sources = freshSourceMap.get(key) ?? cache?.withheldSourcesByMint.get(key) ?? []
+    try {
+      return buildMintWithheldSummaryFromAccount(mint, mintEntry, sources, epochInfo.epoch)
+    } catch {
+      return null
+    }
+  })
 
   const whirlpools = new Map<string, DecodedOrcaWhirlpool>()
   for (const pk of whirlpoolKeys) {
@@ -1393,10 +1687,11 @@ export async function discoverProtocolAccounts(
   // Enrich dynamically discovered external Graph Edge positions (2 batched RPC calls max)
   const graphEdgePositionsByPair = new Map<string, DiscoveredGraphEdgePosition[]>()
   if (rawGraphEdgeCandidates.length > 0) {
-    const edgePosInfos = await batchGetMultipleAccounts(
+    const edgePosBatch = await batchGetMultipleAccounts(
       connection,
       rawGraphEdgeCandidates.map((c) => c.positionPda),
     )
+    const edgePosInfos = edgePosBatch.accounts
     const validEdgePositions: Array<{
       pair: DecodedManagedPair
       positionTokenAccount: PublicKey
@@ -1415,7 +1710,8 @@ export async function discoverProtocolAccounts(
     }
 
     if (validEdgePositions.length > 0) {
-      const edgeWpInfos = await batchGetMultipleAccounts(connection, edgeWpKeys)
+      const edgeWpBatch = await batchGetMultipleAccounts(connection, edgeWpKeys)
+      const edgeWpInfos = edgeWpBatch.accounts
       const extraMetaKeys: PublicKey[] = []
       const decodedEdgeWps = new Map<string, DecodedOrcaWhirlpool>()
       for (const item of validEdgePositions) {
@@ -1434,7 +1730,8 @@ export async function discoverProtocolAccounts(
           )
         }
       }
-      const extraMetaInfos = await batchGetMultipleAccounts(connection, extraMetaKeys)
+      const extraMetaBatch = await batchGetMultipleAccounts(connection, extraMetaKeys)
+      const extraMetaInfos = extraMetaBatch.accounts
       for (const item of validEdgePositions) {
         const wp = decodedEdgeWps.get(item.position.whirlpool.toBase58())
         if (!wp) continue
@@ -1538,11 +1835,7 @@ export async function discoverProtocolAccounts(
         TOKEN_2022_PROGRAM_ID,
       )
       const feeCfg = getTransferFeeConfig(unpacked)
-      const activeFeeBps = feeCfg
-        ? BigInt(epochInfo.epoch) >= feeCfg.newerTransferFee.epoch
-          ? feeCfg.newerTransferFee.transferFeeBasisPoints
-          : feeCfg.olderTransferFee.transferFeeBasisPoints
-        : 0
+      const { activeFeeBps, activeMaxFee } = resolveTransferFeeSchedule(feeCfg, epochInfo.epoch)
       const permanentDelegate = getPermanentDelegate(unpacked)
       const nonTransferable = getNonTransferable(unpacked)
       const defaultState = getDefaultAccountState(unpacked)
@@ -1557,6 +1850,7 @@ export async function discoverProtocolAccounts(
         hasNonTransferable: Boolean(nonTransferable),
         hasFrozenDefaultState: defaultState?.state === AccountState.Frozen,
         activeFeeBps,
+        activeMaxFee,
         transferHookProgramId: hookProgram,
       })
     } catch {
@@ -1566,7 +1860,7 @@ export async function discoverProtocolAccounts(
 
   return {
     programId,
-    slot: epochInfo.absoluteSlot,
+    slot: liveSlot,
     epoch: epochInfo.epoch,
     unixTimestamp,
     protocolConfig,
@@ -1586,5 +1880,6 @@ export async function discoverProtocolAccounts(
     stakePoolStates,
     mintSafety,
     keeperTokenBalances,
+    keeperBalanceLamports,
   }
 }

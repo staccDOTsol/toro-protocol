@@ -63,13 +63,15 @@ export const PAIR_FLAG_HAS_FEE_AUTHORITY = 1 << 1
 export const PAIR_FLAG_TRANSFER_HOOK_ENABLED = 1 << 2
 export const PAIR_FLAG_ENABLE_GRAPH_EXPAND = 1 << 3
 export const PAIR_FLAG_DISABLE_GRAPH_EXPAND = 1 << 4
+export const POOL_FEE_FLAG_PDA_MANAGER = 0x01
+export const POOL_FEE_FLAG_INITIALIZED = 0x02
 
 // =============================================================================
 // Anchor v2 Single-Byte Instruction Discriminators (#[discrim = N])
 // =============================================================================
 
 export const IX_DISCRIM = {
-  // Launchpad (0..=9, 50..=54)
+  // Launchpad (0..=9, 50..=56)
   init_protocol_config: 0,
   register_or_launch_lst: 1,
   crank_harvest_and_burn: 2,
@@ -93,9 +95,11 @@ export const IX_DISCRIM = {
   // Router (33..=47)
   crank_router_fee_lever: 43,
   flush_router_fee_vault_to_sink: 47,
-  // Launchpad Extended Cranks (50..=54)
+  // Launchpad Extended Cranks & v2.2 Entrypoints (50..=56)
   crank_epoch_stake_pool: 50,
   crank_protocol_fee_lever: 51,
+  withdraw_sol_with_ratchet: 55,
+  accept_stake_pool_manager: 56,
 } as const
 
 // =============================================================================

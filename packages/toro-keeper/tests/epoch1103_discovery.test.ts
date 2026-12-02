@@ -62,11 +62,13 @@ describe('Epoch 1103/1104 MintWithheldSummary activeFeeBps vs scheduledFeeBps al
 
     expect(resolveTransferFeeSchedule(cfgUp, 1102)).toEqual({
       activeFeeBps: 200,
+      activeMaxFee: 1_000_000_000n,
       scheduledFeeBps: 300,
       newerEpoch: 1103n,
     })
     expect(resolveTransferFeeSchedule(cfgUp, 1103)).toEqual({
       activeFeeBps: 300,
+      activeMaxFee: 1_000_000_000n,
       scheduledFeeBps: 300,
       newerEpoch: 1103n,
     })
@@ -86,16 +88,19 @@ describe('Epoch 1103/1104 MintWithheldSummary activeFeeBps vs scheduledFeeBps al
     const cfgDown = getTransferFeeConfig(unpackedDown)
     expect(resolveTransferFeeSchedule(cfgDown, 1102)).toEqual({
       activeFeeBps: 200,
+      activeMaxFee: 1_000_000_000n,
       scheduledFeeBps: 150,
       newerEpoch: 1103n,
     })
     expect(resolveTransferFeeSchedule(cfgDown, 1103)).toEqual({
       activeFeeBps: 150,
+      activeMaxFee: 1_000_000_000n,
       scheduledFeeBps: 150,
       newerEpoch: 1103n,
     })
     expect(resolveTransferFeeSchedule(null, 1102)).toEqual({
       activeFeeBps: 0,
+      activeMaxFee: 0n,
       scheduledFeeBps: 0,
       newerEpoch: 0n,
     })

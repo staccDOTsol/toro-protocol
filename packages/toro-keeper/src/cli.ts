@@ -52,7 +52,8 @@ export function formatCliHelp(): string {
     `  --floor-sol <sol>                Wallet SOL floor guard (default ${DEFAULT_SOL_DEPLOY_FLOOR_SOL})`,
     '  --compute-units <n>              Compute unit limit per tx (default 400000)',
     '  --priority-microlamports <n>     Optional compute unit price in microLamports (default 0)',
-    '  --no-wl-maintenance              Disable explicit-WL maintenance cranks (pure +EV bounties only)',
+    '  --operator-maintenance           Enable zero-bounty operator maintenance cranks (default false: +EV bounties only)',
+    '  --no-wl-maintenance              Explicitly disable maintenance cranks (default; kept for compatibility)',
     '  --no-v21                         Disable v2.1 trailing accounts / disc 31 extensions',
     '  --maintenance-cooldown-ms <ms>   Per-target WL maintenance cooldown in ms (default 120000)',
     '  --proceeds-split-recipient <pk>  Optional SOL proceeds-split recipient pubkey (disabled if omitted)',
@@ -73,13 +74,17 @@ export function parseCliArgs(
   let keypairPath = env.KEEPER_KEYPAIR_PATH?.trim() || env.TORO_KEEPER_KEYPAIR?.trim()
   let sawDryRun = false
   let sawExecute = false
+  let sawOperatorMaintenance = false
+  let sawNoWlMaintenance = false
   let once = false
   let intervalMs = 15_000
   let minProfitLamports = 10_000n
   let floorSol = DEFAULT_SOL_DEPLOY_FLOOR_SOL
   let computeUnitLimit = 400_000
   let priorityMicroLamports = 0
-  let allowWlMaintenanceCranks = true
+  // Safe external default: pure +EV bounties only unless --operator-maintenance or TORO_OPERATOR_MAINTENANCE=1
+  let allowWlMaintenanceCranks =
+    env.TORO_OPERATOR_MAINTENANCE === '1' || env.TORO_OPERATOR_MAINTENANCE === 'true'
   let enableV21Extensions = true
   let maintenanceCooldownMs = 120_000
   let proceedsSplitRecipientStr = env.TORO_PROCEEDS_SPLIT_RECIPIENT?.trim() || undefined
@@ -172,7 +177,12 @@ export function parseCliArgs(
         i += 1
         break
       }
+      case '--operator-maintenance':
+        sawOperatorMaintenance = true
+        allowWlMaintenanceCranks = true
+        break
       case '--no-wl-maintenance':
+        sawNoWlMaintenance = true
         allowWlMaintenanceCranks = false
         break
       case '--no-v21':
@@ -227,6 +237,9 @@ export function parseCliArgs(
 
   if (sawDryRun && sawExecute) {
     throw new Error('Cannot pass both --dry-run and --execute')
+  }
+  if (sawOperatorMaintenance && sawNoWlMaintenance) {
+    throw new Error('Cannot pass both --operator-maintenance and --no-wl-maintenance')
   }
 
   if (!Number.isInteger(proceedsSplitBps) || proceedsSplitBps < 0 || proceedsSplitBps > MAX_PROCEEDS_SPLIT_BPS) {

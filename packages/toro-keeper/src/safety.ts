@@ -73,6 +73,8 @@ export interface MintSafetySnapshot {
   hasNonTransferable: boolean
   hasFrozenDefaultState: boolean
   activeFeeBps: number
+  /** Active epoch-resolved Token-2022 TransferFeeConfig maximumFee (defaults to u64::MAX when omitted). */
+  activeMaxFee?: bigint
   transferHookProgramId: PublicKey | null
 }
 

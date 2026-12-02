@@ -46,7 +46,7 @@
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
-    "test": "bun test tests/keeper.test.ts",
+    "test": "bun test tests/",
     "start": "node dist/cli.js",
     "prepublishOnly": "npm run clean && npm run build && npm run test"
   },
