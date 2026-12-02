@@ -63,22 +63,22 @@ pub fn burn_sol_to_torosol_sink_inner(
 ) -> Result<u64> {
     require!(lamports > 0, ToroError::ZeroAmount);
     require!(
-        anchor_lang::address_eq(torosol_mint.address(), &config.torosol_mint),
+        lp_addr_eq(torosol_mint.address(), &config.torosol_mint),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(
+        lp_addr_eq(
             torosol_stake_pool_program.address(),
             &config.torosol_stake_pool_program
         ) && torosol_stake_pool_program.executable(),
         ToroError::InvalidStakePoolProgram
     );
     require!(
-        anchor_lang::address_eq(torosol_stake_pool.address(), &config.torosol_stake_pool),
+        lp_addr_eq(torosol_stake_pool.address(), &config.torosol_stake_pool),
         ToroError::InvalidStakePool
     );
     require!(
-        anchor_lang::address_eq(token_2022_program.address(), &TOKEN_2022_PROGRAM_ID),
+        lp_addr_eq(token_2022_program.address(), &TOKEN_2022_PROGRAM_ID),
         ToroError::InvalidTokenProgram
     );
 
@@ -86,7 +86,7 @@ pub fn burn_sol_to_torosol_sink_inner(
     let (expected_sink, expected_sink_bump) =
         Address::find_program_address(&[TOROSOL_SINK_VAULT_SEED], &crate::ID);
     require!(
-        anchor_lang::address_eq(sink_pda.address(), &expected_sink)
+        lp_addr_eq(sink_pda.address(), &expected_sink)
             && expected_sink_bump == config.sink_bump,
         ToroError::Unauthorized
     );
@@ -94,10 +94,10 @@ pub fn burn_sol_to_torosol_sink_inner(
     let (parsed_pool, sp_prog, expected_withdraw_auth) =
         cpi::parse_stake_pool(torosol_stake_pool, Some(&config.torosol_stake_pool_program))?;
     require!(
-        anchor_lang::address_eq(&parsed_pool.pool_mint, &config.torosol_mint)
-            && anchor_lang::address_eq(torosol_withdraw_authority.address(), &expected_withdraw_auth)
-            && anchor_lang::address_eq(torosol_reserve_stake.address(), &parsed_pool.reserve_stake)
-            && anchor_lang::address_eq(
+        lp_addr_eq(&parsed_pool.pool_mint, &config.torosol_mint)
+            && lp_addr_eq(torosol_withdraw_authority.address(), &expected_withdraw_auth)
+            && lp_addr_eq(torosol_reserve_stake.address(), &parsed_pool.reserve_stake)
+            && lp_addr_eq(
                 torosol_manager_fee_ata.address(),
                 &parsed_pool.manager_fee_account
             ),
@@ -189,7 +189,7 @@ pub fn burn_torosol_sink_inner(
 ) -> Result<u64> {
     require!(amount > 0, ToroError::ZeroAmount);
     require!(
-        anchor_lang::address_eq(torosol_mint.address(), &config.torosol_mint),
+        lp_addr_eq(torosol_mint.address(), &config.torosol_mint),
         ToroError::InvalidMint
     );
     let _ = cpi::verify_token_account_of(
@@ -255,17 +255,17 @@ pub fn harvest_launched_lst_fees_for_liq_manager(
         (lst.mint, lst.bump, lst.managed_pair_pda)
     };
     require!(
-        anchor_lang::address_eq(lst_mint.address(), &mint_key),
+        lp_addr_eq(lst_mint.address(), &mint_key),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(&stored_mp, expected_managed_pair),
+        lp_addr_eq(&stored_mp, expected_managed_pair),
         ToroError::Unauthorized
     );
     let (expected_lst_pda, expected_bump) =
         Address::find_program_address(&[LAUNCHED_LST_SEED, mint_key.as_ref()], &crate::ID);
     require!(
-        anchor_lang::address_eq(launched_lst_view.address(), &expected_lst_pda)
+        lp_addr_eq(launched_lst_view.address(), &expected_lst_pda)
             && bump == expected_bump,
         ToroError::InvalidAccountOwner
     );
@@ -456,15 +456,15 @@ pub fn handle_register_or_launch_lst(
 
     // 1. Mandatory `toroSOL` pairing & reject circular toroSOL-on-toroSOL launch!
     require!(
-        anchor_lang::address_eq(ctx.accounts.paired_quote_mint.address(), &TOROSOL_MINT),
+        lp_addr_eq(ctx.accounts.paired_quote_mint.address(), &TOROSOL_MINT),
         ToroError::MustPairWithToroSol
     );
     require!(
-        !anchor_lang::address_eq(ctx.accounts.lst_mint.address(), &TOROSOL_MINT),
+        !lp_addr_eq(ctx.accounts.lst_mint.address(), &TOROSOL_MINT),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(
+        lp_addr_eq(
             ctx.accounts.token_2022_program.address(),
             &TOKEN_2022_PROGRAM_ID
         ),
@@ -483,15 +483,15 @@ pub fn handle_register_or_launch_lst(
     let (parsed_sp, _, expected_withdraw_auth) =
         cpi::parse_stake_pool(ctx.accounts.stake_pool.account(), Some(&sp_prog_key))?;
     require!(
-        anchor_lang::address_eq(
+        lp_addr_eq(
             ctx.accounts.withdraw_authority.address(),
             &expected_withdraw_auth
         ),
         ToroError::InvalidWithdrawAuthority
     );
     require!(
-        anchor_lang::address_eq(&parsed_sp.pool_mint, ctx.accounts.lst_mint.address())
-            && anchor_lang::address_eq(&parsed_sp.token_program_id, &TOKEN_2022_PROGRAM_ID),
+        lp_addr_eq(&parsed_sp.pool_mint, ctx.accounts.lst_mint.address())
+            && lp_addr_eq(&parsed_sp.token_program_id, &TOKEN_2022_PROGRAM_ID),
         ToroError::InvalidStakePool
     );
     require!(
@@ -523,7 +523,7 @@ pub fn handle_register_or_launch_lst(
             let m = ParsedMint::parse(&mint_data).map_err(|_| ToroError::InvalidMint)?;
             require!(m.freeze_authority.is_none(), ToroError::InvalidMint);
             match m.mint_authority {
-                Some(ref auth) if anchor_lang::address_eq(auth, &expected_withdraw_auth) => {}
+                Some(ref auth) if lp_addr_eq(auth, &expected_withdraw_auth) => {}
                 _ => return Err(ToroError::InvalidWithdrawAuthority.into()),
             }
             let (flags, fc_opt) =
@@ -538,12 +538,12 @@ pub fn handle_register_or_launch_lst(
                 ToroError::InvalidExtension
             );
             match fc.withdraw_withheld_authority {
-                Some(ref auth) if anchor_lang::address_eq(auth, &launched_lst_key) => {}
+                Some(ref auth) if lp_addr_eq(auth, &launched_lst_key) => {}
                 _ => return Err(ToroError::InvalidTransferFeeAuthority.into()),
             }
             if flags.has_transfer_hook {
                 match flags.transfer_hook_program {
-                    Some(ref hp) if anchor_lang::address_eq(hp, &crate::ID) => {}
+                    Some(ref hp) if lp_addr_eq(hp, &crate::ID) => {}
                     _ => return Err(ToroError::InvalidExtension.into()),
                 }
             }
@@ -555,7 +555,7 @@ pub fn handle_register_or_launch_lst(
     // `LaunchedLst` PDA or permanently renounced (`None`) — NEVER an EOA!
     match fee_cfg.transfer_fee_config_authority {
         None => {}
-        Some(ref auth) if anchor_lang::address_eq(auth, &launched_lst_key) => {}
+        Some(ref auth) if lp_addr_eq(auth, &launched_lst_key) => {}
         _ => return Err(ToroError::InvalidTransferFeeAuthority.into()),
     }
 
@@ -569,13 +569,13 @@ pub fn handle_register_or_launch_lst(
     // Unconditionally pin `torosol_stake_pool`, `torosol_stake_pool_program`, and `torosol_mint`
     // BEFORE reading NAV or pricing direct `toroSOL` launch fees (#765 #1 — prevents spoofed pool bypass!).
     require!(
-        anchor_lang::address_eq(
+        lp_addr_eq(
             ctx.accounts.torosol_stake_pool.address(),
             &ctx.accounts.config.torosol_stake_pool
-        ) && anchor_lang::address_eq(
+        ) && lp_addr_eq(
             ctx.accounts.torosol_stake_pool_program.address(),
             &ctx.accounts.config.torosol_stake_pool_program
-        ) && anchor_lang::address_eq(
+        ) && lp_addr_eq(
             ctx.accounts.torosol_mint.address(),
             &ctx.accounts.config.torosol_mint
         ),
@@ -675,7 +675,7 @@ pub fn handle_register_or_launch_lst(
         .map_err(map_lever_err)?;
 
     let launched_lst_key = *ctx.accounts.launched_lst.account().address();
-    let is_pda_manager = anchor_lang::address_eq(&parsed_sp.manager, &launched_lst_key);
+    let is_pda_manager = lp_addr_eq(&parsed_sp.manager, &launched_lst_key);
     let lst = &mut ctx.accounts.launched_lst;
     lst.mint = *ctx.accounts.lst_mint.address();
     lst.stake_pool = *ctx.accounts.stake_pool.address();
@@ -872,24 +872,24 @@ pub fn handle_crank_harvest_and_burn(
     }
 
     require!(
-        anchor_lang::address_eq(ctx.accounts.lst_mint.address(), &lst_mint_key),
+        lp_addr_eq(ctx.accounts.lst_mint.address(), &lst_mint_key),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(ctx.accounts.lst_stake_pool_program.address(), &lst_sp_prog_key)
+        lp_addr_eq(ctx.accounts.lst_stake_pool_program.address(), &lst_sp_prog_key)
             && ctx.accounts.lst_stake_pool_program.account().executable(),
         ToroError::InvalidStakePoolProgram
     );
     require!(
-        anchor_lang::address_eq(ctx.accounts.lst_stake_pool.address(), &lst_sp_key)
-            && anchor_lang::address_eq(ctx.accounts.lst_withdraw_authority.address(), &lst_withdraw_key)
-            && anchor_lang::address_eq(ctx.accounts.lst_reserve_stake.address(), &lst_reserve_key)
-            && anchor_lang::address_eq(ctx.accounts.lst_validator_list.address(), &lst_vlist_key)
-            && anchor_lang::address_eq(ctx.accounts.lst_manager_fee_ata.address(), &lst_mgr_fee_key),
+        lp_addr_eq(ctx.accounts.lst_stake_pool.address(), &lst_sp_key)
+            && lp_addr_eq(ctx.accounts.lst_withdraw_authority.address(), &lst_withdraw_key)
+            && lp_addr_eq(ctx.accounts.lst_reserve_stake.address(), &lst_reserve_key)
+            && lp_addr_eq(ctx.accounts.lst_validator_list.address(), &lst_vlist_key)
+            && lp_addr_eq(ctx.accounts.lst_manager_fee_ata.address(), &lst_mgr_fee_key),
         ToroError::InvalidStakePool
     );
     require!(
-        anchor_lang::address_eq(
+        lp_addr_eq(
             ctx.accounts.token_2022_program.address(),
             &TOKEN_2022_PROGRAM_ID
         ),
@@ -902,11 +902,11 @@ pub fn handle_crank_harvest_and_burn(
     let cranker_ata_key = *ctx.accounts.cranker_lst_ata.address();
     let creator_ata_key = *ctx.accounts.creator_lst_ata.address();
     require!(
-        !anchor_lang::address_eq(&fee_ata_key, &pair_ata_key)
-            && !anchor_lang::address_eq(&fee_ata_key, &cranker_ata_key)
-            && !anchor_lang::address_eq(&fee_ata_key, &creator_ata_key)
-            && !anchor_lang::address_eq(&pair_ata_key, &cranker_ata_key)
-            && !anchor_lang::address_eq(&pair_ata_key, &creator_ata_key),
+        !lp_addr_eq(&fee_ata_key, &pair_ata_key)
+            && !lp_addr_eq(&fee_ata_key, &cranker_ata_key)
+            && !lp_addr_eq(&fee_ata_key, &creator_ata_key)
+            && !lp_addr_eq(&pair_ata_key, &cranker_ata_key)
+            && !lp_addr_eq(&pair_ata_key, &creator_ata_key),
         ToroError::DuplicateAccount
     );
 
@@ -931,7 +931,7 @@ pub fn handle_crank_harvest_and_burn(
     //    compatibility when trailing `ManagedPair` is omitted (#924 P2-2).
     let remaining = ctx.remaining_accounts();
     let (harvest_sources, opt_managed_pair) = match remaining.last() {
-        Some(last) if anchor_lang::address_eq(last.address(), &managed_pair_key) => {
+        Some(last) if lp_addr_eq(last.address(), &managed_pair_key) => {
             if last.owned_by(&crate::ID) {
                 (&remaining[..remaining.len() - 1], Some(last))
             } else {
@@ -951,12 +951,12 @@ pub fn handle_crank_harvest_and_burn(
         let mp: &crate::liq_manager::ManagedPair =
             bytemuck::try_from_bytes(&mp_data[8..]).map_err(|_| ToroError::InvalidAccountOwner)?;
         require!(
-            anchor_lang::address_eq(&mp.asset_mint, &lst_mint_key),
+            lp_addr_eq(&mp.asset_mint, &lst_mint_key),
             ToroError::InvalidMint
         );
         if add_liq_share_bps > 0 {
             require!(
-                anchor_lang::address_eq(&mp.pair_asset_ata, &pair_ata_key),
+                lp_addr_eq(&mp.pair_asset_ata, &pair_ata_key),
                 ToroError::InvalidTokenAccount
             );
         }
@@ -979,7 +979,7 @@ pub fn handle_crank_harvest_and_burn(
     let total_harvested = cpi::read_token_balance(ctx.accounts.lst_fee_ata.account())?;
     // #999: Also detect 0-custody PDA-owned `lst_manager_fee_ata` (when distinct from `lst_fee_ata`)
     // so `SolDeposit` / `StakeDeposit` mint fees accumulated there are burned in the same crank!
-    let mgr_fee_owned_by_pda = !anchor_lang::address_eq(&lst_mgr_fee_key, &fee_ata_key)
+    let mgr_fee_owned_by_pda = !lp_addr_eq(&lst_mgr_fee_key, &fee_ata_key)
         && cpi::verify_pda_token_account(
             ctx.accounts.lst_manager_fee_ata.account(),
             &lst_mint_key,
@@ -1002,7 +1002,7 @@ pub fn handle_crank_harvest_and_burn(
             0
         };
         let effective_creator_bps = if raw_creator_harvest_bps > 0
-            && !anchor_lang::address_eq(&creator_key, &Address::default())
+            && !lp_addr_eq(&creator_key, &Address::default())
         {
             let creator_view = ctx.accounts.creator_lst_ata.account();
             if creator_view.owned_by(&SYSTEM_PROGRAM_ID) || creator_view.data_len() == 0 {
@@ -1018,7 +1018,7 @@ pub fn handle_crank_harvest_and_burn(
                     &ATA_PROGRAM_ID,
                 );
                 require!(
-                    anchor_lang::address_eq(&creator_ata_key, &expected_creator_ata),
+                    lp_addr_eq(&creator_ata_key, &expected_creator_ata),
                     ToroError::Unauthorized
                 );
                 0
@@ -1029,7 +1029,7 @@ pub fn handle_crank_harvest_and_burn(
                     &TOKEN_2022_PROGRAM_ID,
                 )?;
                 require!(
-                    anchor_lang::address_eq(&creator_acc.owner, &creator_key),
+                    lp_addr_eq(&creator_acc.owner, &creator_key),
                     ToroError::Unauthorized
                 );
                 raw_creator_harvest_bps
@@ -1386,7 +1386,7 @@ pub struct BurnToroSolSink {
 
 pub fn handle_burn_torosol_sink(ctx: &mut Context<BurnToroSolSink>, amount: u64) -> Result<()> {
     require!(
-        anchor_lang::address_eq(
+        lp_addr_eq(
             ctx.accounts.token_2022_program.address(),
             &TOKEN_2022_PROGRAM_ID
         ),
@@ -1433,24 +1433,63 @@ pub struct CrankLstFeeLever {
     pub token_2022_program: UncheckedAccount,
 }
 
-/// Derives on-chain `quote_per_base` spot price (`Q64`) strictly from a verified
-/// Orca Whirlpool account pairing `(base_mint, quote_mint)` with `liquidity > 0`.
+/// Non-inlined 32-byte address equality (keeps SBF `.text` compact).
+#[inline(never)]
+fn lp_addr_eq(a: &Address, b: &Address) -> bool {
+    a.as_ref() == b.as_ref()
+}
+
+/// Verifies `pool_view` matches `mp_view.whirlpool` for `expected_mp_key` + `lst_mint_key` (v2.3 #1144).
+#[inline(never)]
+fn verify_pinned_lst_whirlpool(
+    pool_view: &AccountView,
+    mp_view: &AccountView,
+    expected_mp_key: &Address,
+    lst_mint_key: &Address,
+) -> Result<()> {
+    if !lp_addr_eq(mp_view.address(), expected_mp_key) || !mp_view.owned_by(&crate::ID) {
+        return Err(ToroError::InvalidPool.into());
+    }
+    let d = mp_view.try_borrow()?;
+    if d.len() != 8 + core::mem::size_of::<crate::liq_manager::ManagedPair>()
+        || &d[..8] != crate::liq_manager::ManagedPair::DISCRIMINATOR
+    {
+        return Err(ToroError::InvalidPool.into());
+    }
+    let am_off = 8 + core::mem::offset_of!(crate::liq_manager::ManagedPair, asset_mint);
+    let wp_off = 8 + core::mem::offset_of!(crate::liq_manager::ManagedPair, whirlpool);
+    if &d[am_off..am_off + 32] != lst_mint_key.as_ref()
+        || &d[wp_off..wp_off + 32] != pool_view.address().as_ref()
+    {
+        return Err(ToroError::InvalidPool.into());
+    }
+    Ok(())
+}
+
+/// Minimum active Orca Whirlpool liquidity required to act as an on-chain fee-lever spot oracle (v2.3 #1144).
+const MIN_ORACLE_WHIRLPOOL_LIQUIDITY: u128 = 1_000_000;
+
+/// Derives on-chain `quote_per_base` spot price (`Q64`) strictly from a pinned, verified
+/// Orca Whirlpool account pairing `(base_mint, quote_mint)` with `liquidity >= MIN_ORACLE_WHIRLPOOL_LIQUIDITY`.
+#[inline(never)]
 fn derive_verified_whirlpool_price_x64(
     pool_view: &AccountView,
     base_mint: &Address,
     quote_mint: &Address,
 ) -> Result<u128> {
     let wp = cpi::orca_parse_whirlpool(pool_view)?;
-    require!(wp.liquidity > 0 && wp.sqrt_price > 0, ToroError::InsufficientLiquidity);
+    if wp.liquidity < MIN_ORACLE_WHIRLPOOL_LIQUIDITY || wp.sqrt_price == 0 {
+        return Err(ToroError::InsufficientLiquidity.into());
+    }
     let price_b_per_a = wp.spot_price_b_per_a_x64();
     require!(price_b_per_a > 0, ToroError::InvalidPool);
 
-    if anchor_lang::address_eq(&wp.token_mint_a, base_mint)
-        && anchor_lang::address_eq(&wp.token_mint_b, quote_mint)
+    if lp_addr_eq(&wp.token_mint_a, base_mint)
+        && lp_addr_eq(&wp.token_mint_b, quote_mint)
     {
         Ok(price_b_per_a)
-    } else if anchor_lang::address_eq(&wp.token_mint_a, quote_mint)
-        && anchor_lang::address_eq(&wp.token_mint_b, base_mint)
+    } else if lp_addr_eq(&wp.token_mint_a, quote_mint)
+        && lp_addr_eq(&wp.token_mint_b, base_mint)
     {
         // Invert Q64: `floor(2^128 / price_b_per_a)` without u128 overflow via two 2^32 shifts.
         let mut rem = Q64;
@@ -1486,13 +1525,13 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
     let lst_sp_prog_key = ctx.accounts.launched_lst.stake_pool_program;
     let lst_bump = ctx.accounts.launched_lst.bump;
     require!(
-        anchor_lang::address_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
-            && anchor_lang::address_eq(ctx.accounts.lst_stake_pool.address(), &lst_sp_key)
-            && anchor_lang::address_eq(
+        lp_addr_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
+            && lp_addr_eq(ctx.accounts.lst_stake_pool.address(), &lst_sp_key)
+            && lp_addr_eq(
                 ctx.accounts.torosol_stake_pool.address(),
                 &toro_common::TOROSOL_STAKE_POOL
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.token_2022_program.address(),
                 &TOKEN_2022_PROGRAM_ID
             ),
@@ -1513,38 +1552,56 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
     )
     .unwrap_or(Q64);
 
-    // Parse optional trailing accounts cleanly with 100% backwards compatibility (#999):
+    // Parse optional trailing accounts cleanly with v2.3 pinned-pool verification (#1144/#1153):
     // - `[]` -> NAV floor spot, T22 lever only
-    // - `[whirlpool]` -> verified Orca Whirlpool spot, T22 lever only
-    // - `[stake_pool_program, stake_pool(mut)]` -> NAV floor spot + StakePool SetFee CPIs!
-    // - `[whirlpool, stake_pool_program, stake_pool(mut)]` -> Whirlpool spot + StakePool SetFee CPIs!
-    let (opt_whirlpool, opt_sp_cpi) = {
+    // - `[stake_pool_program, stake_pool(mut)]` -> NAV floor spot + StakePool SetFee CPIs
+    // - `[whirlpool, managed_pair]` -> pinned `ManagedPair.whirlpool` spot, T22 lever only
+    // - `[whirlpool, managed_pair, stake_pool_program, stake_pool(mut)]` or
+    //   `[whirlpool, stake_pool_program, stake_pool(mut), managed_pair]` -> pinned spot + SetFee CPIs
+    // Any Whirlpool supplied WITHOUT its verified `ManagedPair` PDA fails closed (`InvalidPool`)!
+    let expected_mp_key = ctx.accounts.launched_lst.managed_pair_pda;
+    let (opt_whirlpool, opt_managed_pair, opt_sp_cpi) = {
         let rem = ctx.remaining_accounts();
-        if rem.len() >= 2 && anchor_lang::address_eq(rem[0].address(), &lst_sp_prog_key) {
-            (None, Some((&rem[0], &rem[1])))
-        } else if rem.len() >= 3 {
-            (Some(&rem[0]), Some((&rem[1], &rem[2])))
-        } else if let Some(first) = rem.first() {
-            (Some(first), None)
+        if rem.len() >= 2 && lp_addr_eq(rem[0].address(), &lst_sp_prog_key) {
+            (None, None, Some((&rem[0], &rem[1])))
+        } else if rem.len() >= 4 && lp_addr_eq(rem[1].address(), &expected_mp_key) {
+            (Some(&rem[0]), Some(&rem[1]), Some((&rem[2], &rem[3])))
+        } else if rem.len() >= 4 && lp_addr_eq(rem[3].address(), &expected_mp_key) {
+            (Some(&rem[0]), Some(&rem[3]), Some((&rem[1], &rem[2])))
+        } else if rem.len() >= 2 && lp_addr_eq(rem[1].address(), &expected_mp_key) {
+            (Some(&rem[0]), Some(&rem[1]), None)
+        } else if !rem.is_empty() {
+            return Err(ToroError::InvalidPool.into());
         } else {
-            (None, None)
+            (None, None, None)
         }
     };
 
-    // Derive spot & volume STRICTLY from verified on-chain state (#765 #3 — zero untrusted args!):
+    // Derive spot & volume STRICTLY from pinned on-chain state (v2.3 #1144/#1153):
     let spot_to_use = if let Some(pool_view) = opt_whirlpool {
+        let mp_view = opt_managed_pair.ok_or(ToroError::InvalidPool)?;
+        verify_pinned_lst_whirlpool(pool_view, mp_view, &expected_mp_key, &lst_mint_key)?;
         derive_verified_whirlpool_price_x64(pool_view, &lst_mint_key, &TOROSOL_MINT)?
     } else {
         floor_price_x64
     };
-    let onchain_withheld_vol = {
+
+    let clock = Clock::get()?;
+    let (onchain_withheld_vol, has_fee_auth, t22_activation_pending) = {
         let d = ctx.accounts.lst_mint.account().try_borrow()?;
         let (_, fc) =
             inspect_t22_mint_extensions(&d).map_err(|_| ToroError::InvalidExtension)?;
-        fc.map(|c| c.withheld_amount).unwrap_or(0)
+        let withheld = fc.map(|c| c.withheld_amount).unwrap_or(0);
+        let auth_ok = matches!(
+            fc.and_then(|c| c.transfer_fee_config_authority),
+            Some(ref a) if lp_addr_eq(a, ctx.accounts.launched_lst.account().address())
+        );
+        // v2.3 (#1130/#1143 S-LST3): Lock out T22 SetTransferFee while `clock.epoch < newer_epoch`
+        // so upstream Token-2022 cannot overwrite `newer_epoch = clock.epoch + 2` (Zeno starvation)!
+        let pending = fc.map(|c| clock.epoch < c.newer_epoch).unwrap_or(false);
+        (withheld, auth_ok, pending)
     };
 
-    let clock = Clock::get()?;
     let old_bps = ctx.accounts.launched_lst.transfer_fee_lever.current_bps;
     let snap = record_twap_observation(
         &mut ctx.accounts.launched_lst.twap_ring,
@@ -1554,14 +1611,24 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
         clock.unix_timestamp,
         clock.slot,
     )?;
-    // Apply 10bp deadband on upstream 2-epoch-delayed T22 `SetTransferFee` (#999) so minor
-    // volatility noise never resets `newerTransferFee`'s activation epoch.
-    let outcome = ctx
-        .accounts
-        .launched_lst
-        .transfer_fee_lever
-        .apply_twap_snapshot_with_deadband(&snap, T22_SET_FEE_DEADBAND_BPS)
-        .map_err(map_lever_err)?;
+    // Apply 10bp deadband on upstream 2-epoch-delayed T22 `SetTransferFee` (#999) + Zeno lockout
+    // (`clock.epoch >= fc.newer_epoch`, #1130/#1143) so pending fee changes ALWAYS activate!
+    let outcome = if t22_activation_pending {
+        toro_common::FeeCrankOutcome {
+            observed: snap.observed,
+            fee_changed: false,
+            new_bps: old_bps,
+            twap_price_x64: snap.twap_price_x64,
+            twap_vol_bps: snap.twap_vol_bps,
+            window_fee_volume: snap.window_fee_volume,
+        }
+    } else {
+        ctx.accounts
+            .launched_lst
+            .transfer_fee_lever
+            .apply_twap_snapshot_with_deadband(&snap, T22_SET_FEE_DEADBAND_BPS)
+            .map_err(map_lever_err)?
+    };
 
     let bump_arr = [lst_bump];
     let lst_seeds: &[&[u8]] = &[LAUNCHED_LST_SEED, lst_mint_key.as_ref(), &bump_arr];
@@ -1569,15 +1636,6 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
     if outcome.fee_changed {
         ctx.accounts.launched_lst.transfer_fee_bps = outcome.new_bps;
         // Apply Token-2022 SetTransferFee if LaunchedLst PDA holds transfer_fee_config_authority!
-        let has_fee_auth = {
-            let d = ctx.accounts.lst_mint.account().try_borrow()?;
-            let (_, fc) =
-                inspect_t22_mint_extensions(&d).map_err(|_| ToroError::InvalidExtension)?;
-            matches!(
-                fc.and_then(|c| c.transfer_fee_config_authority),
-                Some(ref a) if anchor_lang::address_eq(a, ctx.accounts.launched_lst.account().address())
-            )
-        };
         if has_fee_auth {
             cpi::set_transfer_fee(
                 ctx.accounts.lst_mint.account(),
@@ -1607,7 +1665,7 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
     // #999 / #1010: Realtime StakePool `SolDeposit`/`StakeDeposit`/`SolReferral`/`StakeReferral`
     // + 2-epoch `FutureEpoch::Two`-aware `<= 1.5x` clamped `SolWithdrawal`/`StakeWithdrawal`!
     let launched_lst_key = *ctx.accounts.launched_lst.account().address();
-    let is_pda_manager = anchor_lang::address_eq(&lst_sp.manager, &launched_lst_key);
+    let is_pda_manager = lp_addr_eq(&lst_sp.manager, &launched_lst_key);
     let cur_sol_dep = core::cmp::min(lst_sp.sol_deposit_fee.approx_bps(), 10_000) as u16;
     let cur_stake_dep = core::cmp::min(lst_sp.stake_deposit_fee.approx_bps(), 10_000) as u16;
     let cur_sol_wd = core::cmp::min(lst_sp.sol_withdrawal_fee.approx_bps(), 10_000) as u16;
@@ -1618,12 +1676,12 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
 
     if let Some((sp_prog_view, sp_mut_view)) = opt_sp_cpi {
         require!(
-            anchor_lang::address_eq(sp_prog_view.address(), &lst_sp_prog_key)
+            lp_addr_eq(sp_prog_view.address(), &lst_sp_prog_key)
                 && sp_prog_view.executable(),
             ToroError::InvalidStakePoolProgram
         );
         require!(
-            anchor_lang::address_eq(sp_mut_view.address(), &lst_sp_key)
+            lp_addr_eq(sp_mut_view.address(), &lst_sp_key)
                 && sp_mut_view.is_writable(),
             ToroError::InvalidStakePool
         );
@@ -1707,7 +1765,7 @@ pub fn handle_crank_lst_fee_lever(ctx: &mut Context<CrankLstFeeLever>) -> Result
 
             // 2. Realtime SAME-SLOT `SolReferral` (tag 0) & `StakeReferral` (tag 1):
             //    sync to creator's capped harvest share (0% once creator is renounced!).
-            let target_ref_pct: u8 = if anchor_lang::address_eq(
+            let target_ref_pct: u8 = if lp_addr_eq(
                 &ctx.accounts.launched_lst.creator,
                 &Address::default(),
             ) || ctx.accounts.launched_lst.creator_harvest_bps == 0
@@ -1854,8 +1912,8 @@ pub fn handle_creator_set_lst_fee(
     let lst_mint_key = ctx.accounts.launched_lst.mint;
     let lst_bump = ctx.accounts.launched_lst.bump;
     require!(
-        anchor_lang::address_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
-            && anchor_lang::address_eq(
+        lp_addr_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
+            && lp_addr_eq(
                 ctx.accounts.token_2022_program.address(),
                 &TOKEN_2022_PROGRAM_ID
             ),
@@ -1877,7 +1935,7 @@ pub fn handle_creator_set_lst_fee(
         let (_, fc) = inspect_t22_mint_extensions(&d).map_err(|_| ToroError::InvalidExtension)?;
         matches!(
             fc.and_then(|c| c.transfer_fee_config_authority),
-            Some(ref a) if anchor_lang::address_eq(a, ctx.accounts.launched_lst.account().address())
+            Some(ref a) if lp_addr_eq(a, ctx.accounts.launched_lst.account().address())
         )
     };
     if has_fee_auth {
@@ -1933,8 +1991,8 @@ pub fn handle_renounce_lst_creator(
     let prev = ctx.accounts.launched_lst.creator;
     let signer_key = *ctx.accounts.creator.address();
     require!(
-        !anchor_lang::address_eq(&prev, &Address::default())
-            && anchor_lang::address_eq(&prev, &signer_key),
+        !lp_addr_eq(&prev, &Address::default())
+            && lp_addr_eq(&prev, &signer_key),
         ToroError::FeeLeverLocked
     );
     let signer_bytes = signer_key.to_bytes();
@@ -2081,25 +2139,25 @@ pub fn handle_deposit_sol_with_referral(
     let lst_mint_key = ctx.accounts.launched_lst.mint;
     let lst_sp_prog_key = ctx.accounts.launched_lst.stake_pool_program;
     require!(
-        anchor_lang::address_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
-            && anchor_lang::address_eq(ctx.accounts.lst_stake_pool_program.address(), &lst_sp_prog_key)
-            && anchor_lang::address_eq(
+        lp_addr_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
+            && lp_addr_eq(ctx.accounts.lst_stake_pool_program.address(), &lst_sp_prog_key)
+            && lp_addr_eq(
                 ctx.accounts.lst_stake_pool.address(),
                 &ctx.accounts.launched_lst.stake_pool
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_withdraw_authority.address(),
                 &ctx.accounts.launched_lst.withdraw_authority
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_reserve_stake.address(),
                 &ctx.accounts.launched_lst.reserve_stake
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_manager_fee_ata.address(),
                 &ctx.accounts.launched_lst.manager_fee_account
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.token_2022_program.address(),
                 &TOKEN_2022_PROGRAM_ID
             ),
@@ -2254,36 +2312,36 @@ pub fn handle_crank_epoch_stake_pool(ctx: &mut Context<CrankEpochStakePool>) -> 
     let lst_bump = ctx.accounts.launched_lst.bump;
     let lst_decimals = ctx.accounts.launched_lst.decimals;
     require!(
-        anchor_lang::address_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
-            && anchor_lang::address_eq(ctx.accounts.lst_stake_pool_program.address(), &lst_sp_prog_key)
-            && anchor_lang::address_eq(
+        lp_addr_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
+            && lp_addr_eq(ctx.accounts.lst_stake_pool_program.address(), &lst_sp_prog_key)
+            && lp_addr_eq(
                 ctx.accounts.lst_stake_pool.address(),
                 &ctx.accounts.launched_lst.stake_pool
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_withdraw_authority.address(),
                 &ctx.accounts.launched_lst.withdraw_authority
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_validator_list.address(),
                 &ctx.accounts.launched_lst.validator_list
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_reserve_stake.address(),
                 &ctx.accounts.launched_lst.reserve_stake
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_manager_fee_ata.address(),
                 &ctx.accounts.launched_lst.manager_fee_account
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.token_2022_program.address(),
                 &TOKEN_2022_PROGRAM_ID
             ),
         ToroError::InvalidStakePool
     );
     require!(
-        !anchor_lang::address_eq(
+        !lp_addr_eq(
             ctx.accounts.lst_fee_ata.address(),
             ctx.accounts.cranker_lst_ata.address()
         ),
@@ -2375,7 +2433,7 @@ pub struct CrankProtocolFeeLever {
 
 pub fn handle_crank_protocol_fee_lever(ctx: &mut Context<CrankProtocolFeeLever>) -> Result<()> {
     require!(
-        anchor_lang::address_eq(
+        lp_addr_eq(
             ctx.accounts.torosol_stake_pool.address(),
             &ctx.accounts.config.torosol_stake_pool
         ),
@@ -2387,11 +2445,14 @@ pub fn handle_crank_protocol_fee_lever(ctx: &mut Context<CrankProtocolFeeLever>)
     )?;
     let floor_x64 = calc_nav_x64(sp.total_lamports, sp.pool_token_supply).unwrap_or(Q64);
 
-    // Derive spot strictly from verified on-chain `WSOL / TOROSOL` Orca Whirlpool (if passed
-    // in remaining_accounts[0]), or live StakePool NAV — ZERO untrusted caller args (#765 #3)!
+    // Derive spot strictly from pinned canonical Flagship `WSOL / TOROSOL` Orca Whirlpool
+    // (`TOROSOL_FLAGSHIP_WHIRLPOOL`, if passed in remaining_accounts[0]), or live StakePool NAV (v2.3 #1144)!
     let spot_to_use = {
         let rem = ctx.remaining_accounts();
         if let Some(pool_view) = rem.first() {
+            if !lp_addr_eq(pool_view.address(), &toro_common::TOROSOL_FLAGSHIP_WHIRLPOOL) {
+                return Err(ToroError::InvalidPool.into());
+            }
             derive_verified_whirlpool_price_x64(pool_view, &TOROSOL_MINT, &WSOL_MINT)?
         } else {
             floor_x64
@@ -2512,8 +2573,8 @@ pub fn handle_renounce_protocol_authority(
     let prev = ctx.accounts.config.authority;
     let signer = *ctx.accounts.authority.address();
     require!(
-        !anchor_lang::address_eq(&prev, &Address::default())
-            && anchor_lang::address_eq(&prev, &signer),
+        !lp_addr_eq(&prev, &Address::default())
+            && lp_addr_eq(&prev, &signer),
         ToroError::FeeLeverLocked
     );
     let signer_bytes = signer.to_bytes();
@@ -2592,7 +2653,7 @@ pub fn handle_execute_transfer_hook_adapter(
         ToroError::InvalidExtension
     );
     require!(
-        !anchor_lang::address_eq(
+        !lp_addr_eq(
             ctx.accounts.source_ref.account().address(),
             ctx.accounts.dest_ref.account().address()
         ),
@@ -2605,7 +2666,7 @@ pub fn handle_execute_transfer_hook_adapter(
         &TOKEN_2022_PROGRAM_ID,
     )?;
     require!(
-        anchor_lang::address_eq(&src_tok.owner, ctx.accounts.source_actor.address()),
+        lp_addr_eq(&src_tok.owner, ctx.accounts.source_actor.address()),
         ToroError::Unauthorized
     );
     {
@@ -2734,36 +2795,36 @@ pub fn handle_withdraw_sol_with_ratchet(
     let lst_mint_key = ctx.accounts.launched_lst.mint;
     let lst_sp_prog_key = ctx.accounts.launched_lst.stake_pool_program;
     require!(
-        anchor_lang::address_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
-            && anchor_lang::address_eq(
+        lp_addr_eq(ctx.accounts.lst_mint.address(), &lst_mint_key)
+            && lp_addr_eq(
                 ctx.accounts.lst_stake_pool_program.address(),
                 &lst_sp_prog_key
             )
             && ctx.accounts.lst_stake_pool_program.account().executable()
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_stake_pool.address(),
                 &ctx.accounts.launched_lst.stake_pool
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_withdraw_authority.address(),
                 &ctx.accounts.launched_lst.withdraw_authority
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_reserve_stake.address(),
                 &ctx.accounts.launched_lst.reserve_stake
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.lst_manager_fee_ata.address(),
                 &ctx.accounts.launched_lst.manager_fee_account
             )
-            && anchor_lang::address_eq(
+            && lp_addr_eq(
                 ctx.accounts.token_2022_program.address(),
                 &TOKEN_2022_PROGRAM_ID
             ),
         ToroError::InvalidStakePool
     );
     require!(
-        !anchor_lang::address_eq(
+        !lp_addr_eq(
             ctx.accounts.withdrawer_lst_ata.address(),
             ctx.accounts.lst_manager_fee_ata.address()
         ),
@@ -2775,7 +2836,7 @@ pub fn handle_withdraw_sol_with_ratchet(
         &TOKEN_2022_PROGRAM_ID,
     )?;
     require!(
-        anchor_lang::address_eq(&src_tok.owner, ctx.accounts.withdrawer.address()),
+        lp_addr_eq(&src_tok.owner, ctx.accounts.withdrawer.address()),
         ToroError::Unauthorized
     );
 
@@ -2935,22 +2996,22 @@ pub fn handle_accept_stake_pool_manager(
     let launched_lst_key = *ctx.accounts.launched_lst.account().address();
 
     require!(
-        anchor_lang::address_eq(
+        lp_addr_eq(
             ctx.accounts.lst_stake_pool_program.address(),
             &lst_sp_prog_key
         ) && ctx.accounts.lst_stake_pool_program.account().executable()
-            && anchor_lang::address_eq(ctx.accounts.lst_stake_pool.address(), &lst_sp_key),
+            && lp_addr_eq(ctx.accounts.lst_stake_pool.address(), &lst_sp_key),
         ToroError::InvalidStakePool
     );
 
     let (parsed_sp, _, _) =
         cpi::parse_stake_pool(ctx.accounts.lst_stake_pool.account(), Some(&lst_sp_prog_key))?;
     require!(
-        anchor_lang::address_eq(&parsed_sp.pool_mint, &lst_mint_key),
+        lp_addr_eq(&parsed_sp.pool_mint, &lst_mint_key),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(&parsed_sp.manager, ctx.accounts.current_manager.address()),
+        lp_addr_eq(&parsed_sp.manager, ctx.accounts.current_manager.address()),
         ToroError::Unauthorized
     );
 
@@ -2978,8 +3039,8 @@ pub fn handle_accept_stake_pool_manager(
         cpi::parse_stake_pool(ctx.accounts.lst_stake_pool.account(), Some(&lst_sp_prog_key))?;
     let new_mgr_fee_key = *ctx.accounts.new_manager_fee_ata.address();
     require!(
-        anchor_lang::address_eq(&sp_after.manager, &launched_lst_key)
-            && anchor_lang::address_eq(&sp_after.manager_fee_account, &new_mgr_fee_key),
+        lp_addr_eq(&sp_after.manager, &launched_lst_key)
+            && lp_addr_eq(&sp_after.manager_fee_account, &new_mgr_fee_key),
         ToroError::InvalidStakePool
     );
 

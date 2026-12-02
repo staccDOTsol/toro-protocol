@@ -29,6 +29,7 @@ export interface ParsedCliOptions {
   proceedsSplitBps: number
   proceedsSplitMinUsd: number
   proceedsSplitStatePath?: string
+  heliusRebateAddress?: PublicKey
   printLaunchd: boolean
   help: boolean
 }
@@ -60,6 +61,7 @@ export function formatCliHelp(): string {
     `  --proceeds-split-bps <n>         Optional proceeds-split rate in bps (default ${DEFAULT_PROCEEDS_SPLIT_BPS})`,
     `  --proceeds-split-min-usd <n>     Minimum USD batch size before SOL flush (default ${DEFAULT_PROCEEDS_SPLIT_MIN_USD.toFixed(2)})`,
     '  --proceeds-split-state <path>    Optional JSON ledger path for proceeds-split accruals',
+    '  --helius-rebate-address <pk>     Optional Helius backrun rebate address (opt-in; only on *.helius-rpc.com)',
     '  --print-launchd                  Print macOS launchd sidecar plist template and exit',
     '  -h, --help                       Show this help message',
   ].join('\n')
@@ -95,6 +97,7 @@ export function parseCliArgs(
     ? Number(env.TORO_PROCEEDS_SPLIT_MIN_USD.trim())
     : DEFAULT_PROCEEDS_SPLIT_MIN_USD
   let proceedsSplitStatePath = env.TORO_PROCEEDS_SPLIT_STATE?.trim() || undefined
+  let heliusRebateAddressStr = env.TORO_HELIUS_REBATE_ADDRESS?.trim() || undefined
   let printLaunchd = false
   let help = false
 
@@ -227,6 +230,10 @@ export function parseCliArgs(
         proceedsSplitStatePath = nextValue(i, arg)
         i += 1
         break
+      case '--helius-rebate-address':
+        heliusRebateAddressStr = nextValue(i, arg)
+        i += 1
+        break
       case '--print-launchd':
         printLaunchd = true
         break
@@ -263,6 +270,18 @@ export function parseCliArgs(
     }
   }
 
+  let heliusRebateAddress: PublicKey | undefined
+  if (heliusRebateAddressStr) {
+    try {
+      heliusRebateAddress = new PublicKey(heliusRebateAddressStr)
+    } catch {
+      throw new Error(`Invalid --helius-rebate-address: ${heliusRebateAddressStr}`)
+    }
+    if (heliusRebateAddress.equals(PublicKey.default)) {
+      throw new Error('Invalid --helius-rebate-address: cannot be default/zero PublicKey')
+    }
+  }
+
   return {
     rpcUrl,
     programId: new PublicKey(programIdStr),
@@ -281,6 +300,7 @@ export function parseCliArgs(
     proceedsSplitBps,
     proceedsSplitMinUsd,
     proceedsSplitStatePath,
+    heliusRebateAddress,
     printLaunchd,
     help,
   }
@@ -335,6 +355,7 @@ async function main(): Promise<void> {
           priorityMicroLamports: opts.priorityMicroLamports > 0 ? opts.priorityMicroLamports : undefined,
         }
       : undefined,
+    heliusRebateAddress: opts.heliusRebateAddress,
   })
 
   process.on('SIGINT', () => runner.stop())

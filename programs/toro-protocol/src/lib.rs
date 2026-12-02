@@ -8,7 +8,7 @@
 //! - `fee_levers`: Unified `FeeLever` + reusable 16-slot `TwapRingBuffer` + 3-tier `AggroPreset` (`@launchpad-dev`)
 //! - `slot_ref_fee`: Native PR #1508 `SlotReferenceFee` quadratic repetition ratchet (`@launchpad-dev`)
 
-#![no_std]
+#![cfg_attr(not(feature = "idl-build"), no_std)]
 
 use anchor_lang::prelude::*;
 

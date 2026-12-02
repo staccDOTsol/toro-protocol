@@ -831,7 +831,20 @@ fn launchpad_full_lifecycle_burnt_torosol_sink_60_40_fee_lever_and_pr1508() {
         &orca_pk,
     );
 
-    let build_lever_crank_ix = |opt_pool: Option<Pubkey>| {
+    // v2.3 (#1144/#1153): Seed pinned ManagedPair PDA for `lst_mint` -> `lst_whirlpool`!
+    let (lst_mp_pda, _) =
+        Pubkey::find_program_address(&[b"managed-pair", lst_mint.as_ref()], &program);
+    {
+        let mut mp_bytes = vec![0u8; 8 + core::mem::size_of::<toro_protocol::liq_manager::ManagedPair>()];
+        mp_bytes[..8].copy_from_slice(<toro_protocol::liq_manager::ManagedPair as anchor_lang::Discriminator>::DISCRIMINATOR);
+        let am_off = 8 + core::mem::offset_of!(toro_protocol::liq_manager::ManagedPair, asset_mint);
+        let wp_off = 8 + core::mem::offset_of!(toro_protocol::liq_manager::ManagedPair, whirlpool);
+        mp_bytes[am_off..am_off + 32].copy_from_slice(lst_mint.as_ref());
+        mp_bytes[wp_off..wp_off + 32].copy_from_slice(lst_whirlpool.as_ref());
+        plant_account(&mut svm, &lst_mp_pda, 20_000_000, mp_bytes, &program);
+    }
+
+    let build_lever_crank_ix = |opt_pool: Option<Pubkey>, include_mp: bool| {
         let mut accs = vec![
             AccountMeta::new_readonly(cranker.pubkey(), true),
             AccountMeta::new(launched_lst_pda, false),
@@ -844,22 +857,28 @@ fn launchpad_full_lifecycle_burnt_torosol_sink_60_40_fee_lever_and_pr1508() {
         ];
         if let Some(p) = opt_pool {
             accs.push(AccountMeta::new_readonly(p, false));
+            if include_mp {
+                accs.push(AccountMeta::new_readonly(lst_mp_pda, false));
+            }
         }
         Instruction::new_with_bytes(program, &[5u8], accs)
     };
 
-    // Spoofed Whirlpool in remaining_accounts[0] -> REJECTED (`InvalidPool`)!
-    let _ = send_ix_err(&mut svm, build_lever_crank_ix(Some(spoof_whirlpool)), &cranker);
+    // Unpinned Whirlpool WITHOUT ManagedPair PDA -> REJECTED (`InvalidPool`, v2.3 #1144)!
+    let _ = send_ix_err(&mut svm, build_lever_crank_ix(Some(lst_whirlpool), false), &cranker);
+    // Spoofed Whirlpool in remaining_accounts[0] even WITH ManagedPair -> REJECTED (`InvalidPool`)!
+    let _ = send_ix_err(&mut svm, build_lever_crank_ix(Some(spoof_whirlpool), true), &cranker);
 
     // Same-slot attempt -> strict no-op, fee stays 200 bps!
-    send_ix(&mut svm, build_lever_crank_ix(Some(lst_whirlpool)), &cranker);
+    send_ix(&mut svm, build_lever_crank_ix(Some(lst_whirlpool), true), &cranker);
     {
         let acc = svm.get_account(&addr(&launched_lst_pda)).unwrap();
         let st: &LaunchedLst = bytemuck::from_bytes(&acc.data[8..]);
         assert_eq!(st.transfer_fee_bps, 200, "same-slot crank must NOT shift fee!");
     }
 
-    // Advance time >= 15s twice against verified on-chain Whirlpool divergence -> AutoTwap steps fee & calls T22 SetTransferFee!
+    // Advance time >= 15s against pinned Whirlpool divergence:
+    // Obs 1 (epoch 10): lag-integrated prev vol = 0 -> calm target steps 200 -> 150 (schedules newer_epoch = 12).
     svm.set_sysvar(&Clock {
         slot: 1_100,
         epoch_start_timestamp: 1_700_000_000,
@@ -867,7 +886,8 @@ fn launchpad_full_lifecycle_burnt_torosol_sink_60_40_fee_lever_and_pr1508() {
         leader_schedule_epoch: 11,
         unix_timestamp: 1_700_000_030,
     });
-    send_ix(&mut svm, build_lever_crank_ix(Some(lst_whirlpool)), &cranker);
+    send_ix(&mut svm, build_lever_crank_ix(Some(lst_whirlpool), true), &cranker);
+    // Obs 2 still in epoch 10 (< newer_epoch = 12): v2.3 S-LST3 Zeno lockout MUST keep fee at 150 (no overwrite)!
     svm.set_sysvar(&Clock {
         slot: 1_200,
         epoch_start_timestamp: 1_700_000_000,
@@ -875,7 +895,21 @@ fn launchpad_full_lifecycle_burnt_torosol_sink_60_40_fee_lever_and_pr1508() {
         leader_schedule_epoch: 11,
         unix_timestamp: 1_700_000_060,
     });
-    let lever_meta = send_ix(&mut svm, build_lever_crank_ix(Some(lst_whirlpool)), &cranker);
+    send_ix(&mut svm, build_lever_crank_ix(Some(lst_whirlpool), true), &cranker);
+    {
+        let acc = svm.get_account(&addr(&launched_lst_pda)).unwrap();
+        let st: &LaunchedLst = bytemuck::from_bytes(&acc.data[8..]);
+        assert_eq!(st.transfer_fee_bps, 150, "v2.3 S-LST3: Zeno lockout must hold fee while epoch < newer_epoch!");
+    }
+    // Obs 3 at epoch 12 (>= newer_epoch = 12): scheduled fee activated -> AutoTwap surges cleanly up within [150..500]!
+    svm.set_sysvar(&Clock {
+        slot: 1_300,
+        epoch_start_timestamp: 1_700_000_000,
+        epoch: 12,
+        leader_schedule_epoch: 13,
+        unix_timestamp: 1_700_000_090,
+    });
+    let lever_meta = send_ix(&mut svm, build_lever_crank_ix(Some(lst_whirlpool), true), &cranker);
     println!("[5] crank_lst_fee_lever (verified Whirlpool AutoTwap + T22 SetTransferFee) CU={}", lever_meta.compute_units_consumed);
     {
         let acc = svm.get_account(&addr(&launched_lst_pda)).unwrap();
@@ -1778,6 +1812,21 @@ fn launchpad_full_lifecycle_burnt_torosol_sink_60_40_fee_lever_and_pr1508() {
             build_whirlpool_data(&lst4_mint, &toro_mint_pk, 1_000_000_000, Q64 * 2),
             &orca_pk,
         );
+        // v2.3 (#1144/#1153): Seed pinned `ManagedPair` PDA for `lst4_mint` -> `lst4_whirlpool`.
+        {
+            let mut mp_bytes =
+                vec![0u8; 8 + core::mem::size_of::<toro_protocol::liq_manager::ManagedPair>()];
+            mp_bytes[..8].copy_from_slice(
+                <toro_protocol::liq_manager::ManagedPair as anchor_lang::Discriminator>::DISCRIMINATOR,
+            );
+            let am_off =
+                8 + core::mem::offset_of!(toro_protocol::liq_manager::ManagedPair, asset_mint);
+            let wp_off =
+                8 + core::mem::offset_of!(toro_protocol::liq_manager::ManagedPair, whirlpool);
+            mp_bytes[am_off..am_off + 32].copy_from_slice(lst4_mint.as_ref());
+            mp_bytes[wp_off..wp_off + 32].copy_from_slice(lst4_whirlpool.as_ref());
+            plant_account(&mut svm, &lst4_mp_pda, 20_000_000, mp_bytes, &program);
+        }
 
         // Launch `lst4` (`MostAggro`, `AutoTwap`, `creator_harvest_bps = 0`, `burn_share_bps = 6_000`)
         let mut launch4_data = vec![1u8];
@@ -1847,13 +1896,40 @@ fn launchpad_full_lifecycle_burnt_torosol_sink_60_40_fee_lever_and_pr1508() {
                     AccountMeta::new_readonly(t22_pk, false),
                     AccountMeta::new_readonly(event_authority, false),
                     AccountMeta::new_readonly(program, false),
-                    // Optional trailing `[whirlpool, stake_pool_program, stake_pool(mut)]`:
+                    // Optional trailing `[whirlpool, managed_pair, stake_pool_program, stake_pool(mut)]`:
                     AccountMeta::new_readonly(lst4_whirlpool, false),
+                    AccountMeta::new_readonly(lst4_mp_pda, false),
                     AccountMeta::new_readonly(sp_prog_pk, false),
                     AccountMeta::new(lst4_sp, false),
                 ],
             )
         };
+        // Unpinned `[whirlpool, sp_prog, sp_mut]` without `ManagedPair` MUST fail closed (`InvalidPool`).
+        let unpinned_err = send_ix_err(
+            &mut svm,
+            Instruction::new_with_bytes(
+                program,
+                &[5u8],
+                vec![
+                    AccountMeta::new_readonly(cranker.pubkey(), true),
+                    AccountMeta::new(launched_lst4_pda, false),
+                    AccountMeta::new(lst4_mint, false),
+                    AccountMeta::new_readonly(lst4_sp, false),
+                    AccountMeta::new_readonly(toro_sp_pk, false),
+                    AccountMeta::new_readonly(t22_pk, false),
+                    AccountMeta::new_readonly(event_authority, false),
+                    AccountMeta::new_readonly(program, false),
+                    AccountMeta::new_readonly(lst4_whirlpool, false),
+                    AccountMeta::new_readonly(sp_prog_pk, false),
+                    AccountMeta::new(lst4_sp, false),
+                ],
+            ),
+            &cranker,
+        );
+        assert!(
+            unpinned_err.contains("Custom(6014)"),
+            "unpinned disc 5 Whirlpool with StakePool must fail closed (InvalidPool 6014), got {unpinned_err}"
+        );
 
         // Crank A (+30s, lag-integrated vol=0 -> SolDeposit/StakeDeposit step 0->50bp same-slot,
         // SolReferral drops 15%->0% same-slot, SolWithdrawal/StakeWithdrawal clamped 0->15bp!)

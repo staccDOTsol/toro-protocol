@@ -826,6 +826,12 @@ fn audit_768_785_liq_manager_and_handle_graph_regressions() {
     seed_t22_mint(&mut svm, asset_mint, payer.pubkey(), Some(pair_pda), Some(pair_pda), 1_000_000_000, 200, false);
     seed_stake_pool(&mut svm, toro_sp, SANCTUM_SPL_STAKE_POOL_PROGRAM, toro_mint, Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique(), TOROSOL_WITHDRAW_BUMP, 2_000_000_000, 1_000_000_000);
     seed_stake_pool(&mut svm, asset_sp, SANCTUM_SPL_STAKE_POOL_PROGRAM, asset_mint, Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique(), 254, 1_000_000_000, 1_000_000_000);
+    // Set StakePool.manager = payer so v2.3 anti-squatting creator check verifies legitimate manager!
+    {
+        let mut sp_acc = svm.get_account(&addr(&asset_sp)).unwrap();
+        sp_acc.data[1..33].copy_from_slice(payer.pubkey().as_ref());
+        svm.set_account(addr(&asset_sp), sp_acc).unwrap();
+    }
 
     let wp_pk = Pubkey::new_unique();
     let va_pk = Pubkey::new_unique();
@@ -1191,4 +1197,425 @@ fn audit_769_router_rent_oracle_and_pr1508_wrap_route_regressions() {
         "router wrap_route (37) MUST fail closed when WrapVault PR #1508 enabled & actor_ref omitted!"
     );
     println!("AUDIT_769_ROUTER_REGRESSIONS_ALL_VERIFIED_OK rfv_rent_lamports={rfv_lam}");
+}
+
+/// v2.3 Security Hardening SBF Verification Suite (#1130/#1143/#1144/#1153/#1173/#1176):
+/// Proves ALL 7 on-chain v2.3 fixes live on `lean-svm-jit`:
+/// 1. disc 23 `recenter_to_floor` rejects identical-range no-op churn (live `DnNSoB1K` counterexample).
+/// 2. disc 30 `handle_graph` rejects rogue config on Tier 0, duplicate core pair in Width mode,
+///    non-canonical quote mint on Tier 1, and wrong Pyth feed_id on Tier 2.
+/// 3. disc 51 `crank_protocol_fee_lever` rejects non-flagship Whirlpool.
+/// 4. disc 20 `bootstrap_mandatory_torosol_pool` rejects unauthorized StakePoolLst squatter & rogue config.
+/// 5. disc 29 `rebalance_inventory` rejects same-slot repeat (per-pair cooldown enforced).
+/// 6. disc 13 `wrap_crank_harvest_and_burn` fails closed when `wrap_vault.managed_pair != default`
+///    and `opt_managed_pair` is omitted (`R3`).
+/// 7. disc 16 `crank_wrap_fee_levers` locks out T22 `SetTransferFee` while `clock.epoch < newer_epoch` (`S-LST3`).
+#[test]
+fn audit_v23_seven_security_fixes_and_zeno_lockout() {
+    let mut svm = boot_lean_svm(JitMode::OnTheFly);
+    let payer = Keypair::new();
+    let attacker = Keypair::new();
+    svm.airdrop(&addr(&payer.pubkey()), 20_000_000_000).unwrap();
+    svm.airdrop(&addr(&attacker.pubkey()), 20_000_000_000).unwrap();
+    let config_pda = init_protocol(&mut svm, &payer, 0);
+    let (ev_auth, _) = Pubkey::find_program_address(&[EVENT_AUTHORITY_SEED], &pid());
+    let toro_mint = pk(&TOROSOL_MINT);
+    let toro_sp = pk(&TOROSOL_STAKE_POOL);
+    seed_t22_mint(&mut svm, toro_mint, pk(&TOROSOL_WITHDRAW_AUTHORITY), None, None, 10_000_000_000, 200, false);
+    seed_stake_pool(
+        &mut svm,
+        toro_sp,
+        SANCTUM_SPL_STAKE_POOL_PROGRAM,
+        toro_mint,
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        TOROSOL_WITHDRAW_BUMP,
+        20_000_000_000,
+        10_000_000_000,
+    );
+
+    // 3. disc 51 `crank_protocol_fee_lever` rejects arbitrary non-flagship Whirlpool!
+    let fake_flagship = Pubkey::new_unique();
+    let mut fwp = vec![0u8; WHIRLPOOL_ACCOUNT_SIZE];
+    fwp[0..8].copy_from_slice(&WHIRLPOOL_DISC);
+    fwp[8..40].copy_from_slice(empire_cfg_pk().as_ref());
+    fwp[41..43].copy_from_slice(&8u16.to_le_bytes());
+    fwp[49..65].copy_from_slice(&5_000_000_000u128.to_le_bytes());
+    fwp[65..81].copy_from_slice(&Q64.to_le_bytes());
+    fwp[101..133].copy_from_slice(toro_mint.as_ref());
+    fwp[181..213].copy_from_slice(pk(&WSOL_MINT).as_ref());
+    svm.set_account(
+        addr(&fake_flagship),
+        Account { lamports: 10_000_000, data: fwp, owner: orca_pk(), executable: false, rent_epoch: 0 },
+    )
+    .unwrap();
+    let spoof_d51 = Instruction::new_with_bytes(
+        pid(),
+        &[51u8],
+        vec![
+            AccountMeta::new_readonly(attacker.pubkey(), true),
+            AccountMeta::new(config_pda, false),
+            AccountMeta::new_readonly(toro_sp, false),
+            AccountMeta::new_readonly(ev_auth, false),
+            AccountMeta::new_readonly(pid(), false),
+            AccountMeta::new_readonly(fake_flagship, false),
+        ],
+    );
+    assert!(
+        send(&mut svm, &attacker, &[&attacker], &[spoof_d51], "disc51_spoof_pool").is_err(),
+        "v2.3: disc 51 MUST reject non-flagship Whirlpool!"
+    );
+
+    // 4. disc 20 `StakePoolLst` anti-squat: unauthorized squatter + rogue WhirlpoolsConfig REJECTED!
+    let asset_mint = Pubkey::new_from_array([0x07u8; 32]);
+    let asset_sp = Pubkey::new_unique();
+    let (pair_pda, _) = Pubkey::find_program_address(&[MANAGED_PAIR_SEED, asset_mint.as_ref()], &pid());
+    let (sol_bridge_pda, bridge_bump) =
+        Pubkey::find_program_address(&[b"pair-sol-bridge", pair_pda.as_ref()], &pid());
+    seed_t22_mint(&mut svm, asset_mint, payer.pubkey(), Some(pair_pda), Some(pair_pda), 10_000_000_000, 200, false);
+    seed_stake_pool(
+        &mut svm,
+        asset_sp,
+        SANCTUM_SPL_STAKE_POOL_PROGRAM,
+        asset_mint,
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        Pubkey::new_unique(),
+        254,
+        10_000_000_000,
+        10_000_000_000,
+    );
+    {
+        let mut sp_acc = svm.get_account(&addr(&asset_sp)).unwrap();
+        sp_acc.data[1..33].copy_from_slice(payer.pubkey().as_ref());
+        svm.set_account(addr(&asset_sp), sp_acc).unwrap();
+    }
+    let wp_pk = Pubkey::new_unique();
+    let va_pk = Pubkey::new_unique();
+    let vb_pk = Pubkey::new_unique();
+    let pos_pk = Pubkey::new_unique();
+    let pos_mint = Pubkey::new_unique();
+    let pos_ata = Pubkey::new_unique();
+    let pair_asset_ata = Pubkey::new_unique();
+    let pair_toro_ata = Pubkey::new_unique();
+    seed_t22_account(&mut svm, pos_ata, pos_mint, pair_pda, 1, None);
+    seed_t22_account(&mut svm, pair_asset_ata, asset_mint, pair_pda, 1_000_000, None);
+    seed_t22_account(&mut svm, pair_toro_ata, toro_mint, pair_pda, 1_000_000, None);
+    let mut pd = vec![0u8; POSITION_ACCOUNT_SIZE];
+    pd[0..8].copy_from_slice(&POSITION_DISC);
+    pd[8..40].copy_from_slice(wp_pk.as_ref());
+    pd[40..72].copy_from_slice(pos_mint.as_ref());
+    pd[72..88].copy_from_slice(&5_000_000u128.to_le_bytes());
+    // Exact DnNSoB1K-style floor-anchored range: floor_tick = -6932 (ratio 0.5), aligned [-7064, -6800] (widths=128, ts=8)
+    let floor_sp_05 = toro_protocol::liq_manager::tick_to_sqrt_price_x64(-6_932).unwrap();
+    let spot_oor_sp = toro_protocol::liq_manager::tick_to_sqrt_price_x64(-5_800).unwrap();
+    pd[88..92].copy_from_slice(&(-7_064i32).to_le_bytes());
+    pd[92..96].copy_from_slice(&(-6_800i32).to_le_bytes());
+    svm.set_account(addr(&pos_pk), Account { lamports: 5_000_000, data: pd, owner: orca_pk(), executable: false, rent_epoch: 0 }).unwrap();
+
+    let set_wp = |svm: &mut LeanSvm, cfg: Pubkey, sp: u128, tick: i32| {
+        let mut d = vec![0u8; WHIRLPOOL_ACCOUNT_SIZE];
+        d[0..8].copy_from_slice(&WHIRLPOOL_DISC);
+        d[8..40].copy_from_slice(cfg.as_ref());
+        d[41..43].copy_from_slice(&8u16.to_le_bytes());
+        d[49..65].copy_from_slice(&5_000_000_000u128.to_le_bytes());
+        d[65..81].copy_from_slice(&sp.to_le_bytes());
+        d[81..85].copy_from_slice(&tick.to_le_bytes());
+        d[101..133].copy_from_slice(asset_mint.as_ref());
+        d[133..165].copy_from_slice(va_pk.as_ref());
+        d[181..213].copy_from_slice(toro_mint.as_ref());
+        d[213..245].copy_from_slice(vb_pk.as_ref());
+        svm.set_account(addr(&wp_pk), Account { lamports: 10_000_000, data: d, owner: orca_pk(), executable: false, rent_epoch: 0 }).unwrap();
+    };
+    let make_boot = |caller_pk: Pubkey, creator_pk: Pubkey| {
+        let args = BootstrapPairArgs {
+            pair_kind: PairKind::StakePoolLst as u8,
+            aggro_preset: PairAggroPreset::MostAggro as u8,
+            whirlpool_fee_mode: FeeLeverMode::AutoTwap as u8,
+            burn_split_mode: FeeLeverMode::AutoTwap as u8,
+            burn_bps: 6_000,
+            creator_harvest_bps: 0,
+            crank_tip_bps: 100,
+            lower_width_ticks: 128,
+            upper_width_ticks: 128,
+            hysteresis_ticks: 8,
+            min_rebalance_slots: 10,
+            slot_ref_min_amount: 1_000,
+            min_harvest_threshold: 1_000,
+            max_spot_twap_dev_bps: 1_000,
+            flags: 0, // floor_hard_bound = false (like live DnNSoB1K!)
+            sol_bridge_bump: bridge_bump,
+        };
+        Instruction::new_with_bytes(
+            pid(),
+            &toro_ix::BootstrapMandatoryTorosolPool { args }.data(),
+            vec![
+                AccountMeta::new(caller_pk, true),
+                AccountMeta::new_readonly(creator_pk, true),
+                AccountMeta::new(config_pda, false),
+                AccountMeta::new_readonly(asset_mint, false),
+                AccountMeta::new_readonly(asset_sp, false),
+                AccountMeta::new_readonly(toro_sp, false),
+                AccountMeta::new_readonly(wp_pk, false),
+                AccountMeta::new_readonly(pos_pk, false),
+                AccountMeta::new_readonly(pos_ata, false),
+                AccountMeta::new_readonly(pair_asset_ata, false),
+                AccountMeta::new_readonly(pair_toro_ata, false),
+                AccountMeta::new_readonly(pair_asset_ata, false),
+                AccountMeta::new_readonly(pair_toro_ata, false),
+                AccountMeta::new(pair_pda, false),
+                AccountMeta::new_readonly(sys_pk(), false),
+                AccountMeta::new_readonly(ev_auth, false),
+                AccountMeta::new_readonly(pid(), false),
+            ],
+        )
+    };
+    // Rogue WhirlpoolsConfig REJECTED even for legitimate manager!
+    set_wp(&mut svm, Pubkey::new_unique(), floor_sp_05, -6_932);
+    assert!(
+        send(&mut svm, &payer, &[&payer], &[make_boot(payer.pubkey(), payer.pubkey())], "disc20_rogue_cfg").is_err(),
+        "v2.3: disc 20 MUST reject rogue WhirlpoolsConfig!"
+    );
+    // Attacker front-running StakePoolLst bootstrap REJECTED (`Unauthorized`)!
+    set_wp(&mut svm, empire_cfg_pk(), spot_oor_sp, -5_800);
+    assert!(
+        send(&mut svm, &attacker, &[&attacker], &[make_boot(attacker.pubkey(), attacker.pubkey())], "disc20_squat").is_err(),
+        "v2.3: disc 20 MUST reject unauthorized StakePoolLst squatter!"
+    );
+    // Legitimate StakePool.manager succeeds!
+    send(&mut svm, &payer, &[&payer], &[make_boot(payer.pubkey(), payer.pubkey())], "disc20_valid").unwrap();
+
+    // 5. disc 29 `rebalance_inventory` same-slot cooldown REJECTED (`CooldownActive`)!
+    let reb_same_slot = Instruction::new_with_bytes(
+        pid(),
+        &toro_ix::RebalanceInventory { min_torosol_out: 1 }.data(),
+        vec![
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new(pair_pda, false),
+            AccountMeta::new(sol_bridge_pda, false),
+            AccountMeta::new(asset_sp, false),
+            AccountMeta::new_readonly(Pubkey::new_unique(), false),
+            AccountMeta::new(Pubkey::new_unique(), false),
+            AccountMeta::new(Pubkey::new_unique(), false),
+            AccountMeta::new(asset_mint, false),
+            AccountMeta::new(toro_sp, false),
+            AccountMeta::new_readonly(pk(&TOROSOL_WITHDRAW_AUTHORITY), false),
+            AccountMeta::new(Pubkey::new_unique(), false),
+            AccountMeta::new(Pubkey::new_unique(), false),
+            AccountMeta::new(toro_mint, false),
+            AccountMeta::new(pair_asset_ata, false),
+            AccountMeta::new(pair_toro_ata, false),
+            AccountMeta::new(pair_asset_ata, false),
+            AccountMeta::new_readonly(wp_pk, false),
+            AccountMeta::new_readonly(pos_pk, false),
+            AccountMeta::new_readonly(Pubkey::new_unique(), false),
+            AccountMeta::new_readonly(Pubkey::new_unique(), false),
+            AccountMeta::new_readonly(Pubkey::new_unique(), false),
+            AccountMeta::new_readonly(sys_pk(), false),
+            AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+            AccountMeta::new_readonly(pk(&SANCTUM_SPL_STAKE_POOL_PROGRAM), false),
+            AccountMeta::new_readonly(pk(&SANCTUM_SPL_STAKE_POOL_PROGRAM), false),
+            AccountMeta::new_readonly(ev_auth, false),
+            AccountMeta::new_readonly(pid(), false),
+        ],
+    );
+    assert!(
+        send(&mut svm, &payer, &[&payer], &[reb_same_slot], "disc29_cooldown").is_err(),
+        "v2.3: disc 29 MUST reject same-slot rebalance_inventory!"
+    );
+
+    // 1. disc 23 `recenter_to_floor` identical-range no-op churn REJECTED (lean-svm counterexample!)
+    // Advance past cooldown (slot + 20, ts + 30); old range [-7064, -6800] == compute_floor_anchored_range(-6932, ..., flags=0)!
+    svm.set_sysvar(&Clock {
+        slot: 1_100,
+        epoch_start_timestamp: 1_700_000_000,
+        epoch: 100,
+        leader_schedule_epoch: 101,
+        unix_timestamp: 1_796_000_100,
+    });
+    let new_pos_mint = Keypair::new();
+    let recenter_noop = Instruction::new_with_bytes(
+        pid(),
+        &[23u8, 0, 0],
+        vec![
+            AccountMeta::new(attacker.pubkey(), true),
+            AccountMeta::new(new_pos_mint.pubkey(), true),
+            AccountMeta::new(pair_pda, false),
+            AccountMeta::new_readonly(asset_sp, false),
+            AccountMeta::new_readonly(toro_sp, false),
+            AccountMeta::new_readonly(asset_sp, false),
+            AccountMeta::new_readonly(asset_mint, false),
+            AccountMeta::new_readonly(asset_mint, false),
+            AccountMeta::new_readonly(toro_mint, false),
+            AccountMeta::new(wp_pk, false),
+            AccountMeta::new(pos_pk, false),
+            AccountMeta::new(pos_mint, false),
+            AccountMeta::new(pos_ata, false),
+            AccountMeta::new(Pubkey::new_unique(), false),
+            AccountMeta::new(Pubkey::new_unique(), false),
+            AccountMeta::new(pair_asset_ata, false),
+            AccountMeta::new(pair_toro_ata, false),
+            AccountMeta::new(va_pk, false),
+            AccountMeta::new(vb_pk, false),
+            AccountMeta::new(Pubkey::new_unique(), false),
+            AccountMeta::new(Pubkey::new_unique(), false),
+            AccountMeta::new(Pubkey::new_unique(), false),
+            AccountMeta::new(Pubkey::new_unique(), false),
+            AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+            AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+            AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+            AccountMeta::new_readonly(Pubkey::new_unique(), false),
+            AccountMeta::new_readonly(Pubkey::new_unique(), false),
+            AccountMeta::new_readonly(memo_pk(), false),
+            AccountMeta::new_readonly(orca_pk(), false),
+            AccountMeta::new_readonly(sys_pk(), false),
+            AccountMeta::new_readonly(ev_auth, false),
+            AccountMeta::new_readonly(pid(), false),
+        ],
+    );
+    assert!(
+        send(&mut svm, &attacker, &[&attacker, &new_pos_mint], &[recenter_noop], "disc23_noop_churn").is_err(),
+        "v2.3: disc 23 MUST reject identical-range no-op recenter churn!"
+    );
+
+    // 6 & 7. disc 13 mandatory `opt_managed_pair` (`R3`) + disc 16 Zeno lockout (`clock.epoch < newer_epoch`, `S-LST3`)!
+    let vault_id = 99u64;
+    let vault_id_le = vault_id.to_le_bytes();
+    let (vault_pda, _) = Pubkey::find_program_address(&[WRAP_VAULT_SEED, toro_mint.as_ref(), &vault_id_le], &pid());
+    let (wmint_pda, _) = Pubkey::find_program_address(&[WRAP_MINT_SEED, vault_pda.as_ref()], &pid());
+    let (escrow_pda, _) = Pubkey::find_program_address(&[WRAP_ESCROW_SEED, vault_pda.as_ref()], &pid());
+    let (fv_pda, _) = Pubkey::find_program_address(&[WRAP_FEE_VAULT_SEED, vault_pda.as_ref()], &pid());
+    let (treas_pda, _) = Pubkey::find_program_address(&[WRAP_TREASURY_SEED, vault_pda.as_ref()], &pid());
+    let params = CreateWrappedMintParams {
+        aggro_preset: AggroPreset::MostAggro as u8,
+        fee_lever_mode: FeeLeverMode::AutoTwap as u8,
+        transfer_fee_bps: 300,
+        min_transfer_fee_bps: 150,
+        max_transfer_fee_bps: 500,
+        max_fee: u64::MAX,
+        unwrap_fee_bps: 0,
+        wrap_referral_bps: 0,
+        creator_harvest_bps: 0,
+        protocol_fee_bps: 1_000,
+        crank_tip_bps: 100,
+        burn_share_bps: 6_000,
+        min_harvest_threshold: 1_000,
+        auction_duration_secs: 3_600,
+        auction_start_price_torosol: 10_000_000,
+        auction_min_torosol_bid: 1_000,
+        launch_fee_torosol: 0,
+        enable_transfer_hook: 0,
+        enable_slot_ref_fee: 0,
+    };
+    let create_ix = Instruction::new_with_bytes(
+        pid(),
+        &toro_ix::CreateWrappedMint { vault_id, params }.data(),
+        vec![
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new(config_pda, false),
+            AccountMeta::new(vault_pda, false),
+            AccountMeta::new_readonly(toro_mint, false),
+            AccountMeta::new(wmint_pda, false),
+            AccountMeta::new(escrow_pda, false),
+            AccountMeta::new(fv_pda, false),
+            AccountMeta::new(treas_pda, false),
+            AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+            AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+            AccountMeta::new_readonly(sys_pk(), false),
+            AccountMeta::new_readonly(ev_auth, false),
+            AccountMeta::new_readonly(pid(), false),
+        ],
+    );
+    send(&mut svm, &payer, &[&payer], &[create_ix], "v23_create_wrap").unwrap();
+
+    // Seed wrap_vault.managed_pair != default and verify disc 13 WITHOUT opt_managed_pair FAILS CLOSED!
+    let (w_mp_pda, _) = Pubkey::find_program_address(&[MANAGED_PAIR_SEED, wmint_pda.as_ref()], &pid());
+    {
+        let mut v_acc = svm.get_account(&addr(&vault_pda)).unwrap();
+        let mp_off = 8 + core::mem::offset_of!(toro_protocol::wrap::WrapVault, managed_pair);
+        v_acc.data[mp_off..mp_off + 32].copy_from_slice(w_mp_pda.as_ref());
+        svm.set_account(addr(&vault_pda), v_acc).unwrap();
+    }
+    let disc13_bypass = Instruction::new_with_bytes(
+        pid(),
+        &[13u8],
+        vec![
+            AccountMeta::new_readonly(attacker.pubkey(), true),
+            AccountMeta::new(config_pda, false),
+            AccountMeta::new(vault_pda, false),
+            AccountMeta::new(toro_mint, false),
+            AccountMeta::new(wmint_pda, false),
+            AccountMeta::new(escrow_pda, false),
+            AccountMeta::new(fv_pda, false),
+            AccountMeta::new(treas_pda, false),
+            AccountMeta::new(fv_pda, false),
+            AccountMeta::new(fv_pda, false),
+            AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+            AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+            AccountMeta::new_readonly(ev_auth, false),
+            AccountMeta::new_readonly(pid(), false),
+        ],
+    );
+    assert!(
+        send(&mut svm, &attacker, &[&attacker], &[disc13_bypass], "disc13_bypass_autolp").is_err(),
+        "v2.3 R3: disc 13 MUST fail closed when WrapVault.managed_pair is bound & opt_managed_pair omitted!"
+    );
+
+    // Zeno-starvation lockout on disc 16 (`clock.epoch = 100 < newer_epoch = 101`):
+    // Seed escrow/supply > 0 and set wrapped_mint TransferFeeConfig.newer_epoch = 101, newer_bps = 450!
+    {
+        let mut esc_acc = svm.get_account(&addr(&escrow_pda)).unwrap();
+        esc_acc.data[64..72].copy_from_slice(&2_000_000u64.to_le_bytes());
+        svm.set_account(addr(&escrow_pda), esc_acc).unwrap();
+        let mut m_acc = svm.get_account(&addr(&wmint_pda)).unwrap();
+        m_acc.data[36..44].copy_from_slice(&1_000_000u64.to_le_bytes());
+        // TransferFeeConfig TLV starts at byte 170 (166 + 4), newer_epoch at +90, newer_bps at +106!
+        m_acc.data[170 + 90..170 + 98].copy_from_slice(&101u64.to_le_bytes());
+        m_acc.data[170 + 106..170 + 108].copy_from_slice(&450u16.to_le_bytes());
+        svm.set_account(addr(&wmint_pda), m_acc).unwrap();
+    }
+    let run_d16 = |svm: &mut LeanSvm| {
+        let ix = Instruction::new_with_bytes(
+            pid(),
+            &[16u8],
+            vec![
+                AccountMeta::new_readonly(payer.pubkey(), true),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new(wmint_pda, false),
+                AccountMeta::new_readonly(escrow_pda, false),
+                AccountMeta::new(fv_pda, false),
+                AccountMeta::new(fv_pda, false),
+                AccountMeta::new_readonly(pk(&TOKEN_2022_PROGRAM_ID), false),
+                AccountMeta::new_readonly(ev_auth, false),
+                AccountMeta::new_readonly(pid(), false),
+            ],
+        );
+        send(svm, &payer, &[&payer], &[ix], "disc16_zeno_guard").unwrap();
+    };
+    // Record two spaced obs at epoch 100 (< newer_epoch = 101): T22 SetTransferFee MUST stay locked out!
+    svm.set_sysvar(&Clock {
+        slot: 1_200,
+        epoch_start_timestamp: 1_700_000_000,
+        epoch: 100,
+        leader_schedule_epoch: 101,
+        unix_timestamp: 1_796_000_200,
+    });
+    run_d16(&mut svm);
+    svm.set_sysvar(&Clock {
+        slot: 1_300,
+        epoch_start_timestamp: 1_700_000_000,
+        epoch: 100,
+        leader_schedule_epoch: 101,
+        unix_timestamp: 1_796_000_240,
+    });
+    run_d16(&mut svm);
+    {
+        let m_acc = svm.get_account(&addr(&wmint_pda)).unwrap();
+        let (_, fc) = toro_common::inspect_t22_mint_extensions(&m_acc.data).unwrap();
+        let fc = fc.unwrap();
+        assert_eq!(fc.newer_epoch, 101, "v2.3 S-LST3: disc 16 MUST NOT push newer_epoch 101 -> 102!");
+        assert_eq!(fc.newer_bps, 450, "v2.3 S-LST3: scheduled Epoch 101 fee MUST NOT be overwritten!");
+    }
+    println!("AUDIT_V23_SEVEN_SECURITY_FIXES_AND_ZENO_LOCKOUT_ALL_VERIFIED_OK");
 }

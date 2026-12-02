@@ -60,6 +60,12 @@ use toro_common::{
 pub use toro_common::T22_SET_FEE_DEADBAND_BPS;
 
 use crate::cpi::{initialize_transfer_fee_config, token_initialize_account3, token_initialize_mint2};
+
+/// Non-inlined 32-byte address equality (matches `liq_manager::addr_eq`, keeps SBF `.text` compact).
+#[inline(never)]
+fn wrap_addr_eq(a: &Address, b: &Address) -> bool {
+    a.as_ref() == b.as_ref()
+}
 use crate::fee_levers::{map_lever_err, parse_mode, parse_preset, record_twap_observation};
 use crate::slot_ref_fee::{apply_single_actor_reference, derive_actor_ref_pda};
 use crate::state::{
@@ -225,6 +231,7 @@ const _: () = assert!(core::mem::offset_of!(WrapVault, wrap_fee_max_bps) == 1_73
 // =============================================================================
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct CreateWrappedMintParams {
     /// `0 = Chill`, `1 = Balanced`, `2 = MostAggro`, `255 = Custom`.
     pub aggro_preset: u8,
@@ -268,6 +275,7 @@ pub struct CreateWrappedMintParams {
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct CreatorSetWrapLeversParams {
     /// `u16::MAX` = unchanged; otherwise new T22 transfer fee bps within `[min, max]`.
     pub transfer_fee_bps: u16,
@@ -659,11 +667,11 @@ fn reset_auction_clock_and_price(
 /// - Rejects `NonTransferable`, `DefaultAccountState = Frozen`, external `TransferHook != crate::ID`,
 ///   and `PermanentDelegate` (exempting verified Paxos regulated stables `PYUSD` & `USDG`).
 pub fn required_token_account_space(mint_view: &AccountView, token_program: &Address) -> Result<usize> {
-    if anchor_lang::address_eq(token_program, &TOKEN_PROGRAM_ID) {
+    if wrap_addr_eq(token_program, &TOKEN_PROGRAM_ID) {
         return Ok(toro_common::TOKEN_ACCOUNT_BASE_LEN);
     }
     require!(
-        anchor_lang::address_eq(token_program, &TOKEN_2022_PROGRAM_ID),
+        wrap_addr_eq(token_program, &TOKEN_2022_PROGRAM_ID),
         ToroError::InvalidTokenProgram
     );
     let data = mint_view.try_borrow()?;
@@ -673,7 +681,7 @@ pub fn required_token_account_space(mint_view: &AccountView, token_program: &Add
     // Reject external TransferHook != crate::ID (prevents hostile hook CU drain / unwrap brick!).
     if let Some(hook_prog) = flags.transfer_hook_program {
         require!(
-            anchor_lang::address_eq(&hook_prog, &crate::ID),
+            wrap_addr_eq(&hook_prog, &crate::ID),
             ToroError::InvalidExtension
         );
     }
@@ -682,8 +690,8 @@ pub fn required_token_account_space(mint_view: &AccountView, token_program: &Add
     if flags.has_permanent_delegate {
         let mint_addr = mint_view.address();
         require!(
-            anchor_lang::address_eq(mint_addr, &PYUSD_MINT)
-                || anchor_lang::address_eq(mint_addr, &USDG_MINT),
+            wrap_addr_eq(mint_addr, &PYUSD_MINT)
+                || wrap_addr_eq(mint_addr, &USDG_MINT),
             ToroError::InvalidExtension
         );
     }
@@ -745,7 +753,7 @@ fn read_parsed_token_account(
     let data = view.try_borrow()?;
     let acc = ParsedTokenAccount::parse(&data).map_err(|_| ToroError::InvalidTokenAccount)?;
     require!(
-        anchor_lang::address_eq(&acc.mint, expected_mint),
+        wrap_addr_eq(&acc.mint, expected_mint),
         ToroError::InvalidTokenAccount
     );
     Ok(acc)
@@ -1052,28 +1060,28 @@ pub fn wrap_internal<'a>(
     let referral_bps = core::cmp::min(wrap_vault.referral_fee_lever.current_bps, MAX_WRAP_REFERRAL_BPS);
 
     require!(
-        anchor_lang::address_eq(unwrapped_mint.address(), &unwrapped_mint_key),
+        wrap_addr_eq(unwrapped_mint.address(), &unwrapped_mint_key),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(wrapped_mint.address(), &wrapped_mint_key),
+        wrap_addr_eq(wrapped_mint.address(), &wrapped_mint_key),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(escrow.address(), &escrow_key),
+        wrap_addr_eq(escrow.address(), &escrow_key),
         ToroError::InvalidTokenAccount
     );
     require!(
-        anchor_lang::address_eq(unwrapped_token_program, &unwrapped_tp_expected),
+        wrap_addr_eq(unwrapped_token_program, &unwrapped_tp_expected),
         ToroError::InvalidTokenProgram
     );
     // Reject duplicate / self-substitution accounts (#730)
     require!(
-        !anchor_lang::address_eq(user_unwrapped_ata.address(), escrow.address()),
+        !wrap_addr_eq(user_unwrapped_ata.address(), escrow.address()),
         ToroError::DuplicateAccount
     );
     require!(
-        !anchor_lang::address_eq(user_wrapped_ata.address(), &fee_vault_key),
+        !wrap_addr_eq(user_wrapped_ata.address(), &fee_vault_key),
         ToroError::DuplicateAccount
     );
 
@@ -1196,7 +1204,7 @@ pub fn wrap_internal<'a>(
         let proto_rep =
             bps_mul_floor(slot_ref_fee_taken, protocol_fee_bps).map_err(|_| ToroError::MathOverflow)?;
         if proto_rep > 0 {
-            if anchor_lang::address_eq(&unwrapped_mint_key, &TOROSOL_MINT) {
+            if wrap_addr_eq(&unwrapped_mint_key, &TOROSOL_MINT) {
                 cpi_burn(
                     &TOKEN_2022_PROGRAM_ID,
                     CpiHandle::writable(&mut escrow),
@@ -1216,7 +1224,7 @@ pub fn wrap_internal<'a>(
                     .as_mut()
                     .ok_or(ToroError::MissingSinkAccounts)?;
                 require!(
-                    anchor_lang::address_eq(treasury.address(), &treasury_key),
+                    wrap_addr_eq(treasury.address(), &treasury_key),
                     ToroError::InvalidTokenAccount
                 );
                 let treas_before = read_parsed_token_account(
@@ -1262,10 +1270,10 @@ pub fn wrap_internal<'a>(
     let use_referrer = match referrer_wrapped_ata.as_ref() {
         Some(ref_ata)
             if referral_bps > 0
-                && !anchor_lang::address_eq(ref_ata.address(), user_wrapped_ata.address()) =>
+                && !wrap_addr_eq(ref_ata.address(), user_wrapped_ata.address()) =>
         {
             require!(
-                !anchor_lang::address_eq(ref_ata.address(), &fee_vault_key),
+                !wrap_addr_eq(ref_ata.address(), &fee_vault_key),
                 ToroError::DuplicateAccount
             );
             let _ = read_parsed_token_account(
@@ -1377,27 +1385,27 @@ pub fn unwrap_internal<'a>(
     let bump_slice = [wrap_vault.bump];
 
     require!(
-        anchor_lang::address_eq(unwrapped_mint.address(), &unwrapped_mint_key),
+        wrap_addr_eq(unwrapped_mint.address(), &unwrapped_mint_key),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(wrapped_mint.address(), &wrapped_mint_key),
+        wrap_addr_eq(wrapped_mint.address(), &wrapped_mint_key),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(escrow.address(), &escrow_key),
+        wrap_addr_eq(escrow.address(), &escrow_key),
         ToroError::InvalidTokenAccount
     );
     require!(
-        anchor_lang::address_eq(unwrapped_token_program, &unwrapped_tp_expected),
+        wrap_addr_eq(unwrapped_token_program, &unwrapped_tp_expected),
         ToroError::InvalidTokenProgram
     );
     require!(
-        !anchor_lang::address_eq(user_unwrapped_ata.address(), escrow.address()),
+        !wrap_addr_eq(user_unwrapped_ata.address(), escrow.address()),
         ToroError::DuplicateAccount
     );
     require!(
-        !anchor_lang::address_eq(user_wrapped_ata.address(), &fee_vault_key),
+        !wrap_addr_eq(user_wrapped_ata.address(), &fee_vault_key),
         ToroError::DuplicateAccount
     );
 
@@ -1601,7 +1609,7 @@ pub fn harvest_wrapped_fees_for_liq_manager(
         ToroError::InvalidAccountOwner
     );
     require!(
-        !anchor_lang::address_eq(expected_managed_pair, &Address::default()),
+        !wrap_addr_eq(expected_managed_pair, &Address::default()),
         ToroError::Unauthorized
     );
 
@@ -1624,12 +1632,12 @@ pub fn harvest_wrapped_fees_for_liq_manager(
     };
 
     require!(
-        anchor_lang::address_eq(wrapped_mint.address(), &wrapped_mint_key),
+        wrap_addr_eq(wrapped_mint.address(), &wrapped_mint_key),
         ToroError::InvalidMint
     );
-    if !anchor_lang::address_eq(&stored_mp, &Address::default()) {
+    if !wrap_addr_eq(&stored_mp, &Address::default()) {
         require!(
-            anchor_lang::address_eq(&stored_mp, expected_managed_pair),
+            wrap_addr_eq(&stored_mp, expected_managed_pair),
             ToroError::Unauthorized
         );
     }
@@ -1640,7 +1648,7 @@ pub fn harvest_wrapped_fees_for_liq_manager(
         &crate::ID,
     );
     require!(
-        anchor_lang::address_eq(wrap_vault_view.address(), &expected_vault_pda)
+        wrap_addr_eq(wrap_vault_view.address(), &expected_vault_pda)
             && bump == expected_bump,
         ToroError::InvalidAccountOwner
     );
@@ -1673,7 +1681,7 @@ pub fn harvest_wrapped_fees_for_liq_manager(
     let after = crate::cpi::read_token_balance(&dest_pda_vault)?;
     let harvested = after.checked_sub(before).ok_or(ToroError::MathOverflow)?;
 
-    if anchor_lang::address_eq(&stored_mp, &Address::default()) {
+    if wrap_addr_eq(&stored_mp, &Address::default()) {
         let mut wrap_vault_mut = *wrap_vault_view;
         let mut data = wrap_vault_mut.try_borrow_mut()?;
         let v: &mut WrapVault =
@@ -2070,7 +2078,7 @@ pub fn handle_create_wrapped_mint(
         ToroError::InvalidTokenProgram
     );
     require!(
-        anchor_lang::address_eq(
+        wrap_addr_eq(
             ctx.accounts.token_2022_program.address(),
             &TOKEN_2022_PROGRAM_ID
         ),
@@ -2358,7 +2366,7 @@ pub fn handle_create_wrapped_mint(
             let expected_sp = ctx.accounts.protocol_config.torosol_stake_pool;
             let expected_sp_prog = ctx.accounts.protocol_config.torosol_stake_pool_program;
             if rem.len() >= 3
-                && anchor_lang::address_eq(rem[2].address(), &expected_sp)
+                && wrap_addr_eq(rem[2].address(), &expected_sp)
                 && rem[2].owned_by(&expected_sp_prog)
             {
                 has_stake_pool_in_rem = true;
@@ -2393,7 +2401,7 @@ pub fn handle_create_wrapped_mint(
         };
         let torosol_mint_expected = ctx.accounts.protocol_config.torosol_mint;
         require!(
-            anchor_lang::address_eq(torosol_mint.address(), &torosol_mint_expected),
+            wrap_addr_eq(torosol_mint.address(), &torosol_mint_expected),
             ToroError::MustPairWithToroSol
         );
         let _ = read_parsed_token_account(
@@ -2453,14 +2461,14 @@ pub fn handle_create_wrapped_mint(
                     && &data[..8] == WrapVault::DISCRIMINATOR
                 {
                     let parent: &WrapVault = bytemuck::from_bytes(&data[8..]);
-                    if anchor_lang::address_eq(&parent.wrapped_mint, &unwrapped_mint_addr) {
+                    if wrap_addr_eq(&parent.wrapped_mint, &unwrapped_mint_addr) {
                         detected_depth = parent.wrap_depth.max(1).saturating_add(1);
                         continue;
                     }
                 }
                 continue;
             }
-            if anchor_lang::address_eq(&found_creator_ata, &Address::default()) {
+            if wrap_addr_eq(&found_creator_ata, &Address::default()) {
                 found_creator_ata = *acc.address();
             }
         }
@@ -2583,7 +2591,7 @@ fn load_validated_actor_ref(
     require!(acc.is_writable(), ToroError::Unauthorized);
     let (expected_pda, _) = derive_actor_ref_pda(wrap_vault_addr, user_addr);
     require!(
-        anchor_lang::address_eq(acc.address(), &expected_pda),
+        wrap_addr_eq(acc.address(), &expected_pda),
         ToroError::Unauthorized
     );
     let data = acc.try_borrow()?;
@@ -2602,7 +2610,7 @@ pub fn handle_wrap(
     min_wrapped_out: u64,
 ) -> Result<()> {
     require!(
-        anchor_lang::address_eq(
+        wrap_addr_eq(
             ctx.accounts.token_2022_program.address(),
             &TOKEN_2022_PROGRAM_ID
         ),
@@ -2627,7 +2635,7 @@ pub fn handle_wrap(
     // Optional live `ProtocolConfig` sync at `remaining[3]` (`#1010` v2.2; zero breaking account drift!).
     if let Some(pc_acc) = rem_proto_cfg {
         let (expected_pc, _) = Address::find_program_address(&[PROTOCOL_CONFIG_SEED], &crate::ID);
-        if anchor_lang::address_eq(pc_acc.address(), &expected_pc) && pc_acc.owned_by(&crate::ID) {
+        if wrap_addr_eq(pc_acc.address(), &expected_pc) && pc_acc.owned_by(&crate::ID) {
             if let Ok(pc_data) = pc_acc.try_borrow() {
                 if pc_data.len() == 8 + core::mem::size_of::<ProtocolConfig>()
                     && &pc_data[..8] == ProtocolConfig::DISCRIMINATOR
@@ -2641,7 +2649,7 @@ pub fn handle_wrap(
     }
 
     let (referrer_view, referrer_addr) = match rem_ref {
-        Some(acc) if !anchor_lang::address_eq(acc.address(), &user_wrapped_addr) => {
+        Some(acc) if !wrap_addr_eq(acc.address(), &user_wrapped_addr) => {
             let addr = *acc.address();
             (Some(acc), addr)
         }
@@ -2720,7 +2728,7 @@ pub fn handle_unwrap(
     min_unwrapped_out: u64,
 ) -> Result<()> {
     require!(
-        anchor_lang::address_eq(
+        wrap_addr_eq(
             ctx.accounts.token_2022_program.address(),
             &TOKEN_2022_PROGRAM_ID
         ),
@@ -2801,24 +2809,24 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
     ) = {
         let v = &*ctx.accounts.wrap_vault;
         require!(
-            anchor_lang::address_eq(ctx.accounts.unwrapped_mint.address(), &v.unwrapped_mint)
-                && anchor_lang::address_eq(ctx.accounts.wrapped_mint.address(), &v.wrapped_mint),
+            wrap_addr_eq(ctx.accounts.unwrapped_mint.address(), &v.unwrapped_mint)
+                && wrap_addr_eq(ctx.accounts.wrapped_mint.address(), &v.wrapped_mint),
             ToroError::InvalidMint
         );
         require!(
-            anchor_lang::address_eq(ctx.accounts.escrow.address(), &v.escrow)
-                && anchor_lang::address_eq(ctx.accounts.fee_vault.address(), &v.fee_vault)
-                && anchor_lang::address_eq(
+            wrap_addr_eq(ctx.accounts.escrow.address(), &v.escrow)
+                && wrap_addr_eq(ctx.accounts.fee_vault.address(), &v.fee_vault)
+                && wrap_addr_eq(
                     ctx.accounts.protocol_fee_treasury.address(),
                     &v.protocol_fee_treasury
                 ),
             ToroError::InvalidTokenAccount
         );
         require!(
-            anchor_lang::address_eq(
+            wrap_addr_eq(
                 ctx.accounts.unwrapped_token_program.address(),
                 &v.unwrapped_token_program
-            ) && anchor_lang::address_eq(
+            ) && wrap_addr_eq(
                 ctx.accounts.token_2022_program.address(),
                 &TOKEN_2022_PROGRAM_ID
             ),
@@ -2868,14 +2876,14 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
     let (harvest_end, mut opt_managed_pair, mut opt_pair_ata) = {
         let rem = ctx.remaining_accounts();
         let len = rem.len();
-        if len >= 2 && anchor_lang::address_eq(rem[len - 2].address(), &expected_managed_pair) {
+        if len >= 2 && wrap_addr_eq(rem[len - 2].address(), &expected_managed_pair) {
             if rem[len - 2].owned_by(&crate::ID) {
                 (len - 2, Some(rem[len - 2]), Some(rem[len - 1]))
             } else {
                 // Uninitialized ManagedPair PDA passed speculatively before disc 20 bootstrap
                 (len - 2, None, None)
             }
-        } else if len >= 1 && anchor_lang::address_eq(rem[len - 1].address(), &expected_managed_pair)
+        } else if len >= 1 && wrap_addr_eq(rem[len - 1].address(), &expected_managed_pair)
         {
             if rem[len - 1].owned_by(&crate::ID) {
                 require!(len >= 2, ToroError::InvalidTokenAccount);
@@ -2888,11 +2896,17 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
         }
     };
 
+    if !wrap_addr_eq(&stored_managed_pair, &Address::default())
+        && (opt_managed_pair.is_none() || opt_pair_ata.is_none())
+    {
+        return Err(ToroError::Unauthorized.into());
+    }
+
     if let (Some(mp_view), Some(pair_ata_view)) = (opt_managed_pair, opt_pair_ata) {
         require!(mp_view.is_writable() && pair_ata_view.is_writable(), ToroError::Unauthorized);
-        if !anchor_lang::address_eq(&stored_managed_pair, &Address::default()) {
+        if !wrap_addr_eq(&stored_managed_pair, &Address::default()) {
             require!(
-                anchor_lang::address_eq(&stored_managed_pair, &expected_managed_pair),
+                wrap_addr_eq(&stored_managed_pair, &expected_managed_pair),
                 ToroError::Unauthorized
             );
         }
@@ -2906,15 +2920,15 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
             let mp: &crate::liq_manager::ManagedPair = bytemuck::try_from_bytes(&mp_data[8..])
                 .map_err(|_| ToroError::InvalidAccountOwner)?;
             require!(
-                anchor_lang::address_eq(&mp.asset_mint, &wrapped_mint_key),
+                wrap_addr_eq(&mp.asset_mint, &wrapped_mint_key),
                 ToroError::InvalidMint
             );
             mp.pair_asset_ata
         };
         require!(
-            anchor_lang::address_eq(pair_ata_view.address(), &expected_pair_ata)
-                && !anchor_lang::address_eq(pair_ata_view.address(), &fee_vault_key)
-                && !anchor_lang::address_eq(pair_ata_view.address(), &escrow_key),
+            wrap_addr_eq(pair_ata_view.address(), &expected_pair_ata)
+                && !wrap_addr_eq(pair_ata_view.address(), &fee_vault_key)
+                && !wrap_addr_eq(pair_ata_view.address(), &escrow_key),
             ToroError::InvalidTokenAccount
         );
         let _ = crate::cpi::verify_pda_token_account(
@@ -2973,7 +2987,7 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
     //      (clamped `5000..=9000`, default `6000` Burn / `4000` Auto-LP)!
     //    - Fallback to `100%` Burn (`10_000 / 0`) ONLY when no `ManagedPair` is passed yet!
     //    Keeper tip ONLY pays when `available >= min_harvest_threshold` AND valid cranker ATA provided (#730).
-    let cranker_wants_tip = !anchor_lang::address_eq(
+    let cranker_wants_tip = !wrap_addr_eq(
         ctx.accounts.cranker_wrapped_ata.address(),
         ctx.accounts.fee_vault.address(),
     ) && available >= min_harvest_threshold;
@@ -2984,16 +2998,16 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
     // pass that exact account (preventing griefing bypass), while gracefully skipping payout if
     // the creator ATA is not yet initialized / closed (preventing permissionless crank DoS).
     let creator_wants_cut = if creator_harvest_bps > 0
-        && !anchor_lang::address_eq(&creator_fee_account, &Address::default())
+        && !wrap_addr_eq(&creator_fee_account, &Address::default())
     {
         require!(
-            anchor_lang::address_eq(
+            wrap_addr_eq(
                 ctx.accounts.creator_fee_ata.address(),
                 &creator_fee_account,
             ),
             ToroError::InvalidTokenAccount
         );
-        !anchor_lang::address_eq(
+        !wrap_addr_eq(
             ctx.accounts.creator_fee_ata.address(),
             ctx.accounts.fee_vault.address(),
         ) && read_parsed_token_account(
@@ -3144,7 +3158,7 @@ pub fn handle_crank_harvest_and_burn(ctx: &mut Context<CrankHarvestAndBurn>) -> 
     let mut treasury_before_for_reset = 0u64;
     if protocol_unwrapped > 0 {
         let canonical_torosol = ctx.accounts.protocol_config.torosol_mint;
-        if anchor_lang::address_eq(&unwrapped_mint_key, &canonical_torosol) {
+        if wrap_addr_eq(&unwrapped_mint_key, &canonical_torosol) {
             cpi_burn(
                 &TOKEN_2022_PROGRAM_ID,
                 ctx.accounts.escrow.try_to_cpi_handle_mut()?.into(),
@@ -3268,20 +3282,20 @@ pub fn handle_flush_wsol_protocol_fees(
 ) -> Result<()> {
     let v = &*ctx.accounts.wrap_vault;
     require!(
-        anchor_lang::address_eq(&v.unwrapped_mint, &WSOL_MINT)
-            && anchor_lang::address_eq(ctx.accounts.wsol_mint.address(), &WSOL_MINT),
+        wrap_addr_eq(&v.unwrapped_mint, &WSOL_MINT)
+            && wrap_addr_eq(ctx.accounts.wsol_mint.address(), &WSOL_MINT),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(
+        wrap_addr_eq(
             ctx.accounts.protocol_fee_treasury.address(),
             &v.protocol_fee_treasury
         ),
         ToroError::InvalidTokenAccount
     );
     require!(
-        anchor_lang::address_eq(ctx.accounts.token_program.address(), &TOKEN_PROGRAM_ID)
-            && anchor_lang::address_eq(
+        wrap_addr_eq(ctx.accounts.token_program.address(), &TOKEN_PROGRAM_ID)
+            && wrap_addr_eq(
                 ctx.accounts.token_2022_program.address(),
                 &TOKEN_2022_PROGRAM_ID
             ),
@@ -3292,13 +3306,13 @@ pub fn handle_flush_wsol_protocol_fees(
     let sp_prog = *ctx.accounts.torosol_stake_pool_program.address();
     require!(
         is_pinned_stake_pool_program(&sp_prog)
-            && anchor_lang::address_eq(&sp_prog, &TOROSOL_STAKE_POOL_PROGRAM),
+            && wrap_addr_eq(&sp_prog, &TOROSOL_STAKE_POOL_PROGRAM),
         ToroError::InvalidStakePoolProgram
     );
     let expected_pool = ctx.accounts.protocol_config.torosol_stake_pool;
     require!(
-        anchor_lang::address_eq(ctx.accounts.torosol_stake_pool.address(), &expected_pool)
-            || anchor_lang::address_eq(ctx.accounts.torosol_stake_pool.address(), &TOROSOL_STAKE_POOL),
+        wrap_addr_eq(ctx.accounts.torosol_stake_pool.address(), &expected_pool)
+            || wrap_addr_eq(ctx.accounts.torosol_stake_pool.address(), &TOROSOL_STAKE_POOL),
         ToroError::InvalidStakePool
     );
     require!(
@@ -3313,21 +3327,21 @@ pub fn handle_flush_wsol_protocol_fees(
     let (derived_withdraw_auth, _) =
         derive_stake_pool_withdraw_authority(ctx.accounts.torosol_stake_pool.address(), &sp_prog);
     require!(
-        anchor_lang::address_eq(
+        wrap_addr_eq(
             ctx.accounts.torosol_withdraw_authority.address(),
             &derived_withdraw_auth
         ),
         ToroError::InvalidWithdrawAuthority
     );
     require!(
-        anchor_lang::address_eq(
+        wrap_addr_eq(
             ctx.accounts.torosol_reserve_stake.address(),
             &parsed_pool.reserve_stake
-        ) && anchor_lang::address_eq(
+        ) && wrap_addr_eq(
             ctx.accounts.torosol_manager_fee_account.address(),
             &parsed_pool.manager_fee_account
-        ) && anchor_lang::address_eq(ctx.accounts.torosol_mint.address(), &parsed_pool.pool_mint)
-            && anchor_lang::address_eq(
+        ) && wrap_addr_eq(ctx.accounts.torosol_mint.address(), &parsed_pool.pool_mint)
+            && wrap_addr_eq(
                 ctx.accounts.torosol_mint.address(),
                 &ctx.accounts.protocol_config.torosol_mint
             ),
@@ -3341,7 +3355,7 @@ pub fn handle_flush_wsol_protocol_fees(
         &parsed_pool.pool_mint,
     )?;
     require!(
-        anchor_lang::address_eq(&sink_ata_info.owner, &wrap_vault_addr)
+        wrap_addr_eq(&sink_ata_info.owner, &wrap_vault_addr)
             && !sink_ata_info.has_delegate
             && !sink_ata_info.has_close_authority,
         ToroError::CustodyViolation
@@ -3517,29 +3531,29 @@ pub fn handle_buy_protocol_fees_with_torosol(
     let v = &*ctx.accounts.wrap_vault;
     let canonical_torosol = ctx.accounts.protocol_config.torosol_mint;
     require!(
-        anchor_lang::address_eq(ctx.accounts.unwrapped_mint.address(), &v.unwrapped_mint)
-            && anchor_lang::address_eq(ctx.accounts.torosol_mint.address(), &canonical_torosol),
+        wrap_addr_eq(ctx.accounts.unwrapped_mint.address(), &v.unwrapped_mint)
+            && wrap_addr_eq(ctx.accounts.torosol_mint.address(), &canonical_torosol),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(
+        wrap_addr_eq(
             ctx.accounts.protocol_fee_treasury.address(),
             &v.protocol_fee_treasury
         ),
         ToroError::InvalidTokenAccount
     );
     require!(
-        anchor_lang::address_eq(
+        wrap_addr_eq(
             ctx.accounts.unwrapped_token_program.address(),
             &v.unwrapped_token_program
-        ) && anchor_lang::address_eq(
+        ) && wrap_addr_eq(
             ctx.accounts.token_2022_program.address(),
             &TOKEN_2022_PROGRAM_ID
         ),
         ToroError::InvalidTokenProgram
     );
     require!(
-        !anchor_lang::address_eq(
+        !wrap_addr_eq(
             ctx.accounts.buyer_unwrapped_ata.address(),
             ctx.accounts.protocol_fee_treasury.address()
         ),
@@ -3689,16 +3703,16 @@ pub fn handle_buy_protocol_fees_with_torosol(
 pub fn handle_crank_wrap_fee_levers(ctx: &mut Context<CrankWrapFeeLevers>) -> Result<()> {
     let v = &*ctx.accounts.wrap_vault;
     require!(
-        anchor_lang::address_eq(ctx.accounts.wrapped_mint.address(), &v.wrapped_mint),
+        wrap_addr_eq(ctx.accounts.wrapped_mint.address(), &v.wrapped_mint),
         ToroError::InvalidMint
     );
     require!(
-        anchor_lang::address_eq(ctx.accounts.escrow.address(), &v.escrow)
-            && anchor_lang::address_eq(ctx.accounts.fee_vault.address(), &v.fee_vault),
+        wrap_addr_eq(ctx.accounts.escrow.address(), &v.escrow)
+            && wrap_addr_eq(ctx.accounts.fee_vault.address(), &v.fee_vault),
         ToroError::InvalidTokenAccount
     );
     require!(
-        anchor_lang::address_eq(
+        wrap_addr_eq(
             ctx.accounts.token_2022_program.address(),
             &TOKEN_2022_PROGRAM_ID
         ),
@@ -3728,6 +3742,15 @@ pub fn handle_crank_wrap_fee_levers(ctx: &mut Context<CrankWrapFeeLevers>) -> Re
         read_parsed_mint(ctx.accounts.wrapped_mint.account(), &TOKEN_2022_PROGRAM_ID)?.supply;
     let nav_x64 = floor_nav_x64(escrow_bal, supply)?;
 
+    // v2.3 (#1130/#1143 S-LST3): Lock out upstream Token-2022 `SetTransferFee` while
+    // `clock.epoch < fc.newer_epoch` so pending fee changes CANNOT be starved indefinitely!
+    let t22_activation_pending = {
+        let d = ctx.accounts.wrapped_mint.account().try_borrow()?;
+        let (_, fc) =
+            inspect_t22_mint_extensions(&d).map_err(|_| ToroError::InvalidExtension)?;
+        fc.map(|c| clock.epoch < c.newer_epoch).unwrap_or(false)
+    };
+
     // Record ONE observation into shared `twap_ring`, then apply snapshot across all levers
     // including realtime `wrap_fee_bps` (`#999` v2.2)!
     let (snap, t22_cpi_bps, t22_changed, unwrap_changed, ref_changed, wrap_fee_changed) = {
@@ -3740,16 +3763,21 @@ pub fn handle_crank_wrap_fee_levers(ctx: &mut Context<CrankWrapFeeLevers>) -> Re
             clock.unix_timestamp,
             clock.slot,
         )?;
-        // Deadband (`>= 10 bps` or exact min/max bound) on upstream epoch+2 delayed T22 `SetTransferFee`
-        // prevents oscillating `newerTransferFee` on sub-10bp noise (`#999`).
-        let o1 = vm
-            .transfer_fee_lever
-            .apply_twap_snapshot_with_deadband(&snap, T22_SET_FEE_DEADBAND_BPS)
-            .map_err(map_lever_err)?;
+        // Deadband (`>= 10 bps` or exact min/max bound) + epoch activation lockout (`clock.epoch >= newer_epoch`)
+        // on upstream epoch+2 delayed T22 `SetTransferFee` prevents Zeno starvation (#999/#1130/#1143).
+        let (t22_bps, t22_did_change) = if t22_activation_pending {
+            (vm.transfer_fee_lever.current_bps, false)
+        } else {
+            let o1 = vm
+                .transfer_fee_lever
+                .apply_twap_snapshot_with_deadband(&snap, T22_SET_FEE_DEADBAND_BPS)
+                .map_err(map_lever_err)?;
+            (o1.new_bps, o1.fee_changed)
+        };
         let o2 = vm.unwrap_fee_lever.apply_twap_snapshot(&snap).map_err(map_lever_err)?;
         let o3 = vm.referral_fee_lever.apply_twap_snapshot(&snap).map_err(map_lever_err)?;
         let o4 = step_realtime_wrap_fee(vm, &snap);
-        (snap, o1.new_bps, o1.fee_changed, o2.fee_changed, o3.fee_changed, o4)
+        (snap, t22_bps, t22_did_change, o2.fee_changed, o3.fee_changed, o4)
     };
 
     // If T22 transfer fee stepped beyond deadband, invoke Token-2022 `SetTransferFee` (takes effect epoch+2)!
@@ -3768,7 +3796,7 @@ pub fn handle_crank_wrap_fee_levers(ctx: &mut Context<CrankWrapFeeLevers>) -> Re
         snap.observed && (t22_changed || unwrap_changed || ref_changed || wrap_fee_changed);
     let mut keeper_bounty_paid = 0u64;
     if genuine_transition
-        && !anchor_lang::address_eq(
+        && !wrap_addr_eq(
             ctx.accounts.cranker_wrapped_ata.address(),
             ctx.accounts.fee_vault.address(),
         )
@@ -3838,16 +3866,16 @@ pub fn handle_creator_set_wrap_fee_levers(
     {
         let v = &*ctx.accounts.wrap_vault;
         require!(
-            !anchor_lang::address_eq(&v.creator, &Address::default())
-                && anchor_lang::address_eq(&v.creator, &signer_addr),
+            !wrap_addr_eq(&v.creator, &Address::default())
+                && wrap_addr_eq(&v.creator, &signer_addr),
             ToroError::FeeLeverLocked
         );
         require!(
-            anchor_lang::address_eq(ctx.accounts.wrapped_mint.address(), &v.wrapped_mint),
+            wrap_addr_eq(ctx.accounts.wrapped_mint.address(), &v.wrapped_mint),
             ToroError::InvalidMint
         );
         require!(
-            anchor_lang::address_eq(
+            wrap_addr_eq(
                 ctx.accounts.token_2022_program.address(),
                 &TOKEN_2022_PROGRAM_ID
             ),
@@ -3948,8 +3976,8 @@ pub fn handle_renounce_wrap_creator(
     let signer_bytes = signer_addr.to_bytes();
     let vm = &mut *ctx.accounts.wrap_vault;
     require!(
-        !anchor_lang::address_eq(&vm.creator, &Address::default())
-            && anchor_lang::address_eq(&vm.creator, &signer_addr),
+        !wrap_addr_eq(&vm.creator, &Address::default())
+            && wrap_addr_eq(&vm.creator, &signer_addr),
         ToroError::FeeLeverLocked
     );
 

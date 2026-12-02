@@ -108,9 +108,33 @@ export async function simulateTransactionV1(
   }
 }
 
-export async function sendTransactionV1(rpcUrl: string, wireBytes: Uint8Array): Promise<string> {
+/**
+ * Appends Helius `rebate-address=<pubkey>` (50% backrun MEV rebates) to the RPC URL ONLY when:
+ * - a rebate address is explicitly configured (opt-in, default off), AND
+ * - the RPC host is a Helius endpoint (`*.helius-rpc.com`).
+ * Any other host, a malformed URL, or no configured address returns `rpcUrl` unchanged.
+ */
+export function applyHeliusRebateAddress(rpcUrl: string, rebateAddress?: PublicKey): string {
+  if (!rebateAddress || rebateAddress.equals(PublicKey.default)) return rpcUrl
+  let parsed: URL
+  try {
+    parsed = new URL(rpcUrl)
+  } catch {
+    return rpcUrl
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (host !== 'helius-rpc.com' && !host.endsWith('.helius-rpc.com')) return rpcUrl
+  parsed.searchParams.set('rebate-address', rebateAddress.toBase58())
+  return parsed.toString()
+}
+
+export async function sendTransactionV1(
+  rpcUrl: string,
+  wireBytes: Uint8Array,
+  opts?: { heliusRebateAddress?: PublicKey },
+): Promise<string> {
   const b64 = Buffer.from(wireBytes).toString('base64')
-  return rpcJsonCall<string>(rpcUrl, 'sendTransaction', [
+  return rpcJsonCall<string>(applyHeliusRebateAddress(rpcUrl, opts?.heliusRebateAddress), 'sendTransaction', [
     b64,
     {
       encoding: 'base64',
@@ -153,6 +177,8 @@ export interface KeeperRunnerConfig {
   maxAuctionTorosolSpend?: bigint
   /** Optional native SOL proceeds-split configuration (disabled when omitted). */
   proceedsSplit?: ProceedsSplitConfig
+  /** Optional Helius backrun rebate address (opt-in, default off; applied only on `*.helius-rpc.com` sendTransaction). */
+  heliusRebateAddress?: PublicKey
   logger?: (entry: Record<string, unknown>) => void
 }
 
@@ -610,7 +636,9 @@ export class ToroKeeperRunner {
         }
         if (this.config.execute) {
           try {
-            const sig = await sendTransactionV1(this.config.rpcUrl, built.wireBytes)
+            const sig = await sendTransactionV1(this.config.rpcUrl, built.wireBytes, {
+              heliusRebateAddress: this.config.heliusRebateAddress,
+            })
             const conf = await this.connection.confirmTransaction(
               { signature: sig, blockhash, lastValidBlockHeight },
               'confirmed',

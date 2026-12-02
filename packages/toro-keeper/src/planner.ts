@@ -241,10 +241,25 @@ export function buildCrankHarvestAndBurnIx(params: BuildCrankHarvestAndBurnParam
   })
 }
 
+/** v2.3 `launchpad.rs::MIN_ORACLE_WHIRLPOOL_LIQUIDITY`: min active liquidity for a disc 5 spot-oracle Whirlpool. */
+export const MIN_ORACLE_WHIRLPOOL_LIQUIDITY = 1_000_000n
+/** v2.3 `liq_manager.rs::MIN_GRAPH_WIDTH_LIQUIDITY`: min active liquidity for a disc 30 Width target. */
+export const MIN_GRAPH_WIDTH_LIQUIDITY = 1_000_000n
+
+/**
+ * disc 5 `crank_lst_fee_lever` trailing accounts (v2.2 AND v2.3 compatible):
+ * - `[]` or `[stakePoolProgram, stakePool(mut)]` when no spot Whirlpool is supplied.
+ * - `[whirlpool, managedPair]` or `[whirlpool, stakePoolProgram, stakePool(mut), managedPair]` when the
+ *   pinned `ManagedPair.whirlpool` is supplied. v2.3 requires the ManagedPair PDA next to any Whirlpool
+ *   (`InvalidPool` otherwise); live v2.2 ignores the extra trailing ManagedPair account. ManagedPair goes
+ *   LAST because v2.2 reads `rem[1..3]` as `[stakePoolProgram, stakePool]`.
+ */
 export function buildCrankLstFeeLeverIx(params: {
   cranker: PublicKey
   launchedLst: DecodedLaunchedLst
   optionalSpotWhirlpool?: PublicKey
+  /** v2.3: ManagedPair PDA pinning `optionalSpotWhirlpool` (must equal `launchedLst.managedPairPda`) */
+  managedPair?: PublicKey
   /** v2.2: append [stakePoolProgram, stakePool(mut)] so PDA-managed pools adjust SolDeposit/SolWithdrawal live */
   enableStakePoolSetFee?: boolean
   programId?: PublicKey
@@ -267,6 +282,9 @@ export function buildCrankLstFeeLeverIx(params: {
       { pubkey: params.launchedLst.stakePoolProgram, isSigner: false, isWritable: false },
       { pubkey: params.launchedLst.stakePool, isSigner: false, isWritable: true },
     )
+  }
+  if (params.optionalSpotWhirlpool && params.managedPair) {
+    withCpi.push({ pubkey: params.managedPair, isSigner: false, isWritable: false })
   }
   return new TransactionInstruction({
     programId,
@@ -1167,6 +1185,19 @@ export function classifyGraphEdgeTier(params: {
   const bIsOurs = wp.tokenMintB.equals(pair.assetMint) || wp.tokenMintB.equals(TOROSOL_MINT)
   if (!aIsOurs && !bIsOurs) return null
 
+  // v2.3 (liq_manager.rs:7039-7046) Width target rules, mirrored so the keeper never wastes a sim:
+  // no duplicate (asset, toroSOL) pool, active liquidity >= MIN_GRAPH_WIDTH_LIQUIDITY, and a strictly
+  // in-range two-sided position (`tickLower <= tickCurrent < tickUpper`).
+  if (aIsOurs && bIsOurs) return null
+  if (wp.liquidity < MIN_GRAPH_WIDTH_LIQUIDITY) return null
+  if (
+    !(candidate.tickLower < candidate.tickUpper) ||
+    wp.tickCurrentIndex < candidate.tickLower ||
+    wp.tickCurrentIndex >= candidate.tickUpper
+  ) {
+    return null
+  }
+
   const counterpartyMint = aIsOurs ? wp.tokenMintB : wp.tokenMintA
   const memberPda = memberMintMap.get(counterpartyMint.toBase58())
 
@@ -1843,10 +1874,23 @@ export function planProfitableCranks(
         ((lst.poolFeeFlags ?? 0) & POOL_FEE_FLAG_PDA_MANAGER) !== 0 ||
         Boolean(spState?.manager?.equals(lst.address))
       const useV22PoolFees = enableV21 && pdaManagesPool
+      // v2.3 pinned-pool oracle: only pass the spot Whirlpool together with its verified ManagedPair PDA
+      // (`launchedLst.managedPairPda`) and only when it meets MIN_ORACLE_WHIRLPOOL_LIQUIDITY; otherwise fall
+      // back cleanly to the StakePool NAV floor spot (no trailing Whirlpool) so v2.3 never reverts InvalidPool.
+      const pinnedSpotWp = matchingPair ? state.whirlpools.get(matchingPair.whirlpool.toBase58()) : undefined
+      const usePinnedSpot = Boolean(
+        matchingPair &&
+          matchingPair.address.equals(lst.managedPairPda) &&
+          pinnedSpotWp &&
+          pinnedSpotWp.liquidity >= MIN_ORACLE_WHIRLPOOL_LIQUIDITY,
+      )
+      const spotWhirlpool = usePinnedSpot ? matchingPair!.whirlpool : undefined
+      const spotManagedPair = usePinnedSpot ? matchingPair!.address : undefined
       const primaryLeverIx = buildCrankLstFeeLeverIx({
         cranker: options.keeper,
         launchedLst: lst,
-        optionalSpotWhirlpool: matchingPair?.whirlpool,
+        optionalSpotWhirlpool: spotWhirlpool,
+        managedPair: spotManagedPair,
         enableStakePoolSetFee: useV22PoolFees,
         programId: state.programId,
       })
@@ -1855,7 +1899,8 @@ export function planProfitableCranks(
             buildCrankLstFeeLeverIx({
               cranker: options.keeper,
               launchedLst: lst,
-              optionalSpotWhirlpool: matchingPair?.whirlpool,
+              optionalSpotWhirlpool: spotWhirlpool,
+              managedPair: spotManagedPair,
               enableStakePoolSetFee: false,
               programId: state.programId,
             }),
@@ -2386,6 +2431,8 @@ export function planProfitableCranks(
 
     // C5. P1-4 disc 29 rebalance_inventory (StakePoolLst WithdrawSol->DepositSol OR v2.1 WrappedAsset Whirlpool swap!)
     // WrappedAsset rebalance_inventory requires twap_ring.count >= 3 on-chain (liq_manager.rs:5989).
+    // v2.3 (liq_manager.rs:6011-6027) shares the per-pair slot + timestamp cooldown with disc 22/23, so gate
+    // on the same rebalanceSlotReady && rebalanceTsReady (harmless on v2.2: just waits out a fresh recenter).
     const wrappedTwapCold =
       pair.pairKind === 1 && pair.twapCount !== undefined && pair.twapCount > 0 && pair.twapCount < 3
     if (
@@ -2393,6 +2440,8 @@ export function planProfitableCranks(
       pair.pendingAddLiqAsset > 0n &&
       !twapGuardBlocked &&
       !wrappedTwapCold &&
+      rebalanceSlotReady &&
+      rebalanceTsReady &&
       (pair.pairKind === 0 ? Boolean(backingLst) : enableV21)
     ) {
       const assetVal = valLamports(pair.pendingAddLiqAsset, pair.assetMint)

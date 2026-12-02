@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Shared #![no_std] constants, StakePool/T22/Orca helpers, PR #694 math, and FeeLever TWAP primitive for toro-launchpad-v2"
 
+[features]
+default = []
+idl-build = ["anchor-lang/idl-build"]
+
 [dependencies]
 anchor-lang.workspace = true
 pinocchio.workspace = true

@@ -701,6 +701,12 @@ fn run_launched_lst_e2e(mut h: Harness) -> LstE2eSummary {
         50_000_000_000,
         50_000_000_000,
     );
+    // Set StakePool.manager = payer so v2.3 disc 20 anti-squat check verifies legitimate manager!
+    {
+        let mut d = h.get_account_data(lst_sp);
+        d[1..33].copy_from_slice(payer.pubkey().as_ref());
+        h.set_account(lst_sp, 10_000_000, d, pk(&SANCTUM_SPL_STAKE_POOL_PROGRAM));
+    }
 
     // P2-5 adversarial: `burn_share_bps = 9_001` MUST fail closed (cannot disable Auto-LP)!
     let bad_reg_ix = Instruction::new_with_bytes(
@@ -1030,7 +1036,8 @@ fn run_launched_lst_e2e(mut h: Harness) -> LstE2eSummary {
     assert!(mp_after_6040.pending_add_liq_asset > 0, "excess LST surplus ready for rebalance_inventory");
 
     // 5. `disc 29` `rebalance_inventory` (`StakePoolLst`): convert excess LST surplus -> SOL -> toroSOL!
-    h.set_clock(105, 1_700_000_510);
+    // Advance past 15s cooldown (v2.3 #1144/#1153 enforces per-pair slot + ts cooldown on disc 29!)
+    h.set_clock(105, 1_700_000_520);
     let reb_ix = Instruction::new_with_bytes(
         pid(),
         &toro_ix::RebalanceInventory { min_torosol_out: 1 }.data(),
@@ -2078,6 +2085,11 @@ fn test_v21_router_p2_9_mandatory_sink_and_managed_pair_slot_ref() {
     seed_t22_mint(&mut h, asset_mint, asset_wa, None, None, 50_000_000_000, 9, 200);
     seed_t22_account(&mut h, asset_mgr, asset_mint, Pubkey::new_unique(), 0, 0);
     seed_stake_pool(&mut h, asset_sp, asset_mint, asset_res, asset_vlist, asset_mgr, asset_wa_bump, 50_000_000_000, 50_000_000_000);
+    {
+        let mut d = h.get_account_data(asset_sp);
+        d[1..33].copy_from_slice(payer.pubkey().as_ref());
+        h.set_account(asset_sp, 10_000_000, d, pk(&SANCTUM_SPL_STAKE_POOL_PROGRAM));
+    }
 
     let toro_is_a = toro_mint.to_bytes() < asset_mint.to_bytes();
     let (ma, mb) = if toro_is_a { (toro_mint, asset_mint) } else { (asset_mint, toro_mint) };

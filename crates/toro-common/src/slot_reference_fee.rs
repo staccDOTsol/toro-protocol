@@ -49,6 +49,7 @@ pub fn calculate_fee_at(pre_fee_amount: u64, basis_points: u16) -> Option<u64> {
 /// Global / per-scope `SlotReferenceFee` Pod state (56 bytes, 8-byte aligned, 0 padding).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct SlotReferenceFeeConfig {
     pub slow_window_slots: u64,
     pub min_reference_amount: u64,
@@ -157,6 +158,7 @@ impl SlotReferenceFeeConfig {
 /// Per-actor counter matching PR #1508 `SlotReferenceFeeAmount` (40 bytes, 8-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct ActorRefState {
     pub withheld_amount: u64,
     pub window: u64,

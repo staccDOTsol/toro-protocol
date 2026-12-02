@@ -32,7 +32,6 @@
 //! Owned by `@router-dev`. See `docs/pr4-okx-router-notes.md`.
 
 use anchor_lang::{
-    address_eq,
     pinocchio::{
         cpi::{set_return_data, Signer as PSigner},
         sysvars::{clock::Clock, rent::Rent, Sysvar},
@@ -40,6 +39,12 @@ use anchor_lang::{
     },
     prelude::*,
 };
+
+/// Non-inlined 32-byte address equality (matches `liq_manager::addr_eq`, keeps SBF `.text` compact).
+#[inline(never)]
+fn address_eq(a: &Address, b: &Address) -> bool {
+    a.as_ref() == b.as_ref()
+}
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer as SysTransfer};
 use toro_common::{
     bps_mul_ceil, bps_mul_floor, calc_nav_x64, convert_floor_nonzero,

@@ -7,9 +7,10 @@ import ToroFormal.RustVerifierBounds
 import ToroFormal.RedTeamAndSanctumBounds
 import ToroFormal.KeeperOrderAndBounds
 import ToroFormal.LeanSvmProgram
+import ToroFormal.V23Hardening
 
 namespace ToroFormal
 
-def formalVersion : String := "toro-protocol-v2.2-lean-svm"
+def formalVersion : String := "toro-protocol-v2.3-lean-svm"
 
 end ToroFormal

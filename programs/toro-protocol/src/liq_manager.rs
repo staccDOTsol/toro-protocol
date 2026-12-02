@@ -114,6 +114,34 @@ pub const MEMBER_PRIORITY_BOUNTY_BONUS_BPS: u16 = 50;
 pub const DEFAULT_MIN_EXPAND_SURPLUS: u64 = 100_000;
 pub const DEFAULT_MAX_ORACLE_AGE_SECS: i64 = 120;
 pub const PYTH_MAX_CONF_BPS: u128 = 500; // <= 5.00% confidence band cap
+/// Minimum active Whirlpool liquidity required for `handle_graph` Width expansion (v2.3 anti-dust-pool guard).
+pub const MIN_GRAPH_WIDTH_LIQUIDITY: u128 = 1_000_000;
+
+/// Canonical mainnet quote mints accepted for Tier 1 Empire & Tier 2 Pyth-verified Width edges (v2.3).
+pub const USDC_MINT: Address =
+    anchor_lang::address!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+pub const USDT_MINT: Address =
+    anchor_lang::address!("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB");
+pub const PYUSD_MINT: Address =
+    anchor_lang::address!("2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo");
+pub const USDG_MINT: Address =
+    anchor_lang::address!("2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH");
+pub const USDS_MINT: Address =
+    anchor_lang::address!("USDSwr9ApdHk5bvJKMjzff41FfuX8bSxdKcR81vTwcA");
+
+/// Verified canonical Pyth Pull Oracle feed IDs for Tier 2 `PriceUpdateV2` binding (v2.3).
+pub const PYTH_FEED_SOL_USD: [u8; 32] = [
+    0xef, 0x0d, 0x8b, 0x6f, 0xda, 0x2c, 0xeb, 0xa4, 0x1d, 0xa1, 0x5d, 0x40, 0x95, 0xd1, 0xda, 0x39,
+    0x2a, 0x0d, 0x2f, 0x8e, 0xd0, 0xc6, 0xc7, 0xbc, 0x0f, 0x4c, 0xfa, 0xc8, 0xc2, 0x80, 0xb5, 0x6d,
+];
+pub const PYTH_FEED_USDC_USD: [u8; 32] = [
+    0xea, 0xa0, 0x20, 0xc6, 0x1c, 0xc4, 0x79, 0x71, 0x28, 0x13, 0x46, 0x1c, 0xe1, 0x53, 0x89, 0x4a,
+    0x96, 0xa6, 0xc0, 0x0b, 0x21, 0xed, 0x0c, 0xfc, 0x27, 0x98, 0xd1, 0xf9, 0xa9, 0xe9, 0xc9, 0x4a,
+];
+pub const PYTH_FEED_USDT_USD: [u8; 32] = [
+    0x2b, 0x89, 0xb9, 0xdc, 0x8f, 0xdf, 0x9f, 0x34, 0x70, 0x9a, 0x5b, 0x10, 0x6b, 0x47, 0x2f, 0x0f,
+    0x39, 0xbb, 0x6c, 0xa9, 0xce, 0x04, 0xb0, 0xfd, 0x7f, 0x2e, 0x97, 0x16, 0x88, 0xe2, 0xe5, 0x3b,
+];
 
 /// Active `12Nqk2jy` Orca WhirlpoolsConfig authority across all 384 `proto25` configs.
 pub const EMPIRE_CONFIG_AUTHORITY_12NQ: Address =
@@ -223,6 +251,7 @@ pub const fn u128_from_limbs(limbs: [u64; 2]) -> u128 {
 /// Single observation slot in the 16-slot zero-copy TWAP ring buffer (64 bytes, align 8).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct PairTwapObservation {
     pub timestamp: i64,
     pub slot: u64,
@@ -235,6 +264,7 @@ pub struct PairTwapObservation {
 /// Enforces minimum observation spacing (`>= 15s`) and same-slot no-op against manipulation.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct PairTwapRing {
     pub obs: [PairTwapObservation; TWAP_RING_LEN],
     pub last_price_x64: [u64; 2],
@@ -242,8 +272,13 @@ pub struct PairTwapRing {
     pub last_slot: u64,
     pub head: u8,
     pub count: u8,
-    pub _pad: [u8; 6],
+    /// Lag-integrated prior realized volatility/divergence (bps, 2B-aligned @ off 1058, 0 B drift!).
+    pub last_eff_vol_bps: u16,
+    pub _pad: [u8; 4],
 }
+
+const _: () = assert!(core::mem::size_of::<PairTwapRing>() == 1_064);
+const _: () = assert!(core::mem::offset_of!(PairTwapRing, last_eff_vol_bps) == 1_058);
 
 impl Default for PairTwapRing {
     fn default() -> Self {
@@ -298,14 +333,16 @@ impl PairTwapRing {
         let move_bps = price_delta_bps(prev_price, price_x64);
         let eff_vol_bps = core::cmp::max(move_bps, u128::from(divergence_bps));
 
-        // True Uniswap v2/v3 lag-integrated TWAP (`sum(prev_price * dt)`): the price that held
-        // across `[last_timestamp, timestamp]` was `prev_price`, so a single-slot flash manipulation
-        // after an idle gap CANNOT hijack the TWAP anchor (#999 TWAP spec audit)!
+        // True Uniswap v2/v3 lag-integrated TWAP & volatility (`sum(prev_price * dt)` and
+        // `sum(prev_vol * dt)`): both the price and volatility that held across
+        // `[last_timestamp, timestamp]` were `prev_price` and `self.last_eff_vol_bps`, so a
+        // single-slot flash swap after an idle gap CANNOT hijack either anchor (#999/#1144 R2)!
         let held_price = if prev_price > 0 { prev_price } else { price_x64 };
+        let held_vol = u128::from(self.last_eff_vol_bps);
         let new_cum_price = u128_from_limbs(prev.cum_price_x64)
             .wrapping_add(held_price.saturating_mul(dt_u128));
         let new_cum_delta = u128_from_limbs(prev.cum_abs_delta_bps)
-            .wrapping_add(eff_vol_bps.saturating_mul(dt_u128));
+            .wrapping_add(held_vol.saturating_mul(dt_u128));
         let new_cum_vol = u128_from_limbs(prev.cum_fee_volume)
             .wrapping_add(u128::from(fee_volume));
 
@@ -324,6 +361,7 @@ impl PairTwapRing {
         self.last_price_x64 = u128_to_limbs(price_x64);
         self.last_timestamp = timestamp;
         self.last_slot = slot;
+        self.last_eff_vol_bps = core::cmp::min(eff_vol_bps, BPS_DENOM) as u16;
         true
     }
 
@@ -419,6 +457,7 @@ impl PairTwapRing {
 /// (`CreatorSet` / `AutoTwap` / `Hybrid`) + `AggroPreset` (`Chill` / `Balanced` / `MostAggro`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct PairFeeLever {
     pub twap_window_secs: i64,
     pub current_bps: u16,
@@ -623,6 +662,7 @@ impl PairFeeLever {
 /// Native PR #1508 (`SlotReferenceFee`) dual quadratic ratchet config & global slot state (64 bytes, align 8).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct PairSlotRefConfig {
     pub slow_window_slots: u64,
     pub min_reference_amount: u64,
@@ -1110,6 +1150,7 @@ pub struct ParsedTokenAccount {
 /// Parsed minimal SPL/Sanctum StakePool NAV fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParsedStakePoolNav {
+    pub manager: Address,
     pub pool_mint: Address,
     pub reserve_stake: Address,
     pub manager_fee_account: Address,
@@ -1328,6 +1369,7 @@ pub fn parse_stake_pool_nav(account: &AccountView) -> Result<ParsedStakePoolNav>
     let d = account.try_borrow()?;
     require!(d.len() >= 330 && d[0] == 1, ToroError::InvalidStakePoolProgram);
     Ok(ParsedStakePoolNav {
+        manager: read_addr(&d, 1),
         reserve_stake: read_addr(&d, 130),
         pool_mint: read_addr(&d, 162),
         manager_fee_account: read_addr(&d, 194),
@@ -1465,6 +1507,25 @@ impl U256 {
         let l2 = mid2 as u64;
         let l3 = ((mid2 >> 64) + (p11 >> 64)) as u64;
         Self([l0, l1, l2, l3])
+    }
+
+    #[inline(never)]
+    pub fn checked_mul_u64(self, rhs: u64) -> Option<Self> {
+        let r = u128::from(rhs);
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        let mut i = 0usize;
+        while i < 4 {
+            let prod = u128::from(self.0[i]).wrapping_mul(r).wrapping_add(carry);
+            out[i] = prod as u64;
+            carry = prod >> 64;
+            i += 1;
+        }
+        if carry != 0 {
+            None
+        } else {
+            Some(Self(out))
+        }
     }
 
     #[inline]
@@ -2261,9 +2322,16 @@ pub fn compute_60_40_waterfall(
     })
 }
 
-/// For `PairKind::StakePoolLst`, computes how much `avail_asset` to redeem into `toroSOL`
-/// (`WithdrawSol -> DepositSol(toroSOL)`) so the `40% ADD LIQ` slice balances cleanly against
-/// the position's live `(sqrt_price, tick_lower, tick_upper)` ratio.
+/// Computes exact overflow-free integer-floor `convert_asset` amount so post-conversion
+/// `(avail_asset - x, avail_torosol + x * P)` balances the in-range CLMM `(sqrt_price, tick_lower, tick_upper)`
+/// ratio with ZERO excess-toroSOL stranding (v2.3 #1144/#1153 R1, matching Lean `R1bc`):
+///
+/// Exact CLMM value weights in units of token B (independent of reference liquidity `L` so narrow
+/// ticks / high 6-vs-9-dec price ratios NEVER round either weight to `0`):
+/// - `v_a = sqrt_price * (sqrt_b - sqrt_price)`
+/// - `v_b = sqrt_b * (sqrt_price - sqrt_a)`
+/// With `v_toro = if torosol_is_a { v_a } else { v_b }` and `v_asset = if torosol_is_a { v_b } else { v_a }`:
+/// `x* = (avail_asset * v_toro - (avail_torosol / P) * v_asset) / (v_toro + v_asset)`.
 #[inline(never)]
 pub fn compute_lst_balancing_convert_amount(
     sqrt_price: u128,
@@ -2286,37 +2354,58 @@ pub fn compute_lst_balancing_convert_amount(
         // Pure mintB needed: if toroSOL is mintB, convert 100% of Asset -> toroSOL; else 0%.
         return Ok(if torosol_is_a { 0 } else { avail_asset });
     }
-    // In-range: compute exact value split between A and B at current sqrt_price reusing (sqrt_a, sqrt_b).
-    let (unit_a, unit_b) =
-        compute_amounts_for_liquidity_bounds(sqrt_price, sqrt_a, sqrt_b, 1_000_000_000, false)?;
-    let (unit_toro, unit_asset) = if torosol_is_a {
-        (u128::from(unit_a), u128::from(unit_b))
-    } else {
-        (u128::from(unit_b), u128::from(unit_a))
-    };
-    if unit_toro == 0 {
+    // Exact U256 CLMM value weights (strictly positive since sqrt_a < sqrt_price < sqrt_b).
+    let v_a = U256::mul_u128(sqrt_price, sqrt_b.wrapping_sub(sqrt_price));
+    let v_b = U256::mul_u128(sqrt_b, sqrt_price.wrapping_sub(sqrt_a));
+    let (v_toro_full, v_asset_full) = if torosol_is_a { (v_a, v_b) } else { (v_b, v_a) };
+
+    // Downshift equally to <= 63 bits: floor(v_toro) and ceil(v_asset) guarantee x <= x* strictly!
+    let max_bits = core::cmp::max(v_toro_full.bits(), v_asset_full.bits());
+    let shift = max_bits.saturating_sub(63);
+    let v_toro = v_toro_full.shr(shift).as_u128().unwrap_or(0);
+    if v_toro == 0 {
         return Ok(0);
     }
-    if unit_asset == 0 {
+    let v_asset_floor = v_asset_full.shr(shift).as_u128().unwrap_or(0);
+    let v_asset_has_rem = shift > 0 && v_asset_full.shr(shift).shl(shift) != Some(v_asset_full);
+    let v_asset = v_asset_floor.saturating_add(u128::from(v_asset_has_rem));
+    if v_asset == 0 {
         return Ok(avail_asset);
     }
-    // Convert excess asset only if avail_torosol is short of required ratio:
-    // Target: (avail_asset - x) / (avail_torosol + x * P) ≈ unit_asset / unit_toro
-    // Simple safe approximation in raw units using live price `P = unit_toro_value / unit_asset_value`:
-    // At current spot, `unit_a` of A has value `unit_a * P_B_per_A` in B, and `unit_b` of B has value `unit_b` in B.
-    let needed_toro_for_all_asset = u128::from(avail_asset)
-        .saturating_mul(unit_toro)
-        / unit_asset.max(1);
-    if u128::from(avail_torosol) >= needed_toro_for_all_asset {
+
+    // Compute conservative `t_in_asset_ceil = ceil(avail_torosol / P)` where P = toroSOL per Asset.
+    let t_in_asset_ceil: u128 = if avail_torosol == 0 {
+        0
+    } else {
+        let sp2 = U256::mul_u128(sqrt_price, sqrt_price);
+        if !torosol_is_a {
+            let num = U256::from_u128_shl128(u128::from(avail_torosol));
+            let Some((q, rem)) = num.div_rem(sp2) else {
+                return Err(ToroError::MathOverflow.into());
+            };
+            let Some(q_u128) = q.as_u128() else {
+                return Ok(0);
+            };
+            q_u128.saturating_add(u128::from(!rem.is_zero()))
+        } else {
+            let Some(prod) = sp2.checked_mul_u64(avail_torosol) else {
+                return Ok(0);
+            };
+            let q_u128 = prod.shr(128).as_u128().unwrap_or(u128::MAX);
+            let rem_nz = (prod.0[0] | prod.0[1]) != 0;
+            q_u128.saturating_add(u128::from(rem_nz))
+        }
+    };
+
+    // Exact rational integer floor: `x = floor((A * v_toro - T_in_asset_ceil * v_asset) / (v_toro + v_asset))`.
+    let lhs = u128::from(avail_asset).saturating_mul(v_toro);
+    let rhs = t_in_asset_ceil.saturating_mul(v_asset);
+    if lhs <= rhs {
         return Ok(0);
     }
-    // Convert half of the surplus fraction (exact 50/50 split when centered!)
-    let deficit_ratio_bps = needed_toro_for_all_asset
-        .saturating_sub(u128::from(avail_torosol))
-        .saturating_mul(BPS_DENOM)
-        / needed_toro_for_all_asset.max(1);
-    let convert_bps = (deficit_ratio_bps / 2).min(5_000) as u16;
-    bps_mul_floor(avail_asset, convert_bps).map_err(Into::into)
+    let den = v_toro.saturating_add(v_asset);
+    let x = lhs.wrapping_sub(rhs) / den.max(1);
+    Ok(core::cmp::min(x, u128::from(avail_asset)) as u64)
 }
 
 /// Board #730 Anti-Flash-Loan / Anti-Sandwich TWAP Guard:
@@ -2963,6 +3052,7 @@ pub fn stake_pool_deposit_sol_raw(
 // =============================================================================
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct BootstrapPairArgs {
     pub pair_kind: u8,
     pub aggro_preset: u8,
@@ -2983,6 +3073,7 @@ pub struct BootstrapPairArgs {
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct CreatorTuneLeversArgs {
     pub new_whirlpool_fee_bps: Option<u16>,
     pub new_whirlpool_min_bps: Option<u16>,
@@ -3040,6 +3131,95 @@ pub struct BootstrapMandatoryToroSolPool {
     )]
     pub managed_pair: Account<ManagedPair>,
     pub system_program: Program<System>,
+}
+
+/// Compact helper verifying `wp.whirlpools_config` is approved for `disc 20` bootstrap (v2.3).
+#[inline(never)]
+fn verify_bootstrap_config(
+    wp_cfg: &Address,
+    pair_key: &Address,
+    rem: &[AccountView],
+) -> Result<()> {
+    if addr_eq(wp_cfg, &EMPIRE_DEFAULT_ORCA_CONFIG)
+        || addr_eq(wp_cfg, &ORCA_MAINNET_WHIRLPOOLS_CONFIG)
+    {
+        return Ok(());
+    }
+    for acc in rem {
+        if addr_eq(acc.address(), wp_cfg) {
+            if is_empire_12nq_whirlpools_config(acc) {
+                return Ok(());
+            }
+            if acc.owned_by(&ORCA_WHIRLPOOL_PROGRAM_ID) {
+                if let Ok(d) = acc.try_borrow() {
+                    if d.len() >= 106
+                        && d[0..8] == WHIRLPOOLS_CONFIG_DISC
+                        && addr_eq(&read_addr(&d, 8), pair_key)
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Err(ToroError::InvalidPool.into())
+}
+
+/// Compact helper verifying `PairKind::StakePoolLst` anti-squatting creator auth (v2.3 #1144/#1153).
+#[inline(never)]
+fn verify_lst_bootstrap_creator(
+    asset_mint_key: &Address,
+    sp_manager: &Address,
+    creator_key: &Address,
+    payer_key: &Address,
+    creator_harvest_bps: u16,
+    rem: &[AccountView],
+) -> Result<()> {
+    let (expected_lst_pda, _) = Address::find_program_address(
+        &[crate::state::LAUNCHED_LST_SEED, asset_mint_key.as_ref()],
+        &crate::ID,
+    );
+    let expected_auth = if addr_eq(sp_manager, &expected_lst_pda) {
+        let mut found: Option<Address> = None;
+        for acc in rem {
+            if addr_eq(acc.address(), &expected_lst_pda) && acc.owned_by(&crate::ID) {
+                let d = acc.try_borrow()?;
+                if d.len() != 8 + core::mem::size_of::<crate::state::LaunchedLst>()
+                    || &d[..8] != crate::state::LaunchedLst::DISCRIMINATOR
+                {
+                    return Err(ToroError::Unauthorized.into());
+                }
+                let lst_mint = read_addr(&d, 8 + core::mem::offset_of!(crate::state::LaunchedLst, mint));
+                if !addr_eq(&lst_mint, asset_mint_key) {
+                    return Err(ToroError::InvalidMint.into());
+                }
+                found = Some(read_addr(
+                    &d,
+                    8 + core::mem::offset_of!(crate::state::LaunchedLst, creator),
+                ));
+                break;
+            }
+        }
+        found.ok_or(ToroError::Unauthorized)?
+    } else {
+        if addr_eq(sp_manager, &Address::default()) {
+            return Err(ToroError::Unauthorized.into());
+        }
+        *sp_manager
+    };
+    if !addr_eq(&expected_auth, &Address::default()) {
+        if addr_eq(creator_key, &expected_auth)
+            || (addr_eq(creator_key, &Address::default()) && addr_eq(payer_key, &expected_auth))
+        {
+            Ok(())
+        } else {
+            Err(ToroError::Unauthorized.into())
+        }
+    } else if addr_eq(creator_key, &Address::default()) && creator_harvest_bps == 0 {
+        Ok(())
+    } else {
+        Err(ToroError::Unauthorized.into())
+    }
 }
 
 pub fn handle_bootstrap_mandatory_torosol_pool(
@@ -3113,6 +3293,11 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
         parse_mint_supply_and_fee(ctx.accounts.asset_mint.account(), clock.epoch)?;
 
     let creator_key = *ctx.accounts.creator.address();
+    let pair_key = *ctx.accounts.managed_pair.account().address();
+
+    // v2.3 (#1144/#1153): Require an approved Orca WhirlpoolsConfig to block rogue-config squatting!
+    verify_bootstrap_config(&wp.whirlpools_config, &pair_key, ctx.remaining_accounts())?;
+
     let (initial_floor_tick, initial_backing_ratio_x64) = match pair_kind {
         PairKind::StakePoolLst => {
             let asset_nav = parse_stake_pool_nav(ctx.accounts.backing_account.account())?;
@@ -3120,6 +3305,15 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
                 addr_eq(&asset_nav.pool_mint, &asset_mint_key),
                 ToroError::MustPairWithToroSol
             );
+            let payer_key = *ctx.accounts.payer.address();
+            verify_lst_bootstrap_creator(
+                &asset_mint_key,
+                &asset_nav.manager,
+                &creator_key,
+                &payer_key,
+                args.creator_harvest_bps,
+                ctx.remaining_accounts(),
+            )?;
             let (num, den) = compute_stake_pool_floor_ratio(
                 asset_nav.total_lamports,
                 asset_nav.pool_token_supply,
@@ -3184,7 +3378,6 @@ pub fn handle_bootstrap_mandatory_torosol_pool(
     }
 
     // 4. STRICT 0-custody PDA ownership verification on Position NFT + pair vault ATAs!
-    let pair_key = *ctx.accounts.managed_pair.account().address();
     let pos = parse_position(ctx.accounts.position.account())?;
     require!(
         addr_eq(&pos.whirlpool, ctx.accounts.whirlpool.address()),
@@ -4743,7 +4936,7 @@ pub fn handle_recenter_to_floor(
             hook_accounts,
             hook_a_len,
             hook_b_len,
-            require_range_changed: false,
+            require_range_changed: true,
         },
     )?;
 
@@ -5815,6 +6008,24 @@ pub fn handle_rebalance_inventory(
         ToroError::Unauthorized
     );
 
+    // v2.3 (#1144/#1153): Enforce per-pair slot + timestamp cooldown on rebalance_inventory
+    // so repeated same-slot calls can NEVER defeat the per-crank 10% depth cap!
+    require!(
+        clock.slot
+            >= ctx
+                .accounts
+                .managed_pair
+                .last_rebalance_slot
+                .saturating_add(ctx.accounts.managed_pair.min_rebalance_slots.max(1))
+            && clock.unix_timestamp
+                >= ctx
+                    .accounts
+                    .managed_pair
+                    .last_rebalance_ts
+                    .saturating_add(ctx.accounts.managed_pair.min_crank_cooldown_secs),
+        ToroError::CooldownActive
+    );
+
     let wp = parse_whirlpool(ctx.accounts.whirlpool.account())?;
     let pos = parse_position(ctx.accounts.position.account())?;
 
@@ -6191,6 +6402,8 @@ pub fn handle_rebalance_inventory(
         .managed_pair
         .pending_add_liq_torosol
         .saturating_add(toro_received);
+    ctx.accounts.managed_pair.last_rebalance_slot = clock.slot;
+    ctx.accounts.managed_pair.last_rebalance_ts = clock.unix_timestamp;
 
     let ev = InventoryRebalanced {
         managed_pair: pair_key,
@@ -6204,7 +6417,6 @@ pub fn handle_rebalance_inventory(
         ctx.bumps.event_authority,
         &ev,
     )?;
-    let _ = clock;
     Ok(())
 }
 
@@ -6284,43 +6496,181 @@ pub fn parse_and_verify_pyth_price_update_v2(
     parse_and_verify_pyth_price_update_v2_bytes(&data, now_ts, max_oracle_age_secs)
 }
 
-/// Checks if `member_account` is a genuine `toro-protocol` ecosystem member (`LaunchedLst`,
-/// `WrapVault`, or `ManagedPair`) matching `counterparty_mint`!
+static CANONICAL_QUOTE_MINTS: [Address; 6] = [
+    WSOL_MINT,
+    USDC_MINT,
+    USDT_MINT,
+    PYUSD_MINT,
+    USDG_MINT,
+    USDS_MINT,
+];
+
+/// Returns `true` if `mint` is a canonical mainnet quote asset allowed on Tier 1 Empire pools (v2.3).
 #[inline(never)]
-pub fn is_verified_protocol_member(
+pub fn is_canonical_quote_mint(mint: &Address) -> bool {
+    let mut i = 0usize;
+    while i < CANONICAL_QUOTE_MINTS.len() {
+        if addr_eq(mint, &CANONICAL_QUOTE_MINTS[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Canonical pinned Pyth `PriceUpdateV2` feed ID binding for Tier 2 quote mints (v2.3 #1144).
+#[inline(never)]
+pub fn expected_pyth_feed_id(mint: &Address) -> Option<[u8; 32]> {
+    if addr_eq(mint, &WSOL_MINT) {
+        Some(PYTH_FEED_SOL_USD)
+    } else if addr_eq(mint, &USDC_MINT) {
+        Some(PYTH_FEED_USDC_USD)
+    } else if addr_eq(mint, &USDT_MINT) {
+        Some(PYTH_FEED_USDT_USD)
+    } else {
+        None
+    }
+}
+
+/// Converts a verified `ParsedPythPrice` + pool mint decimals into expected Orca `sqrt_price_x64`.
+#[inline(never)]
+pub fn pyth_price_to_sqrt_price_x64(
+    pyth: &ParsedPythPrice,
+    dec_a: u8,
+    dec_b: u8,
+    invert: bool,
+) -> Result<u128> {
+    if pyth.price <= 0 || !(-18..=18).contains(&pyth.expo) {
+        return Err(ToroError::InvalidPool.into());
+    }
+    let dec_diff = if invert {
+        i32::from(dec_a).wrapping_sub(i32::from(dec_b))
+    } else {
+        i32::from(dec_b).wrapping_sub(i32::from(dec_a))
+    };
+    let exp10 = pyth.expo.saturating_add(dec_diff);
+    if !(-18..=18).contains(&exp10) {
+        return Err(ToroError::InvalidPool.into());
+    }
+    let mut pow10 = 1u128;
+    let mut k = exp10.unsigned_abs();
+    while k > 0 {
+        pow10 = pow10.wrapping_mul(10);
+        k -= 1;
+    }
+    let (mut num, mut den) = if exp10 >= 0 {
+        let n = u128::from(pyth.price as u64)
+            .checked_mul(pow10)
+            .ok_or(ToroError::MathOverflow)?;
+        (n, 1u128)
+    } else {
+        (u128::from(pyth.price as u64), pow10)
+    };
+    if invert {
+        core::mem::swap(&mut num, &mut den);
+    }
+    ratio_to_sqrt_price_x64(num, den)
+}
+
+/// Derives TWAP-implied cross `sqrt_price_x64` (`sqrt(mint_b / mint_a) * 2^64`) for a Tier-0
+/// member pool from two `toroSOL`-anchored pair reference `sqrt_price_x64`s (overflow-free `U256`).
+#[inline(never)]
+pub fn compute_cross_sqrt_price_x64(
+    sp_a: u128,
+    a_toro_is_a: bool,
+    sp_b: u128,
+    b_toro_is_a: bool,
+) -> Result<u128> {
+    if sp_a == 0 || sp_b == 0 {
+        return Err(ToroError::InvalidPool.into());
+    }
+    let (num, den) = match (a_toro_is_a, b_toro_is_a) {
+        (true, true) => (U256::mul_u128(sp_b, Q64), U256::from_u128(sp_a)),
+        (false, false) => (U256::mul_u128(sp_a, Q64), U256::from_u128(sp_b)),
+        (false, true) => (U256::mul_u128(sp_a, sp_b), U256::from_u128(Q64)),
+        (true, false) => (U256([0, 0, 0, 1]), U256::mul_u128(sp_a, sp_b)),
+    };
+    let (q, _) = num.div_rem(den).ok_or(ToroError::MathOverflow)?;
+    let out = q.as_u128().ok_or(ToroError::MathOverflow)?;
+    if !(MIN_SQRT_PRICE_X64..=MAX_SQRT_PRICE_X64).contains(&out) {
+        return Err(ToroError::SpotTwapDeviationExceeded.into());
+    }
+    Ok(out)
+}
+
+/// Checks if `member_account` is a genuine active `toro-protocol` ecosystem member
+/// (`LaunchedLst` with `has_managed_pair != 0`, `WrapVault` with bound `managed_pair` + warmed
+/// TWAP, or `ManagedPair` with warmed TWAP) matching `counterparty_mint`.
+/// Returns `Some(Some((ref_sp, toro_is_a)))` for a `ManagedPair` enabling cross-TWAP verification,
+/// `Some(None)` for a verified `LaunchedLst`/`WrapVault`, or `None` if unverified.
+#[inline(never)]
+fn verify_protocol_member(
     member_account: &AccountView,
     counterparty_mint: &Address,
-) -> bool {
-    if addr_eq(counterparty_mint, &TOROSOL_MINT) {
-        return true;
-    }
+) -> Option<Option<(u128, bool)>> {
     if !member_account.owned_by(&crate::ID) {
-        return false;
+        return None;
     }
     let Ok(data) = member_account.try_borrow() else {
-        return false;
+        return None;
     };
     if data.len() < 8 {
-        return false;
+        return None;
     }
     let disc = &data[..8];
     if disc == crate::state::LaunchedLst::DISCRIMINATOR
         && data.len() == 8 + core::mem::size_of::<crate::state::LaunchedLst>()
     {
-        let lst: &crate::state::LaunchedLst = bytemuck::from_bytes(&data[8..]);
-        return addr_eq(&lst.mint, counterparty_mint);
+        let mint = read_addr(&data, 8 + core::mem::offset_of!(crate::state::LaunchedLst, mint));
+        let has_mp = data[8 + core::mem::offset_of!(crate::state::LaunchedLst, has_managed_pair)];
+        if addr_eq(&mint, counterparty_mint) && has_mp != 0 {
+            return Some(None);
+        }
+        return None;
     }
     if disc == crate::wrap::WrapVault::DISCRIMINATOR
         && data.len() == 8 + core::mem::size_of::<crate::wrap::WrapVault>()
     {
-        let vault: &crate::wrap::WrapVault = bytemuck::from_bytes(&data[8..]);
-        return addr_eq(&vault.wrapped_mint, counterparty_mint);
+        let wmint = read_addr(&data, 8 + core::mem::offset_of!(crate::wrap::WrapVault, wrapped_mint));
+        let mp = read_addr(&data, 8 + core::mem::offset_of!(crate::wrap::WrapVault, managed_pair));
+        let obs_off = 8
+            + core::mem::offset_of!(crate::wrap::WrapVault, twap_ring)
+            + core::mem::offset_of!(toro_common::TwapRingBuffer, obs_count);
+        if addr_eq(&wmint, counterparty_mint)
+            && !addr_eq(&mp, &Address::default())
+            && data[obs_off] >= 2
+        {
+            return Some(None);
+        }
+        return None;
     }
     if disc == ManagedPair::DISCRIMINATOR && data.len() == 8 + core::mem::size_of::<ManagedPair>() {
-        let pair: &ManagedPair = bytemuck::from_bytes(&data[8..]);
-        return addr_eq(&pair.asset_mint, counterparty_mint);
+        let amint = read_addr(&data, 8 + core::mem::offset_of!(ManagedPair, asset_mint));
+        let count_off = 8
+            + core::mem::offset_of!(ManagedPair, twap_ring)
+            + core::mem::offset_of!(PairTwapRing, count);
+        if addr_eq(&amint, counterparty_mint) && data[count_off] >= 2 {
+            let last_sp_off = 8
+                + core::mem::offset_of!(ManagedPair, twap_ring)
+                + core::mem::offset_of!(PairTwapRing, last_price_x64);
+            let cp_sp = u128_from_limbs([read_u64(&data, last_sp_off), read_u64(&data, last_sp_off + 8)]);
+            let cp_toro_is_a = data[8 + core::mem::offset_of!(ManagedPair, torosol_is_a)] != 0;
+            if (MIN_SQRT_PRICE_X64..=MAX_SQRT_PRICE_X64).contains(&cp_sp) {
+                return Some(Some((cp_sp, cp_toro_is_a)));
+            }
+        }
+        return None;
     }
-    false
+    None
+}
+
+/// Checks if `member_account` is a genuine active `toro-protocol` ecosystem member matching `counterparty_mint`.
+#[inline(never)]
+pub fn is_verified_protocol_member(
+    member_account: &AccountView,
+    counterparty_mint: &Address,
+) -> bool {
+    verify_protocol_member(member_account, counterparty_mint).is_some()
 }
 
 /// Checks if an Orca `WhirlpoolsConfig` account belongs to Stacc's `$263K+` `12Nqk2jy` `proto25` empire.
@@ -6342,38 +6692,75 @@ pub fn is_empire_12nq_whirlpools_config(config_account: &AccountView) -> bool {
     addr_eq(&fee_auth, &EMPIRE_CONFIG_AUTHORITY_12NQ)
 }
 
-/// Classifies a target `handle_graph` Whirlpool into Board #761/#763's strict 3-tier hierarchy:
-/// - `0` (`EDGE_TIER_MEMBER`): Counterparty is ANY `toro-protocol` ecosystem member (`LaunchedLst` / `WrapVault` / `ManagedPair` / `toroSOL`)!
-/// - `1` (`EDGE_TIER_EMPIRE_263K`): Target Whirlpool uses one of Stacc's `384` `12Nqk2jy` `proto25` configs!
-/// - `2` (`EDGE_TIER_PYTH_VERIFIED`): Target Whirlpool uses canonical Orca mainnet config (`2LecshUw...`) AND has a verified fresh Pyth `PriceUpdateV2` oracle!
+/// Classifies a target `handle_graph` Whirlpool into strict 3-tier hierarchy (v2.3 #1144/#1153):
+/// ALL tiers strictly require `target_wp.whirlpools_config in {12Nqk2jy Empire, ORCA_MAINNET_CONFIG}`!
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn classify_graph_edge_tier(
     target_wp: &ParsedWhirlpool,
+    asset_mint: &Address,
     counterparty_mint: &Address,
     counterparty_member: &AccountView,
     target_whirlpools_config: &AccountView,
     pyth_price_update: &AccountView,
     now_ts: i64,
     max_oracle_age_secs: i64,
+    pair_ref_sp: u128,
+    pair_toro_is_a: bool,
+    dec_a: u8,
+    dec_b: u8,
+    max_spot_twap_dev_bps: u16,
 ) -> Result<u8> {
-    require!(
-        addr_eq(target_whirlpools_config.address(), &target_wp.whirlpools_config),
-        ToroError::InvalidPool
-    );
-    // Tier 0: Ecosystem member strictly preferred!
-    if is_verified_protocol_member(counterparty_member, counterparty_mint) {
+    if !addr_eq(target_whirlpools_config.address(), &target_wp.whirlpools_config) {
+        return Err(ToroError::InvalidPool.into());
+    }
+    let is_empire_cfg = is_empire_12nq_whirlpools_config(target_whirlpools_config);
+    let is_orca_mainnet_cfg = addr_eq(&target_wp.whirlpools_config, &ORCA_MAINNET_WHIRLPOOLS_CONFIG);
+    if !is_empire_cfg && !is_orca_mainnet_cfg {
+        return Err(ToroError::InvalidPool.into());
+    }
+
+    // Tier 0: Verified active ecosystem member (+ cross-TWAP guard when ManagedPair)!
+    if let Some(opt_cp_twap) = verify_protocol_member(counterparty_member, counterparty_mint) {
+        if let Some((cp_ref_sp, cp_toro_is_a)) = opt_cp_twap {
+            let (sp_a, a_t, sp_b, b_t) = if addr_eq(&target_wp.token_mint_a, asset_mint) {
+                (pair_ref_sp, pair_toro_is_a, cp_ref_sp, cp_toro_is_a)
+            } else if addr_eq(&target_wp.token_mint_b, asset_mint) {
+                (cp_ref_sp, cp_toro_is_a, pair_ref_sp, pair_toro_is_a)
+            } else if addr_eq(&target_wp.token_mint_a, &TOROSOL_MINT) {
+                (Q64, true, cp_ref_sp, cp_toro_is_a)
+            } else {
+                (cp_ref_sp, cp_toro_is_a, Q64, true)
+            };
+            let expected_sp = compute_cross_sqrt_price_x64(sp_a, a_t, sp_b, b_t)?;
+            if price_delta_bps(expected_sp, target_wp.sqrt_price) > u128::from(max_spot_twap_dev_bps) {
+                return Err(ToroError::SpotTwapDeviationExceeded.into());
+            }
+        }
         return Ok(EDGE_TIER_MEMBER);
     }
-    // Tier 1: Stacc's sunk-cost $263K+ 12Nqk2jy proto25 empire fallback!
-    if is_empire_12nq_whirlpools_config(target_whirlpools_config) {
+    // Tier 1: 12Nqk2jy proto25 empire config + canonical quote mint!
+    if is_empire_cfg && is_canonical_quote_mint(counterparty_mint) {
         return Ok(EDGE_TIER_EMPIRE_263K);
     }
-    // Tier 2: Permissionless Pyth PriceUpdateV2 on canonical Orca mainnet config!
-    if addr_eq(&target_wp.whirlpools_config, &ORCA_MAINNET_WHIRLPOOLS_CONFIG) {
-        let _pyth = parse_and_verify_pyth_price_update_v2(
+    // Tier 2: Canonical Orca mainnet config + feed-bound Pyth PriceUpdateV2 matching spot price!
+    if is_orca_mainnet_cfg {
+        let pyth = parse_and_verify_pyth_price_update_v2(
             pyth_price_update,
             now_ts,
             max_oracle_age_secs,
         )?;
+        let Some(expected_feed) = expected_pyth_feed_id(counterparty_mint) else {
+            return Err(ToroError::InvalidPool.into());
+        };
+        if pyth.feed_id != expected_feed {
+            return Err(ToroError::InvalidPool.into());
+        }
+        let invert = addr_eq(&target_wp.token_mint_a, counterparty_mint);
+        let expected_sp = pyth_price_to_sqrt_price_x64(&pyth, dec_a, dec_b, invert)?;
+        if price_delta_bps(expected_sp, target_wp.sqrt_price) > u128::from(max_spot_twap_dev_bps) {
+            return Err(ToroError::SpotTwapDeviationExceeded.into());
+        }
         return Ok(EDGE_TIER_PYTH_VERIFIED);
     }
     Err(ToroError::InvalidPool.into())
@@ -6571,6 +6958,19 @@ pub fn handle_handle_graph(
     let pda_ata_b_parsed = parse_token_account(ctx.accounts.pda_ata_b.account())?;
     verify_zero_custody_token_account(&pda_ata_b_parsed, &pair_key, &target_wp.token_mint_b)?;
 
+    let (_, dec_a, bps_a, max_a) = parse_mint_supply_and_fee(ctx.accounts.target_mint_a.account(), clock.epoch)?;
+    let (_, dec_b, bps_b, max_b) = parse_mint_supply_and_fee(ctx.accounts.target_mint_b.account(), clock.epoch)?;
+
+    let torosol_is_a = ctx.accounts.managed_pair.is_torosol_a();
+    let pair_ref_sp = ctx
+        .accounts
+        .managed_pair
+        .twap_ring
+        .reference_price_x64(ctx.accounts.managed_pair.whirlpool_fee_lever.twap_window_secs)
+        .unwrap_or_else(|| {
+            tick_to_sqrt_price_x64(ctx.accounts.managed_pair.last_floor_tick).unwrap_or(Q64)
+        });
+
     // 2. Anti-Flash-Loan TWAP Guard (Board #730/#760)!
     if addr_eq(ctx.accounts.target_whirlpool.address(), &pair_whirlpool_key) {
         let _safe_tick = verify_spot_vs_twap_guard(
@@ -6588,26 +6988,23 @@ pub fn handle_handle_graph(
     } else {
         classify_graph_edge_tier(
             &target_wp,
+            &asset_mint_key,
             &counterparty_mint,
             ctx.accounts.counterparty_member.account(),
             ctx.accounts.target_whirlpools_config.account(),
             ctx.accounts.pyth_price_update.account(),
             clock.unix_timestamp,
             max_oracle_age_secs,
+            pair_ref_sp,
+            torosol_is_a,
+            dec_a,
+            dec_b,
+            ctx.accounts.managed_pair.max_spot_twap_dev_bps,
         )?
     };
 
     // 4. Strict 50/50 Width-vs-Depth Decision normalized into canonical `toroSOL` atoms!
     //    (Wave A P2-4 #924: eliminates 6-dec vs 9-dec 1000x skew across toroUSDC / wBTC / toroSOL!)
-    let torosol_is_a = ctx.accounts.managed_pair.is_torosol_a();
-    let pair_ref_sp = ctx
-        .accounts
-        .managed_pair
-        .twap_ring
-        .reference_price_x64(ctx.accounts.managed_pair.whirlpool_fee_lever.twap_window_secs)
-        .unwrap_or_else(|| {
-            tick_to_sqrt_price_x64(ctx.accounts.managed_pair.last_floor_tick).unwrap_or(Q64)
-        });
     let surplus_asset = ctx.accounts.managed_pair.pending_add_liq_asset;
     let surplus_toro = ctx.accounts.managed_pair.pending_add_liq_torosol;
     let total_surplus = u64::try_from(compute_pda_floor_value_in_torosol(
@@ -6636,11 +7033,16 @@ pub fn handle_handle_graph(
             ToroError::InvalidPool
         );
     } else {
-        // Audit #785 MEDIUM #2: Width expansion MUST target a distinct active pool (`liquidity > 0`),
-        // NEVER the core Depth pool (blocks gaming Tier-0 +50bp bonus or empty fake Pyth pools)!
+        // Audit #785 MEDIUM #2 + v2.3 (#1144/#1153): Width expansion MUST target a distinct non-core
+        // pair (NEVER duplicate (asset_mint, toroSOL)!), with >= MIN_GRAPH_WIDTH_LIQUIDITY active depth
+        // and a strict in-range two-sided position (`tick_lower <= spot < tick_upper`)!
         require!(
             !addr_eq(ctx.accounts.target_whirlpool.address(), &pair_whirlpool_key)
-                && target_wp.liquidity > 0,
+                && !(a_is_ours && b_is_ours)
+                && target_wp.liquidity >= MIN_GRAPH_WIDTH_LIQUIDITY
+                && target_pos.tick_lower_index < target_pos.tick_upper_index
+                && target_pos.tick_lower_index <= target_wp.tick_current_index
+                && target_wp.tick_current_index < target_pos.tick_upper_index,
             ToroError::InvalidPool
         );
     }
@@ -6682,8 +7084,6 @@ pub fn handle_handle_graph(
     let gross_a = budget_for_mint(&target_wp.token_mint_a, pda_ata_a_parsed.amount, max_a_for_budget);
     let gross_b = budget_for_mint(&target_wp.token_mint_b, pda_ata_b_parsed.amount, max_b_for_budget);
 
-    let (_, _, bps_a, max_a) = parse_mint_supply_and_fee(ctx.accounts.target_mint_a.account(), clock.epoch)?;
-    let (_, _, bps_b, max_b) = parse_mint_supply_and_fee(ctx.accounts.target_mint_b.account(), clock.epoch)?;
     let net_a = net_deposit_cap_after_t22_fee(gross_a, bps_a, max_a);
     let net_b = net_deposit_cap_after_t22_fee(gross_b, bps_b, max_b);
 
@@ -7630,8 +8030,9 @@ mod tests {
 
     #[test]
     fn test_v22_lag_integrated_twap_flash_down_surge_up_and_pr1508_ratchet() {
-        // 1. True lag-integrated TWAP (`sum(prev_price * dt) / window_dt`):
-        //    After 300s idle at price = Q64 (1.00), a sudden 5x flash spike MUST NOT hijack the 300s TWAP!
+        // 1. True lag-integrated TWAP & volatility (`sum(prev_price * dt)` and `sum(prev_vol * dt)`):
+        //    After 300s idle at price = Q64 (1.00) and vol = 0, a sudden 4x flash spike MUST NOT hijack
+        //    either the 300s TWAP anchor OR `twap_vol_bps` (v2.3 #1144 R2)!
         let mut ring = PairTwapRing::default();
         ring.init(1_000, 100, Q64);
         let flash_5x = Q64.saturating_mul(2); // 4x price (sqrt = 2x)
@@ -7639,12 +8040,15 @@ mod tests {
         let twap_after_flash = ring.twap_price_x64(300).unwrap();
         assert_eq!(twap_after_flash, Q64, "lag-integrated TWAP must hold prev_price across idle gap!");
         assert_eq!(price_delta_bps(Q64, twap_after_flash), 0);
+        assert_eq!(ring.twap_vol_bps(300), 0, "v2.3 R2: single-slot flash spike MUST get 0 immediate TWAP vol weight!");
+        assert_eq!(ring.last_eff_vol_bps, 10_000, "realized vol stored for next spaced interval");
 
         // 2. Step-gated realtime Orca `fee_rate` lever:
         //    - Deadzone dislocation >= 150 bp flashes DOWN to `2 bp` (200 Orca fee_rate) even when `allow_step == false`!
         //    - Clearing dislocation snaps back immediately to `min_bps` (30 bp) even when `allow_step == false`!
         //    - Same-slot spam (`allow_step == false`) CANNOT bypass `max_step_bps` (75 bp)!
-        //    - Spaced high-vol obs (`allow_step == true`) surges smoothly up to `max_bps` (250 bp = 25_000)!
+        //    - After a single flash spike (twap_vol == 0), `allow_step == true` stays at min_bps (30 bp)!
+        //    - After a SECOND sustained spaced obs (+60s), lag-integrated vol surges smoothly `30 -> 105 -> 180 -> 250`!
         let mut lever = PairFeeLever::lp_from_preset(PairAggroPreset::MostAggro, FeeLeverMode::AutoTwap);
         // Same-slot spam does not step current_bps (80 -> stays 80)
         assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 50, false), 80);
@@ -7652,7 +8056,11 @@ mod tests {
         assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 200, false), 2);
         // Dislocation clears -> immediately snaps back to min_bps (30 bp) even same-slot!
         assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 20, false), 30);
-        // Spaced high-vol ticks surge smoothly by `max_step_bps = 75` per obs -> 30 -> 105 -> 180 -> 250!
+        // Single flash spike has twap_vol == 0 -> cannot surge fee on 1-slot manipulation!
+        assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 20, true), 30);
+        // Sustained vol across a second >=15s spaced interval integrates into twap_vol_bps -> smooth surge!
+        assert!(ring.record(1_360, 900, flash_5x, 300, 10_000));
+        assert!(ring.twap_vol_bps(120) >= 250);
         assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 20, true), 105);
         assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 20, true), 180);
         assert_eq!(lever.evaluate_twap_with_step_gate(&ring, 20, true), 250);
@@ -7666,5 +8074,83 @@ mod tests {
         let r3 = evaluate_slot_ref_fee(&mut cfg, &mut a_s, &mut a_sc, &mut a_w, &mut a_wc, &mut v_s, &mut v_sc, &mut v_w, &mut v_wc, 500, 100_000).unwrap();
         let r4 = evaluate_slot_ref_fee(&mut cfg, &mut a_s, &mut a_sc, &mut a_w, &mut a_wc, &mut v_s, &mut v_sc, &mut v_w, &mut v_wc, 500, 100_000).unwrap();
         assert_eq!((r1.0, r2.0, r3.0, r4.0), (0, 0, 135, 240));
+    }
+
+    #[test]
+    fn test_v23_zero_drift_layouts_exact_rebalance_and_graph_oracle_math() {
+        // 1. Strict 0 B struct-drift assertions across ALL live mainnet PDAs & Pod sub-structs!
+        assert_eq!(core::mem::size_of::<crate::state::ProtocolConfig>(), 1_432);
+        assert_eq!(core::mem::size_of::<crate::state::LaunchedLst>(), 1_608);
+        assert_eq!(core::mem::size_of::<crate::state::ActorRefCounter>(), 112);
+        assert_eq!(core::mem::size_of::<crate::wrap::WrapVault>(), 1_736);
+        assert_eq!(core::mem::size_of::<ManagedPair>(), 1_976);
+        assert_eq!(core::mem::size_of::<PairActorRef>(), 120);
+        assert_eq!(core::mem::size_of::<crate::router::RouterConfig>(), 1_328);
+        assert_eq!(core::mem::size_of::<PairTwapRing>(), 1_064);
+        assert_eq!(core::mem::offset_of!(PairTwapRing, last_eff_vol_bps), 1_058);
+        assert_eq!(core::mem::size_of::<PairTwapObservation>(), 64);
+        assert_eq!(core::mem::size_of::<PairFeeLever>(), 24);
+        assert_eq!(core::mem::size_of::<PairSlotRefConfig>(), 64);
+        assert_eq!(core::mem::size_of::<toro_common::FeeLever>(), 56);
+        assert_eq!(core::mem::size_of::<toro_common::TwapRingBuffer>(), 1_072);
+        assert_eq!(core::mem::size_of::<toro_common::SlotReferenceFeeConfig>(), 56);
+        assert_eq!(core::mem::size_of::<toro_common::ActorRefState>(), 40);
+
+        // 2. v2.3 R1a/R1bc: 95/5 skewed range (`tick = 0`, `[-20, 380]`, `torosol_is_a = false`, T = 0):
+        //    Old code converted 50% (500_000 = 10x overshoot!); exact formula converts ~5% (~50_000)!
+        let skewed_x = compute_lst_balancing_convert_amount(Q64, -20, 380, 1_000_000, 0, false).unwrap();
+        assert!(
+            (49_000..=51_000).contains(&skewed_x),
+            "95/5 range must convert ~5% (not 50%!), got {skewed_x}"
+        );
+        // Zero excess-toroSOL stranding check on high-ratio narrow 6-vs-9-dec range (`tick = 18_326`, `[18_320, 18_336]`):
+        let sp_usdc = tick_to_sqrt_price_x64(18_326).unwrap();
+        let narrow_x = compute_lst_balancing_convert_amount(sp_usdc, 18_320, 18_336, 1_000_000, 0, false).unwrap();
+        assert!(
+            narrow_x > 300_000 && narrow_x < 450_000,
+            "narrow 6-vs-9-dec range must never round to 0 or 50% overshoot, got {narrow_x}"
+        );
+        // Existing toroSOL surplus reduces conversion cleanly and never goes negative:
+        let partial_x = compute_lst_balancing_convert_amount(Q64, -400, 400, 1_000_000, 400_000, false).unwrap();
+        assert!(
+            (299_999..=300_001).contains(&partial_x),
+            "exact partial rebalance (1M asset, 400k toro) must convert ~300k, got {partial_x}"
+        );
+        // Inverted orientation (`torosol_is_a = true`) symmetric check:
+        let inv_x = compute_lst_balancing_convert_amount(Q64, -400, 400, 1_000_000, 400_000, true).unwrap();
+        assert!(
+            (299_999..=300_001).contains(&inv_x),
+            "inverted partial rebalance must convert ~300k, got {inv_x}"
+        );
+
+        // 3. v2.3 Tier 1/2 canonical quote + Pyth feed binding & sqrt_price conversion:
+        assert!(is_canonical_quote_mint(&WSOL_MINT));
+        assert!(is_canonical_quote_mint(&USDC_MINT));
+        assert!(!is_canonical_quote_mint(&Address::from([0xEEu8; 32])));
+        assert_eq!(expected_pyth_feed_id(&WSOL_MINT), Some(PYTH_FEED_SOL_USD));
+        assert_eq!(expected_pyth_feed_id(&USDC_MINT), Some(PYTH_FEED_USDC_USD));
+        assert_eq!(expected_pyth_feed_id(&Address::from([0xEEu8; 32])), None);
+
+        // Pyth $1.00 (100_000_000 @ expo=-8) on 6-dec/6-dec pool -> sqrt_price == Q64!
+        let p1 = ParsedPythPrice {
+            feed_id: PYTH_FEED_USDC_USD,
+            price: 100_000_000,
+            conf: 10_000,
+            expo: -8,
+            publish_time: 1_700_000_000,
+        };
+        assert_eq!(pyth_price_to_sqrt_price_x64(&p1, 6, 6, false).unwrap(), Q64);
+
+        // Cross-TWAP sqrt_price across all 4 orientations:
+        assert_eq!(compute_cross_sqrt_price_x64(Q64, true, Q64, true).unwrap(), Q64);
+        assert_eq!(compute_cross_sqrt_price_x64(Q64, false, Q64, false).unwrap(), Q64);
+        assert_eq!(compute_cross_sqrt_price_x64(Q64, false, Q64, true).unwrap(), Q64);
+        assert_eq!(compute_cross_sqrt_price_x64(Q64, true, Q64, false).unwrap(), Q64);
+        // sp_a = 2*Q64 (a_toro_is_a=true -> a=4 toro), sp_b = 2*Q64 (b_toro_is_a=false -> b=0.25 toro)
+        // => sqrt(b/a)*Q64 = Q64/4!
+        assert_eq!(
+            compute_cross_sqrt_price_x64(Q64 * 2, true, Q64 * 2, false).unwrap(),
+            Q64 / 4
+        );
     }
 }

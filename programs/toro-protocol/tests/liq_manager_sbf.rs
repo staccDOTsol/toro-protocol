@@ -173,8 +173,19 @@ fn make_stake_pool_account(
     pool_token_supply: u64,
     last_update_epoch: u64,
 ) -> Account {
+    make_stake_pool_account_with_manager(pool_mint, Pubkey::new_unique(), total_lamports, pool_token_supply, last_update_epoch)
+}
+
+fn make_stake_pool_account_with_manager(
+    pool_mint: Pubkey,
+    manager: Pubkey,
+    total_lamports: u64,
+    pool_token_supply: u64,
+    last_update_epoch: u64,
+) -> Account {
     let mut d = vec![0u8; 611];
     d[0] = 1; // AccountType::StakePool
+    d[1..33].copy_from_slice(manager.as_ref());
     d[162..194].copy_from_slice(pool_mint.as_ref());
     d[258..266].copy_from_slice(&total_lamports.to_le_bytes());
     d[266..274].copy_from_slice(&pool_token_supply.to_le_bytes());
@@ -428,7 +439,7 @@ fn liq_manager_end_to_end_lean_svm_jit_suite() {
         .unwrap();
         svm.set_account(
             addr(&asset_pool_pk),
-            make_stake_pool_account(asset_mint, 100_000_000_000, 100_000_000_000, 100),
+            make_stake_pool_account_with_manager(asset_mint, creator.pubkey(), 100_000_000_000, 100_000_000_000, 100),
         )
         .unwrap();
 
@@ -1282,7 +1293,7 @@ fn liq_manager_differential_agave_vs_lean_svm_jit() {
         rent_epoch: a.rent_epoch,
     };
     agave.set_account(toro_pool_pk, to_agave(make_stake_pool_account(toro_mint, 200_000_000_000, 100_000_000_000, 100))).unwrap();
-    agave.set_account(asset_pool_pk, to_agave(make_stake_pool_account(asset_mint, 100_000_000_000, 100_000_000_000, 100))).unwrap();
+    agave.set_account(asset_pool_pk, to_agave(make_stake_pool_account_with_manager(asset_mint, creator.pubkey(), 100_000_000_000, 100_000_000_000, 100))).unwrap();
     agave.set_account(asset_mint, to_agave(make_t22_mint_with_transfer_fee(asset_pool_pk, managed_pair_pda, 100_000_000_000, 9, 200, 10_000_000_000, 1_000_000))).unwrap();
     let floor_sp = toro_protocol::liq_manager::tick_to_sqrt_price_x64(-6932).unwrap();
     agave.set_account(whirlpool_pk, to_agave(make_whirlpool_account(empire_proto25_config(), asset_mint, vault_a_pk, toro_mint, vault_b_pk, 8, 500, 2_500, floor_sp, -6932))).unwrap();
@@ -1357,7 +1368,7 @@ fn liq_manager_differential_agave_vs_lean_svm_jit() {
     let r_init = send_ix(&mut lean, init_ix2, &payer, &[]).unwrap();
     assert_eq!(r_init.compute_units_consumed, r0.compute_units_consumed);
     lean.set_account(addr(&toro_pool_pk), make_stake_pool_account(toro_mint, 200_000_000_000, 100_000_000_000, 100)).unwrap();
-    lean.set_account(addr(&asset_pool_pk), make_stake_pool_account(asset_mint, 100_000_000_000, 100_000_000_000, 100)).unwrap();
+    lean.set_account(addr(&asset_pool_pk), make_stake_pool_account_with_manager(asset_mint, creator.pubkey(), 100_000_000_000, 100_000_000_000, 100)).unwrap();
     lean.set_account(addr(&asset_mint), make_t22_mint_with_transfer_fee(asset_pool_pk, managed_pair_pda, 100_000_000_000, 9, 200, 10_000_000_000, 1_000_000)).unwrap();
     lean.set_account(addr(&whirlpool_pk), make_whirlpool_account(empire_proto25_config(), asset_mint, vault_a_pk, toro_mint, vault_b_pk, 8, 500, 2_500, floor_sp, -6932)).unwrap();
     lean.set_account(addr(&position_pk), make_position_account(whirlpool_pk, pos_mint_pk, 5_000_000_000, -7336, -6528)).unwrap();

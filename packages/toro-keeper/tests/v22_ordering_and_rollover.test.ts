@@ -34,6 +34,8 @@ import {
   type DiscoveredProtocolState,
 } from '../src/discovery.js'
 import {
+  MIN_GRAPH_WIDTH_LIQUIDITY,
+  MIN_ORACLE_WHIRLPOOL_LIQUIDITY,
   U64_MAX,
   actionPhasePriority,
   computeAuctionMinTokensOut,
@@ -43,9 +45,17 @@ import {
   isT22ActivationPending,
   netDepositCapAfterT22Fee,
   planProfitableCranks,
+  rankGraphExpansionCandidates,
+  type GraphEdgeCandidate,
 } from '../src/planner.js'
 import { ProceedsSplitTracker } from '../src/proceeds_split.js'
-import { ToroKeeperRunner, computeTightCuLimit, sendTransactionV1 } from '../src/runner.js'
+import {
+  ToroKeeperRunner,
+  applyHeliusRebateAddress,
+  computeTightCuLimit,
+  sendTransactionV1,
+} from '../src/runner.js'
+import { parseCliArgs } from '../src/cli.js'
 
 function writeU128LE(buf: Buffer, val: bigint, offset: number): void {
   const mask64 = (1n << 64n) - 1n
@@ -1339,5 +1349,343 @@ describe('toro-keeper v2.2 ordering, Custom:6020 elimination, Epoch 1104 & CU ti
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('v2.3 keeper readiness (#1241 / #1243 / #1245)', () => {
+  const NOW_TS = 1_796_200_000n
+
+  function mkV23LstState(params: {
+    pdaManager: boolean
+    wpLiquidity: bigint
+    managedPairAddrOverride?: PublicKey
+  }) {
+    const lstMint = Keypair.generate().publicKey
+    const [lstPda] = deriveLaunchedLstPda(lstMint)
+    const spAddr = Keypair.generate().publicKey
+    const lst = decodeLaunchedLst(
+      lstPda,
+      makeLaunchedLstV22Buffer({
+        mint: lstMint,
+        stakePool: spAddr,
+        managerFeeAccount: Keypair.generate().publicKey,
+        poolFeeFlags: params.pdaManager ? POOL_FEE_FLAG_PDA_MANAGER | POOL_FEE_FLAG_INITIALIZED : 0,
+        leverMode: 1,
+        twapLastCrankTs: NOW_TS - 10_000n,
+      }),
+    )
+    const [pairPda] = deriveManagedPairPda(lstMint)
+    const wpAddr = Keypair.generate().publicKey
+    const pair = decodeManagedPair(
+      params.managedPairAddrOverride ?? pairPda,
+      makeManagedPairForLst({
+        assetMint: lstMint,
+        whirlpool: wpAddr,
+        pairKind: 0,
+        backingAccount: spAddr,
+        tickLower: -1024,
+        tickUpper: 1024,
+        pendingAddLiqAsset: 0n,
+        pendingAddLiqTorosol: 0n,
+      }),
+    )
+    const wp: DecodedOrcaWhirlpool = {
+      address: wpAddr,
+      whirlpoolsConfig: EMPIRE_DEFAULT_ORCA_CONFIG,
+      tickSpacing: 8,
+      feeRate: 200,
+      protocolFeeRate: 2500,
+      liquidity: params.wpLiquidity,
+      sqrtPrice: 1n << 64n,
+      tickCurrentIndex: 0,
+      protocolFeeOwedA: 0n,
+      protocolFeeOwedB: 0n,
+      tokenMintA: TOROSOL_MINT,
+      tokenVaultA: Keypair.generate().publicKey,
+      tokenMintB: lstMint,
+      tokenVaultB: Keypair.generate().publicKey,
+    }
+    const state: DiscoveredProtocolState = {
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_500_000,
+      epoch: 1104,
+      unixTimestamp: NOW_TS,
+      protocolConfig: null,
+      launchedLsts: [lst],
+      wrapVaults: [],
+      managedPairs: [pair],
+      whirlpools: new Map([[wpAddr.toBase58(), wp]]),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map(),
+      stakePoolOwners: new Map([[spAddr.toBase58(), TOROSOL_STAKE_POOL_PROGRAM]]),
+      withheldByMint: new Map([
+        [
+          lstMint.toBase58(),
+          {
+            mint: lstMint,
+            decimals: 9,
+            supply: 1_000_000_000n,
+            transferFeeBps: 386,
+            activeFeeBps: 386,
+            activeMaxFee: U64_MAX,
+            scheduledFeeBps: 386,
+            newerEpoch: 1104n,
+            mintWithheld: 0n,
+            sourceAccounts: [],
+            totalHarvestable: 0n,
+          },
+        ],
+      ]),
+    }
+    return { lst, pair, wpAddr, spAddr, state }
+  }
+
+  // Base disc 5 keys: 6 fixed accounts + 2 #[event_cpi] accounts
+  const BASE_DISC5_KEYS = 8
+
+  test('#1243 disc 5 appends ManagedPair LAST: [wp, sp_prog, sp(mut), managed_pair] and [wp, managed_pair] (v2.2 + v2.3 compatible)', () => {
+    const keeper = Keypair.generate().publicKey
+
+    // A. PDA manages StakePool -> primary [wp, sp_prog, sp(mut), mp], pre-v2.2 fallback [wp, mp]
+    const a = mkV23LstState({ pdaManager: true, wpLiquidity: 50_000_000n })
+    const leverA = planProfitableCranks(a.state, { keeper, allowWlMaintenanceCranks: true }).find(
+      (x) => x.kind === 'crank_lst_fee_lever',
+    )!
+    expect(leverA).toBeDefined()
+    const keysA = leverA.instructions[0]!.keys
+    expect(keysA.length).toBe(BASE_DISC5_KEYS + 4)
+    expect(keysA[BASE_DISC5_KEYS]!.pubkey.equals(a.wpAddr)).toBe(true)
+    expect(keysA[BASE_DISC5_KEYS + 1]!.pubkey.equals(TOROSOL_STAKE_POOL_PROGRAM)).toBe(true)
+    expect(keysA[BASE_DISC5_KEYS + 2]!.pubkey.equals(a.spAddr)).toBe(true)
+    expect(keysA[BASE_DISC5_KEYS + 2]!.isWritable).toBe(true)
+    expect(keysA[BASE_DISC5_KEYS + 3]!.pubkey.equals(a.lst.managedPairPda)).toBe(true)
+    expect(keysA[BASE_DISC5_KEYS + 3]!.isWritable).toBe(false)
+    // v2.2 parser mirror: rem.len() >= 3 && rem[0] != sp_prog -> (whirlpool = rem[0], sp = (rem[1], rem[2]))
+    expect(keysA[BASE_DISC5_KEYS]!.pubkey.equals(a.lst.stakePoolProgram)).toBe(false)
+
+    const fbA = leverA.v20FallbackInstructions![0]!.keys
+    expect(fbA.length).toBe(BASE_DISC5_KEYS + 2)
+    expect(fbA[BASE_DISC5_KEYS]!.pubkey.equals(a.wpAddr)).toBe(true)
+    expect(fbA[BASE_DISC5_KEYS + 1]!.pubkey.equals(a.lst.managedPairPda)).toBe(true)
+
+    // B. PDA does NOT manage StakePool -> [wp, mp]
+    const b = mkV23LstState({ pdaManager: false, wpLiquidity: 50_000_000n })
+    const leverB = planProfitableCranks(b.state, { keeper, allowWlMaintenanceCranks: true }).find(
+      (x) => x.kind === 'crank_lst_fee_lever',
+    )!
+    const keysB = leverB.instructions[0]!.keys
+    expect(keysB.length).toBe(BASE_DISC5_KEYS + 2)
+    expect(keysB[BASE_DISC5_KEYS]!.pubkey.equals(b.wpAddr)).toBe(true)
+    expect(keysB[BASE_DISC5_KEYS + 1]!.pubkey.equals(b.lst.managedPairPda)).toBe(true)
+
+    // C. Pool below v2.3 MIN_ORACLE_WHIRLPOOL_LIQUIDITY -> omit wp + mp entirely (NAV floor spot, never InsufficientLiquidity)
+    const c = mkV23LstState({ pdaManager: true, wpLiquidity: MIN_ORACLE_WHIRLPOOL_LIQUIDITY - 1n })
+    const leverC = planProfitableCranks(c.state, { keeper, allowWlMaintenanceCranks: true }).find(
+      (x) => x.kind === 'crank_lst_fee_lever',
+    )!
+    const keysC = leverC.instructions[0]!.keys
+    expect(keysC.length).toBe(BASE_DISC5_KEYS + 2)
+    expect(keysC[BASE_DISC5_KEYS]!.pubkey.equals(TOROSOL_STAKE_POOL_PROGRAM)).toBe(true)
+    expect(keysC.some((k) => k.pubkey.equals(c.wpAddr))).toBe(false)
+    expect(keysC.some((k) => k.pubkey.equals(c.lst.managedPairPda))).toBe(false)
+
+    // D. ManagedPair address != LaunchedLst.managedPairPda -> omit wp + mp (v2.3 would fail InvalidPool)
+    const d = mkV23LstState({
+      pdaManager: false,
+      wpLiquidity: 50_000_000n,
+      managedPairAddrOverride: Keypair.generate().publicKey,
+    })
+    const leverD = planProfitableCranks(d.state, { keeper, allowWlMaintenanceCranks: true }).find(
+      (x) => x.kind === 'crank_lst_fee_lever',
+    )!
+    expect(leverD.instructions[0]!.keys.length).toBe(BASE_DISC5_KEYS)
+  })
+
+  test('#1243 / #1245 Width candidates: skip out-of-range positions, sub-1M liquidity, and duplicate (asset, toroSOL) pools', () => {
+    const lstMint = Keypair.generate().publicKey
+    const [pairPda] = deriveManagedPairPda(lstMint)
+    const pair = decodeManagedPair(
+      pairPda,
+      makeManagedPairForLst({
+        assetMint: lstMint,
+        whirlpool: Keypair.generate().publicKey,
+        pairKind: 0,
+        backingAccount: Keypair.generate().publicKey,
+        tickLower: -1024,
+        tickUpper: 1024,
+        pendingAddLiqAsset: 0n,
+        pendingAddLiqTorosol: 0n,
+      }),
+    )
+    const memberQuote = Keypair.generate().publicKey
+    const memberMintMap = new Map([[memberQuote.toBase58(), Keypair.generate().publicKey]])
+    const mkWp = (overrides: Partial<DecodedOrcaWhirlpool>): DecodedOrcaWhirlpool => ({
+      address: Keypair.generate().publicKey,
+      whirlpoolsConfig: EMPIRE_DEFAULT_ORCA_CONFIG,
+      tickSpacing: 8,
+      feeRate: 200,
+      protocolFeeRate: 2500,
+      liquidity: 50_000_000n,
+      sqrtPrice: 1n << 64n,
+      tickCurrentIndex: 0,
+      protocolFeeOwedA: 0n,
+      protocolFeeOwedB: 0n,
+      tokenMintA: TOROSOL_MINT,
+      tokenVaultA: Keypair.generate().publicKey,
+      tokenMintB: memberQuote,
+      tokenVaultB: Keypair.generate().publicKey,
+      ...overrides,
+    })
+    const mkCand = (wp: DecodedOrcaWhirlpool, tickLower: number, tickUpper: number): GraphEdgeCandidate => ({
+      whirlpool: wp,
+      targetPosition: Keypair.generate().publicKey,
+      targetPositionTokenAccount: Keypair.generate().publicKey,
+      pdaAtaA: Keypair.generate().publicKey,
+      pdaAtaB: Keypair.generate().publicKey,
+      tickLower,
+      tickUpper,
+      isNewEdge: false,
+    })
+
+    const inRange = mkCand(mkWp({}), -160, 160)
+    // Live DnNSoB1K -> BDVSAJqj shape: position [16720, 17240] vs spot tick 18696
+    const liveOor = mkCand(mkWp({ tickCurrentIndex: 18_696 }), 16_720, 17_240)
+    const upperEdge = mkCand(mkWp({ tickCurrentIndex: 160 }), -160, 160) // tickCurrent == tickUpper -> OOR
+    const thin = mkCand(mkWp({ liquidity: MIN_GRAPH_WIDTH_LIQUIDITY - 1n }), -160, 160)
+    const dupPair = mkCand(mkWp({ tokenMintA: TOROSOL_MINT, tokenMintB: lstMint }), -160, 160)
+    const inverted = mkCand(mkWp({}), 160, -160)
+
+    const ranked = rankGraphExpansionCandidates({
+      pair,
+      candidates: [liveOor, upperEdge, thin, dupPair, inverted, inRange],
+      memberMintMap,
+      nowUnixSecs: NOW_TS,
+    })
+    expect(ranked.length).toBe(1)
+    expect(ranked[0]!.candidate.targetPosition.equals(inRange.targetPosition)).toBe(true)
+  })
+
+  test('#1243 disc 29 rebalance_inventory waits out the shared v2.3 slot + timestamp cooldown', () => {
+    const keeper = Keypair.generate().publicKey
+    const lstMint = Keypair.generate().publicKey
+    const [lstPda] = deriveLaunchedLstPda(lstMint)
+    const spAddr = Keypair.generate().publicKey
+    const lst = decodeLaunchedLst(
+      lstPda,
+      makeLaunchedLstV22Buffer({ mint: lstMint, stakePool: spAddr, managerFeeAccount: Keypair.generate().publicKey }),
+    )
+    const [pairPda] = deriveManagedPairPda(lstMint)
+    const wpAddr = Keypair.generate().publicKey
+    const pair = decodeManagedPair(
+      pairPda,
+      makeManagedPairForLst({
+        assetMint: lstMint,
+        whirlpool: wpAddr,
+        pairKind: 0,
+        backingAccount: spAddr,
+        tickLower: -1024,
+        tickUpper: 1024,
+        pendingAddLiqAsset: 500_000n,
+        pendingAddLiqTorosol: 0n,
+      }),
+    )
+    const wp: DecodedOrcaWhirlpool = {
+      address: wpAddr,
+      whirlpoolsConfig: EMPIRE_DEFAULT_ORCA_CONFIG,
+      tickSpacing: 8,
+      feeRate: 200,
+      protocolFeeRate: 2500,
+      liquidity: 50_000_000n,
+      sqrtPrice: 1n << 64n,
+      tickCurrentIndex: 0,
+      protocolFeeOwedA: 0n,
+      protocolFeeOwedB: 0n,
+      tokenMintA: TOROSOL_MINT,
+      tokenVaultA: Keypair.generate().publicKey,
+      tokenMintB: lstMint,
+      tokenVaultB: Keypair.generate().publicKey,
+    }
+    const mkState = (): DiscoveredProtocolState => ({
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_500_000,
+      epoch: 1102,
+      unixTimestamp: NOW_TS,
+      protocolConfig: null,
+      launchedLsts: [lst],
+      wrapVaults: [],
+      managedPairs: [pair],
+      whirlpools: new Map([[wpAddr.toBase58(), wp]]),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map(),
+      stakePoolOwners: new Map([[spAddr.toBase58(), TOROSOL_STAKE_POOL_PROGRAM]]),
+    })
+
+    // Fresh recenter 5s ago with 30s cooldown -> skip (v2.3 would revert CooldownActive)
+    pair.lastRebalanceTs = NOW_TS - 5n
+    expect(pair.minCrankCooldownSecs).toBe(30n)
+    const cooling = planProfitableCranks(mkState(), { keeper, allowWlMaintenanceCranks: true })
+    expect(cooling.some((x) => x.kind === 'rebalance_inventory')).toBe(false)
+
+    // Cooldown elapsed -> rebalance_inventory planned again
+    pair.lastRebalanceTs = NOW_TS - 31n
+    const ready = planProfitableCranks(mkState(), { keeper, allowWlMaintenanceCranks: true })
+    expect(ready.some((x) => x.kind === 'rebalance_inventory')).toBe(true)
+
+    // Slot cooldown also enforced
+    pair.minRebalanceSlots = 100n
+    pair.lastRebalanceSlot = 476_499_950n
+    const slotCooling = planProfitableCranks(mkState(), { keeper, allowWlMaintenanceCranks: true })
+    expect(slotCooling.some((x) => x.kind === 'rebalance_inventory')).toBe(false)
+  })
+
+  test('#1241 opt-in Helius rebate-address: only on *.helius-rpc.com, default off, CLI/env parsing fail-closed', async () => {
+    const rebate = Keypair.generate().publicKey
+    const heliusUrl = 'https://mainnet.helius-rpc.com/?api-key=test-key-123'
+
+    // Default off: no address -> URL unchanged
+    expect(applyHeliusRebateAddress(heliusUrl, undefined)).toBe(heliusUrl)
+    expect(applyHeliusRebateAddress(heliusUrl, PublicKey.default)).toBe(heliusUrl)
+
+    // Helius host -> appended, api-key preserved
+    const withRebate = new URL(applyHeliusRebateAddress(heliusUrl, rebate))
+    expect(withRebate.searchParams.get('rebate-address')).toBe(rebate.toBase58())
+    expect(withRebate.searchParams.get('api-key')).toBe('test-key-123')
+    expect(new URL(applyHeliusRebateAddress('https://foo-bar-fast-mainnet.helius-rpc.com', rebate)).searchParams.get('rebate-address')).toBe(
+      rebate.toBase58(),
+    )
+
+    // Non-Helius / lookalike / malformed hosts -> unchanged
+    expect(applyHeliusRebateAddress('https://api.mainnet-beta.solana.com', rebate)).toBe('https://api.mainnet-beta.solana.com')
+    expect(applyHeliusRebateAddress('https://helius-rpc.com.evil.io/?api-key=x', rebate)).toBe(
+      'https://helius-rpc.com.evil.io/?api-key=x',
+    )
+    expect(applyHeliusRebateAddress('https://evilhelius-rpc.com/', rebate)).toBe('https://evilhelius-rpc.com/')
+    expect(applyHeliusRebateAddress('not a url', rebate)).toBe('not a url')
+
+    // CLI: default undefined; flag and env opt-in; invalid / zero fail closed
+    expect(parseCliArgs([], {}).heliusRebateAddress).toBeUndefined()
+    expect(parseCliArgs(['--helius-rebate-address', rebate.toBase58()], {}).heliusRebateAddress?.equals(rebate)).toBe(true)
+    expect(parseCliArgs([], { TORO_HELIUS_REBATE_ADDRESS: rebate.toBase58() }).heliusRebateAddress?.equals(rebate)).toBe(true)
+    expect(() => parseCliArgs(['--helius-rebate-address', 'not-a-pubkey'], {})).toThrow()
+    expect(() => parseCliArgs(['--helius-rebate-address', PublicKey.default.toBase58()], {})).toThrow()
+
+    // sendTransactionV1 routes ONLY sendTransaction through the rebate URL
+    const seenUrls: string[] = []
+    const origFetch = globalThis.fetch
+    try {
+      globalThis.fetch = (async (url: unknown) => {
+        seenUrls.push(String(url))
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5RebateSig' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }) as unknown as typeof fetch
+      await sendTransactionV1(heliusUrl, new Uint8Array([0x81, 1]), { heliusRebateAddress: rebate })
+      await sendTransactionV1(heliusUrl, new Uint8Array([0x81, 2]))
+    } finally {
+      globalThis.fetch = origFetch
+    }
+    expect(new URL(seenUrls[0]!).searchParams.get('rebate-address')).toBe(rebate.toBase58())
+    expect(seenUrls[1]).toBe(heliusUrl)
   })
 })

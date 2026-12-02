@@ -34,6 +34,7 @@ pub const T22_SET_FEE_DEADBAND_BPS: u16 = 10;
 /// on both host (`aarch64`/`x86_64`) and Solana SBF (`sbpf`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct PodU128 {
     pub lo: u64,
     pub hi: u64,
@@ -204,6 +205,7 @@ impl AggroPreset {
 /// Fixed-size 64-byte zero-copy observation slot in the 16-slot TWAP ring buffer.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct TwapObservation {
     pub timestamp: i64,
     pub slot: u64,
@@ -232,6 +234,7 @@ pub struct TwapSnapshot {
 /// One ring buffer can feed MULTIPLE lightweight `FeeLever`s inside the same PDA account!
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct TwapRingBuffer {
     pub last_price_x64: PodU128,
     pub last_crank_ts: i64,
@@ -574,6 +577,7 @@ pub struct FeeCrankOutcome {
 /// Pairs with a shared `TwapRingBuffer` so one account can govern multiple fee levers cheaply!
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+#[cfg_attr(feature = "idl-build", derive(anchor_lang::IdlType))]
 pub struct FeeLever {
     /// Creator authority (`[0u8; 32]` = permanently renounced!).
     pub creator: [u8; 32],

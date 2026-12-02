@@ -5,7 +5,7 @@
 //! Owned by `@launchpad-dev`; coordinated with `@wrap-dev`, `@liq-manager-dev`,
 //! and `@router-dev`.
 
-#![no_std]
+#![cfg_attr(not(feature = "idl-build"), no_std)]
 
 use anchor_lang::prelude::Address;
 
