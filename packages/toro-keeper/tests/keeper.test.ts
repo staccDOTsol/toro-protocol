@@ -670,7 +670,7 @@ describe('0x81 TransactionV1 compilation across all keeper instructions', () => 
         feePayer: keeper,
         recentBlockhash: FAKE_BLOCKHASH,
         instructions: [ix],
-        config: { computeUnitLimit: 400_000 },
+        config: { computeUnitLimit: 800_000 },
       })
       const wire = inspectTransactionV1Wire(compiled.signedTxBytes)
       expect(wire.ok).toBe(true)

@@ -51,7 +51,7 @@ export function formatCliHelp(): string {
     '  --interval-ms <ms>               Loop interval in milliseconds (default 15000, min 2000)',
     '  --min-profit-lamports <n>        Minimum net profit above tx fee (default 10000)',
     `  --floor-sol <sol>                Wallet SOL floor guard (default ${DEFAULT_SOL_DEPLOY_FLOOR_SOL})`,
-    '  --compute-units <n>              Compute unit limit per tx (default 400000)',
+    '  --compute-units <n>              Compute unit limit per tx (default 800000)',
     '  --priority-microlamports <n>     Optional compute unit price in microLamports (default 0)',
     '  --operator-maintenance           Enable zero-bounty operator maintenance cranks (default false: +EV bounties only)',
     '  --no-wl-maintenance              Explicitly disable maintenance cranks (default; kept for compatibility)',
@@ -82,7 +82,7 @@ export function parseCliArgs(
   let intervalMs = 15_000
   let minProfitLamports = 10_000n
   let floorSol = DEFAULT_SOL_DEPLOY_FLOOR_SOL
-  let computeUnitLimit = 400_000
+  let computeUnitLimit = 800_000
   let priorityMicroLamports = 0
   // Safe external default: pure +EV bounties only unless --operator-maintenance or TORO_OPERATOR_MAINTENANCE=1
   let allowWlMaintenanceCranks =
