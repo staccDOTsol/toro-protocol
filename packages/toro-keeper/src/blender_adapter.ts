@@ -10,10 +10,23 @@ import { TOKEN_2022_PROGRAM_ID } from './constants.js'
  * - Strict slot window for blender_binary oracle settlement: mintEndSlot < slot <= decideEndSlot (Lean T21)
  */
 
-export const BLENDER_VAULTS_PROGRAM_ID = new PublicKey('AQeDeGx8Q6q8UBNXT5KjN88DTxHUb3Ema7UxMD4KDw86')
-export const BLENDER_BINARY_PROGRAM_ID = new PublicKey('B4st1ZkyyT3M8Zzrk3txBuVUgbxR8qn7Gx6oQgFHDMWK')
-export const BLENDER_VENUE_PROGRAM_ID = new PublicKey('B4XVbbeyZD1x6WS7ZBLH68uFySYDsa94TRtJFr3UnDQw')
+export const BLENDER_VAULTS_PROGRAM_ID = new PublicKey('8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ')
+export const BLENDER_BINARY_PROGRAM_ID = new PublicKey('55U6wiXKCSjh8YzN1hmcaag2cEmRKW7NXGVpC15dKwen')
+export const BLENDER_VENUE_PROGRAM_ID = new PublicKey('9ENg28pf5XrzQb9syLZyb9VWmUT4widnNyR3aaCN43k7')
 export const PREDICT_PM_AMM_PROGRAM_ID = new PublicKey('EvWE8LGzzyZRDASKLnLBy9qZRuL8iaJYiPf2mRZh75yV')
+
+/** Live initialized Solana Mainnet BlenderVaults x toroSOL/USDC accounts (vaultId=1, shortPoolId=1). */
+export const BLENDER_MAINNET_ACCOUNTS = {
+  vault: new PublicKey('DjZvjPiaZKgmfmgZoypAME6xJKPware2RTb1d62bxFon'),
+  vaultShareMint: new PublicKey('6gVze9WAr9e5qY8NQ2eZdw2BiGvLN7h3dFgJR7ZezkL6'),
+  shortPool: new PublicKey('GnsbrqxuWD2bgAow7DYxJAdnbEBFANmt2jjKBK7zWDJP'),
+  shortShareMint: new PublicKey('85uVh4QS9aC3vwhbTaXE8K36QKaV64CRQctzkarysRTe'),
+  venueMarket: new PublicKey('FwX2X3iFyk41A6PwQAYnBfMCf313j4YbptgWWUbiyERi'),
+  venueBank: new PublicKey('DeNZ5P3ohEDJ4YjRKEMfTPYtDLVVF2BSyLrAYGQu3xuh'),
+  binaryMarket: new PublicKey('HnmDxSe9Bmn1cw6LkEhPa46w3avycMMVxjRVjLqCsdDJ'),
+  perpPosition: new PublicKey('5FwcY6KVbQBKw3Sxe5fvvsv1uZkuZSU9VSfHRXgUW8hd'),
+  lpPosition: new PublicKey('Gy6fq3NZErM1vVxwwwW6ZXzFpAyXgiXTk8aN9KtcgNS1'),
+} as const
 
 export const BLENDER_VAULTS_IX_DISCRIM = {
   initShortPool: 0,

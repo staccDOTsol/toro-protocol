@@ -34,6 +34,9 @@ Anyone can run `toro-keeper` with their own Solana wallet to discover live `toro
 | LiqManager | `flush_protocol_sink` | `28` | Swap `pending_protocol_sink_asset` into `burnt-toroSOL` |
 | LiqManager | `rebalance_inventory` | `29` | 0-custody PDA StakePool inventory balance |
 | LiqManager | `handle_graph` | `30` | Conditional 50/50 Width-vs-Depth Tier 0/1/2 graph expansion |
+| BlenderVaults | `crank_rebalance` | `7` | Permissionless delta-neutral rebalance (`8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ`, mainnet vault `DjZvjPiaZKgmfmgZoypAME6xJKPware2RTb1d62bxFon`) |
+| BlenderVaults | `harvest_fees` | `12` | Permissionless vault fee harvest (`8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ`) |
+| BlenderBinary | `settle_oracle` | `2` | Permissionless strict-slot oracle settlement (`55U6wiXKCSjh8YzN1hmcaag2cEmRKW7NXGVpC15dKwen`, mainnet market `HnmDxSe9Bmn1cw6LkEhPa46w3avycMMVxjRVjLqCsdDJ`) |
 
 ## Quickstart
 

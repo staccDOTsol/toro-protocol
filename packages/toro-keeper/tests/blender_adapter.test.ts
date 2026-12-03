@@ -2,8 +2,10 @@ import { describe, expect, it } from 'bun:test'
 import { PublicKey } from '@solana/web3.js'
 import {
   BLENDER_BINARY_PROGRAM_ID,
+  BLENDER_MAINNET_ACCOUNTS,
   BLENDER_VAULTS_IX_DISCRIM,
   BLENDER_VAULTS_PROGRAM_ID,
+  BLENDER_VENUE_PROGRAM_ID,
   buildBlenderCrankRebalanceIx,
   buildBlenderHarvestFeesIx,
   clmmBaseWeightBps,
@@ -85,10 +87,19 @@ describe('toro-keeper BlenderVaults & BlenderBinary permissionless crank adapter
   })
 
   it('derives deterministic BlenderVaults x toroSOL PDAs and builds exact 1-byte Anchor v2 crank instructions', () => {
-    const pdasA = deriveBlenderTorosolVaultPdas({ quoteMint: USDC_MINT, baseMint: TOROSOL_MINT, vaultId: 0n })
-    const pdasB = deriveBlenderTorosolVaultPdas({ quoteMint: USDC_MINT, baseMint: TOROSOL_MINT, vaultId: 0n })
+    expect(BLENDER_VAULTS_PROGRAM_ID.toBase58()).toBe('8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ')
+    expect(BLENDER_BINARY_PROGRAM_ID.toBase58()).toBe('55U6wiXKCSjh8YzN1hmcaag2cEmRKW7NXGVpC15dKwen')
+    expect(BLENDER_VENUE_PROGRAM_ID.toBase58()).toBe('9ENg28pf5XrzQb9syLZyb9VWmUT4widnNyR3aaCN43k7')
+    const pdasA = deriveBlenderTorosolVaultPdas({ quoteMint: USDC_MINT, baseMint: TOROSOL_MINT, vaultId: 1n, shortPoolId: 1n })
+    const pdasB = deriveBlenderTorosolVaultPdas({ quoteMint: USDC_MINT, baseMint: TOROSOL_MINT, vaultId: 1n, shortPoolId: 1n })
     expect(pdasA.vault.equals(pdasB.vault)).toBe(true)
-    expect(pdasA.venueMarket.equals(pdasB.venueMarket)).toBe(true)
+    expect(pdasA.vault.equals(BLENDER_MAINNET_ACCOUNTS.vault)).toBe(true)
+    expect(pdasA.vaultShareMint.equals(BLENDER_MAINNET_ACCOUNTS.vaultShareMint)).toBe(true)
+    expect(pdasA.shortPool.equals(BLENDER_MAINNET_ACCOUNTS.shortPool)).toBe(true)
+    expect(pdasA.shortShareMint.equals(BLENDER_MAINNET_ACCOUNTS.shortShareMint)).toBe(true)
+    expect(pdasA.venueMarket.equals(BLENDER_MAINNET_ACCOUNTS.venueMarket)).toBe(true)
+    expect(pdasA.perpPosition.equals(BLENDER_MAINNET_ACCOUNTS.perpPosition)).toBe(true)
+    expect(pdasA.lpPosition.equals(BLENDER_MAINNET_ACCOUNTS.lpPosition)).toBe(true)
     expect(pdasA.perpPosition.equals(pdasA.shortPerpPosition)).toBe(false)
 
     const keeper = PublicKey.unique()
