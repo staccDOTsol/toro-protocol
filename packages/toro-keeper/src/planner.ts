@@ -2357,6 +2357,8 @@ export function planProfitableCranks(
 
     // C3. disc 22 rebalance_range & P1-4 disc 23 recenter_to_floor (pays 0 caller bounty on-chain -> operator maintenance!)
     // Skip cleanly while spot diverges > maxSpotTwapDevBps so C2 crank_adaptive_fee warms TWAP first (0 Custom:6032 quarantine!)
+    let effectiveTickLower = pair.tickLower
+    let effectiveTickUpper = pair.tickUpper
     const rebalanceSlotReady = BigInt(state.slot) >= pair.lastRebalanceSlot + pair.minRebalanceSlots
     const rebalanceTsReady = state.unixTimestamp >= pair.lastRebalanceTs + pair.minCrankCooldownSecs
     if (wp && isOor && rebalanceSlotReady && rebalanceTsReady && !twapGuardBlocked) {
@@ -2388,6 +2390,8 @@ export function planProfitableCranks(
         const recenterDepositFeasible = !missingSideBBlocked && !missingSideABlocked
 
         if ((newTickLower !== pair.tickLower || newTickUpper !== pair.tickUpper) && recenterDepositFeasible) {
+          effectiveTickLower = newTickLower
+          effectiveTickUpper = newTickUpper
           const oldMid = Math.floor((pair.tickLower + pair.tickUpper) / 2)
           const bandWidth = Math.max(pair.tickSpacing, pair.tickUpper - pair.tickLower)
           const isDeepDrift = Math.abs(wp.tickCurrentIndex - oldMid) > Math.max(bandWidth * 2, pair.hysteresisTicks * 4)
@@ -2497,8 +2501,8 @@ export function planProfitableCranks(
     // returns convert_asset = 0 (Custom: 6003 ZeroOutput). WrappedAsset also requires active wp.liquidity > 0.
     const posNeedsZeroTorosol = Boolean(
       wp &&
-        ((wp.tickCurrentIndex < pair.tickLower && !pair.torosolIsA) ||
-          (wp.tickCurrentIndex >= pair.tickUpper && pair.torosolIsA)),
+        ((wp.tickCurrentIndex < effectiveTickLower && !pair.torosolIsA) ||
+          (wp.tickCurrentIndex >= effectiveTickUpper && pair.torosolIsA)),
     )
     const wrappedPoolEmpty = pair.pairKind === 1 && wp !== undefined && wp.liquidity === 0n
     if (

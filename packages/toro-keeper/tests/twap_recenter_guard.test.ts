@@ -86,6 +86,7 @@ function makeDnNSoB1KPairBuffer(params: {
   maxSpotTwapDevBps?: number
   pendingSinkAsset?: bigint
   pendingAddLiqAsset?: bigint
+  torosolIsA?: boolean
 }): Buffer {
   const buf = Buffer.alloc(MANAGED_PAIR_SIZE)
   Buffer.from(ACCOUNT_DISCRIM.ManagedPair).copy(buf, 0)
@@ -158,7 +159,7 @@ function makeDnNSoB1KPairBuffer(params: {
   Keypair.generate().publicKey.toBuffer().copy(buf, 1944) // creator_fee_torosol_ata
 
   buf.writeUInt8(1, 1976) // PairKind::WrappedAsset
-  buf.writeUInt8(1, 1977) // torosol_is_a = true
+  buf.writeUInt8(params.torosolIsA === false ? 0 : 1, 1977) // torosol_is_a
   buf.writeUInt8(6, 1978) // asset_decimals = 6 (toroUSDC)
   buf.writeUInt8(254, 1979)
   buf.writeUInt8(253, 1980)
@@ -300,9 +301,9 @@ describe('TWAP Recenter Guard & Non-Fee-Auth Warmup (#1057/#1061 Bug #1)', () =>
       tickCurrentIndex: 18738, // OOR vs [16728, 17248]
       protocolFeeOwedA: 0n,
       protocolFeeOwedB: 0n,
-      tokenMintA: TOROSOL_MINT,
+      tokenMintA: toroUsdcMint,
       tokenVaultA: Keypair.generate().publicKey,
-      tokenMintB: toroUsdcMint,
+      tokenMintB: TOROSOL_MINT,
       tokenVaultB: Keypair.generate().publicKey,
     }
 
@@ -345,6 +346,7 @@ describe('TWAP Recenter Guard & Non-Fee-Auth Warmup (#1057/#1061 Bug #1)', () =>
       twapCount: 3,
       twapWindowSecs: 120n,
       flags: 0, // NO PAIR_FLAG_HAS_FEE_AUTHORITY
+      torosolIsA: false, // matches live mainnet DnNSoB1K (mintA=asset, mintB=toroSOL -> OOR above needs toroSOL)
       pendingSinkAsset: 5_000_000n, // $5 pending sink (also TWAP-guarded!)
       pendingAddLiqAsset: 5_000_000n, // $5 pending add-liq (also TWAP-guarded!)
     })
@@ -394,6 +396,7 @@ describe('TWAP Recenter Guard & Non-Fee-Auth Warmup (#1057/#1061 Bug #1)', () =>
       twapCount: ringAfter1.count,
       twapWindowSecs: 120n,
       flags: 0,
+      torosolIsA: false,
       pendingSinkAsset: 5_000_000n,
       pendingAddLiqAsset: 5_000_000n,
     })
@@ -434,6 +437,7 @@ describe('TWAP Recenter Guard & Non-Fee-Auth Warmup (#1057/#1061 Bug #1)', () =>
       twapCount: ringAfter2.count,
       twapWindowSecs: 120n,
       flags: 0,
+      torosolIsA: false,
       pendingSinkAsset: 5_000_000n,
       pendingAddLiqAsset: 5_000_000n,
     })
@@ -473,9 +477,9 @@ describe('TWAP Recenter Guard & Non-Fee-Auth Warmup (#1057/#1061 Bug #1)', () =>
       tickCurrentIndex: 17000, // in-range inside [16728, 17248]
       protocolFeeOwedA: 0n,
       protocolFeeOwedB: 0n,
-      tokenMintA: TOROSOL_MINT,
+      tokenMintA: toroUsdcMint,
       tokenVaultA: Keypair.generate().publicKey,
-      tokenMintB: toroUsdcMint,
+      tokenMintB: TOROSOL_MINT,
       tokenVaultB: Keypair.generate().publicKey,
     }
 
@@ -606,9 +610,9 @@ describe('TWAP Recenter Guard & Non-Fee-Auth Warmup (#1057/#1061 Bug #1)', () =>
       tickCurrentIndex: 18738, // OOR vs [17696, 17960]
       protocolFeeOwedA: 0n,
       protocolFeeOwedB: 0n,
-      tokenMintA: TOROSOL_MINT,
+      tokenMintA: toroUsdcMint,
       tokenVaultA: Keypair.generate().publicKey,
-      tokenMintB: toroUsdcMint,
+      tokenMintB: TOROSOL_MINT,
       tokenVaultB: Keypair.generate().publicKey,
     }
 

@@ -1545,7 +1545,7 @@ describe('Wave B: P1-1..P1-4, P1-7, P3-4, v2.1 disc 31 & trailing ManagedPairs',
       protocolFeeRate: 2500,
       liquidity: 1_000_000_000n,
       sqrtPrice: 1n << 64n,
-      tickCurrentIndex: 6_000, // deeply outside [-1280, +1280] (> 2x bandWidth -> recenter_to_floor!)
+      tickCurrentIndex: -6_000, // deeply outside [-1280, +1280] on toroSOL-only side (recenter_to_floor + valid rebalance_inventory!)
       protocolFeeOwedA: 0n,
       protocolFeeOwedB: 0n,
       tokenMintA: TOROSOL_MINT,
