@@ -40,6 +40,7 @@ export const ORCA_MAINNET_WHIRLPOOLS_CONFIG = new PublicKey('2LecshUwdy9xi7meFgH
 export const PYTH_RECEIVER_PROGRAM_ID = new PublicKey('rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ')
 export const PYTH_PRICE_UPDATE_V2_DISC = Uint8Array.from([34, 241, 35, 99, 157, 126, 244, 205])
 export const ORCA_WHIRLPOOLS_CONFIG_DISC = Uint8Array.from([157, 20, 49, 224, 217, 87, 193, 254])
+export const ORCA_DYNAMIC_TICK_ARRAY_DISC = Uint8Array.from([17, 216, 246, 142, 225, 199, 218, 56])
 export const MAX_PYTH_FUTURE_SKEW_SECS = 15
 
 export const EDGE_TIER_MEMBER = 0 as const

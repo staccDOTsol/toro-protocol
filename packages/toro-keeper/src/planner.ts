@@ -1335,20 +1335,55 @@ export function discoveredGraphEdgesToCandidates(
 }
 
 /**
+ * Resolves the live on-chain backing floor tick for a ManagedPair, mirroring
+ * `liq_manager::resolve_live_floor_tick` for StakePoolLst pairs when both the asset
+ * StakePool and canonical `TOROSOL_STAKE_POOL` are present in `state.stakePoolStates`.
+ * Falls back cleanly to `pair.lastFloorTick` when StakePool states are unavailable.
+ */
+export function resolveLiveFloorTick(
+  pair: DecodedManagedPair,
+  state: Pick<DiscoveredProtocolState, 'stakePoolStates'>,
+): number {
+  if (pair.pairKind === 0 && state.stakePoolStates) {
+    const assetSp = state.stakePoolStates.get(pair.backingAccount.toBase58())
+    const toroSp = state.stakePoolStates.get(TOROSOL_STAKE_POOL.toBase58())
+    if (
+      assetSp &&
+      toroSp &&
+      assetSp.totalLamports > 0n &&
+      assetSp.poolTokenSupply > 0n &&
+      toroSp.totalLamports > 0n &&
+      toroSp.poolTokenSupply > 0n
+    ) {
+      const assetNav = Number(assetSp.totalLamports) / Number(assetSp.poolTokenSupply)
+      const toroNav = Number(toroSp.totalLamports) / Number(toroSp.poolTokenSupply)
+      const ratio = pair.torosolIsA ? toroNav / assetNav : assetNav / toroNav
+      if (Number.isFinite(ratio) && ratio > 0) {
+        const liveTick = Math.floor(Math.log(ratio) / Math.log(1.0001))
+        if (Number.isFinite(liveTick)) return liveTick
+      }
+    }
+  }
+  return pair.lastFloorTick
+}
+
+/**
  * Mirrors `liq_manager::compute_floor_anchored_range` to derive accurate new tick-array PDAs
  * for `rebalance_range` (disc 22) and `recenter_to_floor` (disc 23).
  */
 export function computeFloorAnchoredRangeTicks(
   pair: DecodedManagedPair,
   spotTick: number,
+  liveFloorTick?: number,
 ): { newTickLower: number; newTickUpper: number } {
   const ts = Math.max(1, pair.tickSpacing)
+  const floorTick = liveFloorTick ?? pair.lastFloorTick
   const floorHardBound = (pair.flags & PAIR_FLAG_FLOOR_HARD_BOUND) !== 0
   const center = floorHardBound
     ? pair.torosolIsA
-      ? Math.min(spotTick, pair.lastFloorTick)
-      : Math.max(spotTick, pair.lastFloorTick)
-    : pair.lastFloorTick
+      ? Math.min(spotTick, floorTick)
+      : Math.max(spotTick, floorTick)
+    : floorTick
   const lowerWidth = Math.max(ts, pair.lowerWidthTicks)
   const upperWidth = Math.max(ts, pair.upperWidthTicks)
   const alignFloor = (t: number) => Math.floor(t / ts) * ts
@@ -2301,6 +2336,25 @@ export function planProfitableCranks(
       }
     }
 
+    // Shared reference price & active T22 fees for exact slippage quoting, recenter feasibility & dust checks
+    const pairRefSp =
+      twapRefPriceX64 !== null && twapRefPriceX64 > 0n
+        ? twapRefPriceX64
+        : wp && wp.sqrtPrice > 0n
+          ? wp.sqrtPrice
+          : 1n << 64n
+    const assetKey = pair.assetMint.toBase58()
+    const toroKey = TOROSOL_MINT.toBase58()
+    const assetWh = state.withheldByMint?.get(assetKey)
+    const assetMs = state.mintSafety?.get(assetKey)
+    const assetFeeBps =
+      assetWh?.activeFeeBps ?? assetMs?.activeFeeBps ?? assetWh?.transferFeeBps ?? backingLst?.transferFeeBps ?? 0
+    const assetMaxFee = assetWh?.activeMaxFee ?? assetMs?.activeMaxFee ?? U64_MAX
+    const toroWh = state.withheldByMint?.get(toroKey)
+    const toroMs = state.mintSafety?.get(toroKey)
+    const toroFeeBps = toroWh?.activeFeeBps ?? toroMs?.activeFeeBps ?? toroWh?.transferFeeBps ?? 200
+    const toroMaxFee = toroWh?.activeMaxFee ?? toroMs?.activeMaxFee ?? U64_MAX
+
     // C3. disc 22 rebalance_range & P1-4 disc 23 recenter_to_floor (pays 0 caller bounty on-chain -> operator maintenance!)
     // Skip cleanly while spot diverges > maxSpotTwapDevBps so C2 crank_adaptive_fee warms TWAP first (0 Custom:6032 quarantine!)
     const rebalanceSlotReady = BigInt(state.slot) >= pair.lastRebalanceSlot + pair.minRebalanceSlots
@@ -2308,10 +2362,32 @@ export function planProfitableCranks(
     if (wp && isOor && rebalanceSlotReady && rebalanceTsReady && !twapGuardBlocked) {
       if (allowWlMaintenance && safety.whitelisted) {
         const prof = evaluateProfitability(0n, txFee, minProfit)
-        const { newTickLower, newTickUpper } = computeFloorAnchoredRangeTicks(pair, wp.tickCurrentIndex)
+        const liveFloorTick = resolveLiveFloorTick(pair, state)
+        const { newTickLower, newTickUpper } = computeFloorAnchoredRangeTicks(pair, wp.tickCurrentIndex, liveFloorTick)
         // Skip pure no-op recenter/rebalance when the computed floor-anchored target range is
         // identical to the current on-chain position range (e.g. OOR spot above hard-bound floor).
-        if (newTickLower !== pair.tickLower || newTickUpper !== pair.tickUpper) {
+        // Also pre-check single-sided OOR -> straddling redeposit feasibility (liq_manager.rs:5021-5030):
+        // when the old position holds 0 of one side and the new target range strictly requires that side,
+        // non-reserved PDA balance after T22 fee must be > 0 or on-chain returns Custom:6003 (ZeroOutput).
+        const hasAssetBal = state.tokenBalances.has(pair.pairAssetAta.toBase58())
+        const hasToroBal = state.tokenBalances.has(pair.pairTorosolAta.toBase58())
+        const unreservedAsset = pairAssetBal > reservedAsset ? pairAssetBal - reservedAsset : 0n
+        const unreservedToro = pairToroBal > reservedToro ? pairToroBal - reservedToro : 0n
+        const netSideA = pair.torosolIsA
+          ? netDepositCapAfterT22Fee(unreservedToro, toroFeeBps, toroMaxFee)
+          : netDepositCapAfterT22Fee(unreservedAsset, assetFeeBps, assetMaxFee)
+        const netSideB = pair.torosolIsA
+          ? netDepositCapAfterT22Fee(unreservedAsset, assetFeeBps, assetMaxFee)
+          : netDepositCapAfterT22Fee(unreservedToro, toroFeeBps, toroMaxFee)
+        const hasSideABal = pair.torosolIsA ? hasToroBal : hasAssetBal
+        const hasSideBBal = pair.torosolIsA ? hasAssetBal : hasToroBal
+        const missingSideBBlocked =
+          wp.tickCurrentIndex < pair.tickLower && wp.tickCurrentIndex > newTickLower && hasSideBBal && netSideB === 0n
+        const missingSideABlocked =
+          wp.tickCurrentIndex >= pair.tickUpper && wp.tickCurrentIndex < newTickUpper && hasSideABal && netSideA === 0n
+        const recenterDepositFeasible = !missingSideBBlocked && !missingSideABlocked
+
+        if ((newTickLower !== pair.tickLower || newTickUpper !== pair.tickUpper) && recenterDepositFeasible) {
           const oldMid = Math.floor((pair.tickLower + pair.tickUpper) / 2)
           const bandWidth = Math.max(pair.tickSpacing, pair.tickUpper - pair.tickLower)
           const isDeepDrift = Math.abs(wp.tickCurrentIndex - oldMid) > Math.max(bandWidth * 2, pair.hysteresisTicks * 4)
@@ -2373,25 +2449,6 @@ export function planProfitableCranks(
         }
       }
     }
-
-    // Shared reference price & active T22 fees for exact slippage quoting & dust checks
-    const pairRefSp =
-      twapRefPriceX64 !== null && twapRefPriceX64 > 0n
-        ? twapRefPriceX64
-        : wp && wp.sqrtPrice > 0n
-          ? wp.sqrtPrice
-          : 1n << 64n
-    const assetKey = pair.assetMint.toBase58()
-    const toroKey = TOROSOL_MINT.toBase58()
-    const assetWh = state.withheldByMint?.get(assetKey)
-    const assetMs = state.mintSafety?.get(assetKey)
-    const assetFeeBps =
-      assetWh?.activeFeeBps ?? assetMs?.activeFeeBps ?? assetWh?.transferFeeBps ?? backingLst?.transferFeeBps ?? 0
-    const assetMaxFee = assetWh?.activeMaxFee ?? assetMs?.activeMaxFee ?? U64_MAX
-    const toroWh = state.withheldByMint?.get(toroKey)
-    const toroMs = state.mintSafety?.get(toroKey)
-    const toroFeeBps = toroWh?.activeFeeBps ?? toroMs?.activeFeeBps ?? toroWh?.transferFeeBps ?? 200
-    const toroMaxFee = toroWh?.activeMaxFee ?? toroMs?.activeMaxFee ?? U64_MAX
 
     // C4. P1-4 disc 28 flush_protocol_sink (swaps pendingProtocolSinkAsset -> 100% burnt-toroSOL sink)
     if (wp && pair.pendingProtocolSinkAsset > 0n && allowWlMaintenance && safety.whitelisted && !twapGuardBlocked) {

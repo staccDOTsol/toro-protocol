@@ -17,6 +17,7 @@ import {
   DEFAULT_MAX_ORACLE_AGE_SECS,
   MAX_PYTH_CONF_BPS,
   MAX_PYTH_FUTURE_SKEW_SECS,
+  ORCA_DYNAMIC_TICK_ARRAY_DISC,
   ORCA_WHIRLPOOLS_CONFIG_DISC,
   ORCA_WHIRLPOOL_PROGRAM_ID,
   PYTH_PRICE_UPDATE_V2_DISC,
@@ -24,6 +25,7 @@ import {
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
   TOROSOL_MINT,
+  TOROSOL_STAKE_POOL,
   TORO_PROTOCOL_PROGRAM_ID,
   deriveRouterConfigPda,
   deriveRouterFeeVaultPda,
@@ -918,12 +920,45 @@ function subU128Wrap(a: bigint, b: bigint): bigint {
   return (a - b) & U128_MASK
 }
 
-function readTickFeeGrowthOutside(
+export function readTickFeeGrowthOutside(
   tickArrayData: Buffer | undefined,
   tickIndex: number,
   tickSpacing: number,
 ): { a: bigint; b: bigint } | null {
-  if (!tickArrayData || tickArrayData.length < 12 + 88 * 113 || tickSpacing <= 0) return null
+  if (!tickArrayData || tickSpacing <= 0) return null
+
+  // Orca V2 DynamicTickArray: 8B disc + 4B start_tick_index + 32B whirlpool + 16B tick_bitmap (60B header)
+  // followed by 88 variable-length DynamicTick entries (tag 0 = 1B uninitialized, tag 1 = 113B initialized).
+  if (hasDiscriminator(tickArrayData, ORCA_DYNAMIC_TICK_ARRAY_DISC)) {
+    if (tickArrayData.length < 60 + 88) return null
+    const startTickIndex = tickArrayData.readInt32LE(8)
+    const offset = (tickIndex - startTickIndex) / tickSpacing
+    if (!Number.isInteger(offset) || offset < 0 || offset >= 88) return null
+    let pos = 60
+    for (let i = 0; i <= offset; i++) {
+      if (pos >= tickArrayData.length) return null
+      const tag = tickArrayData[pos]
+      if (tag === 0) {
+        if (i === offset) return { a: 0n, b: 0n }
+        pos += 1
+      } else if (tag === 1) {
+        if (pos + 113 > tickArrayData.length) return null
+        if (i === offset) {
+          return {
+            a: readU128LE(tickArrayData, pos + 33),
+            b: readU128LE(tickArrayData, pos + 49),
+          }
+        }
+        pos += 113
+      } else {
+        return null
+      }
+    }
+    return null
+  }
+
+  // Legacy Orca FixedTickArray: 8B disc + 4B start_tick_index + 88 * 113B Tick entries
+  if (tickArrayData.length < 12 + 88 * 113) return null
   const startTickIndex = tickArrayData.readInt32LE(8)
   const offset = (tickIndex - startTickIndex) / tickSpacing
   if (!Number.isInteger(offset) || offset < 0 || offset >= 88) return null
@@ -1474,7 +1509,7 @@ export async function discoverProtocolAccounts(
   const positionKeys: PublicKey[] = []
   const configKeys: PublicKey[] = []
   const tokenKeys: PublicKey[] = []
-  const stakePoolKeys: PublicKey[] = []
+  const stakePoolKeys: PublicKey[] = [TOROSOL_STAKE_POOL]
   // Always inspect canonical TOROSOL_MINT alongside unwrapped mints (0 extra RPC calls, batched)
   // so live Epoch 1104 activeFeeBps + activeMaxFee are available for handle_graph T22 dust checks!
   const unwrappedMintKeys: PublicKey[] = [TOROSOL_MINT]
@@ -1503,6 +1538,9 @@ export async function discoverProtocolAccounts(
     positionKeys.push(pair.position)
     configKeys.push(pair.whirlpoolsConfig)
     tokenKeys.push(pair.pairAssetAta, pair.pairTorosolAta)
+    if (pair.pairKind === 0) {
+      stakePoolKeys.push(pair.backingAccount)
+    }
     if (pair.tickSpacing > 0) {
       tickArrayKeys.push(
         deriveTickArrayPdaLocal(pair.whirlpool, pair.tickLower, pair.tickSpacing),
