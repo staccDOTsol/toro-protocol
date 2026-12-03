@@ -2492,11 +2492,22 @@ export function planProfitableCranks(
     // on the same rebalanceSlotReady && rebalanceTsReady (harmless on v2.2: just waits out a fresh recenter).
     const wrappedTwapCold =
       pair.pairKind === 1 && pair.twapCount !== undefined && pair.twapCount > 0 && pair.twapCount < 3
+    // Mirror liq_manager.rs:2349-2356 (`compute_lst_balancing_convert_amount`) + 6234 (`active_asset_depth / 10`):
+    // when the LP range is OOR on the Asset-only side, target toroSOL share is 0% so converting Asset -> toroSOL
+    // returns convert_asset = 0 (Custom: 6003 ZeroOutput). WrappedAsset also requires active wp.liquidity > 0.
+    const posNeedsZeroTorosol = Boolean(
+      wp &&
+        ((wp.tickCurrentIndex < pair.tickLower && !pair.torosolIsA) ||
+          (wp.tickCurrentIndex >= pair.tickUpper && pair.torosolIsA)),
+    )
+    const wrappedPoolEmpty = pair.pairKind === 1 && wp !== undefined && wp.liquidity === 0n
     if (
       wp &&
       pair.pendingAddLiqAsset > 0n &&
       !twapGuardBlocked &&
       !wrappedTwapCold &&
+      !posNeedsZeroTorosol &&
+      !wrappedPoolEmpty &&
       rebalanceSlotReady &&
       rebalanceTsReady &&
       (pair.pairKind === 0 ? Boolean(backingLst) : enableV21)

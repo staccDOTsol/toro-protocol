@@ -359,4 +359,74 @@ describe('Orca V2 DynamicTickArray parsing & single-sided recenter Custom:6003 g
     expect(recenter).toBeDefined()
     expect(recenter!.description).toContain('[-9008,-8752]')
   })
+
+  test('C5 rebalance_inventory skips Asset-only OOR pairs where compute_lst_balancing_convert_amount === 0 (8uKf8dLQ Custom:6003)', () => {
+    const keeper = Keypair.generate().publicKey
+    const pair = makePairFixture({
+      pairKind: 1,
+      torosolIsA: false,
+      tickLower: 19_256,
+      tickUpper: 19_520,
+      lastFloorTick: 19_386,
+      pendingAddLiqAsset: 1_000_000n,
+      pendingAddLiqTorosol: 0n,
+      inventoryImbalanceBps: 1_000,
+      twapCount: 5,
+    })
+    const oorAssetOnlyWp: DecodedOrcaWhirlpool = {
+      address: pair.whirlpool,
+      whirlpoolsConfig: pair.whirlpoolsConfig,
+      tickSpacing: 8,
+      feeRate: 300,
+      protocolFeeRate: 1300,
+      liquidity: 102_515_193n,
+      sqrtPrice: 44_829_470_191_433_548_900n,
+      tickCurrentIndex: 17_760, // < tickLower=19256 & !torosolIsA -> pure mintA (Asset) needed, 0 toroSOL!
+      tokenMintA: pair.assetMint,
+      tokenVaultA: Keypair.generate().publicKey,
+      tokenMintB: TOROSOL_MINT,
+      tokenVaultB: Keypair.generate().publicKey,
+    }
+    const baseState: DiscoveredProtocolState = {
+      programId: TORO_PROTOCOL_PROGRAM_ID,
+      slot: 476_842_800,
+      epoch: 1103,
+      unixTimestamp: 1_796_272_000n,
+      protocolConfig: null,
+      routerConfig: null,
+      routerFeeVaultLamports: 0n,
+      routerFeeVaultRentExemptLamports: 890_880n,
+      launchedLsts: [],
+      wrapVaults: [],
+      managedPairs: [pair],
+      whirlpools: new Map([[pair.whirlpool.toBase58(), oorAssetOnlyWp]]),
+      whirlpoolsConfigs: new Map(),
+      tokenBalances: new Map(),
+    }
+
+    const blocked = planProfitableCranks(baseState, {
+      keeper,
+      allowWlMaintenanceCranks: true,
+      enableV21Extensions: true,
+      extraWhitelist: new Set([pair.assetMint.toBase58()]),
+      lamportsPerAtomByMint: new Map([[pair.assetMint.toBase58(), 100n]]),
+    })
+    expect(blocked.some((a) => a.kind === 'rebalance_inventory')).toBe(false)
+
+    // In-range (needs both Asset and toroSOL) unlocks rebalance_inventory immediately!
+    const inRangeState: DiscoveredProtocolState = {
+      ...baseState,
+      whirlpools: new Map([
+        [pair.whirlpool.toBase58(), { ...oorAssetOnlyWp, tickCurrentIndex: 19_386 }],
+      ]),
+    }
+    const unlocked = planProfitableCranks(inRangeState, {
+      keeper,
+      allowWlMaintenanceCranks: true,
+      enableV21Extensions: true,
+      extraWhitelist: new Set([pair.assetMint.toBase58()]),
+      lamportsPerAtomByMint: new Map([[pair.assetMint.toBase58(), 100n]]),
+    })
+    expect(unlocked.some((a) => a.kind === 'rebalance_inventory')).toBe(true)
+  })
 })
