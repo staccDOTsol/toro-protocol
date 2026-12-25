@@ -1,5 +1,7 @@
 # toro-protocol Mainnet Gate 3 E2E Receipts
 
+> **A dated test of 1 December 2026, not the state today.** The program address below was closed on 7 December. toroUSDC and toro2USDC, whose vaults answer to it, can no longer be paid out. What runs now: [README](../README.md).
+
 - **Mode**: `MAINNET_LIVE`
 - **Generated**: `2026-12-01T04:17:13.527Z`
 - **Program ID**: `toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG` ([Solscan](https://solscan.io/account/toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG))
