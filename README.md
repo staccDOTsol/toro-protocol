@@ -116,6 +116,8 @@ The earlier address of this program, `toroWtvp…`, was [closed on 7 December 20
 | stacc `8DBGSYB2GZBHcWVnpUdMqyGhMxRbpo7nMFsaUPt7eLFq` | 0.255352848 SOL in its stake pool | 0.225908898 | can be paid out, see above. Its transfer toll is frozen at 5%, and nobody can collect it. The tolls of its pool are frozen too, 2% in and 0.22% out |
 | toroLST-ARpP `ARpP8tFULRYiqoMmdAi4yMycVEuqgBnMkUbj8qBmE1av` | 0.032037798 SOL in its stake pool | 0.028327488 | the pool is alive, the exit was not simulated because no wallet holds any: 96% lie in an Orca pool, the rest in accounts of the closed program. The transfer toll is frozen at 4.25% |
 
+**tUSDC is empty too, for another reason.** The coin `4RnKJDZ3EKsWnFqQ5zVgFeZfuf9WPFLfX8ZG7uRzSkHf` ran on a separate test program, `Fwd8W2RJ3ptGutucK1aTUYfe8iXj37WtjQBzUx7awF9K`, and its vault was drained on 18 December 2026 through a hole in that program. 0.000001 USDC is left in the vault `7j5ujZ5i7daRMz1xzEFEUgEmC4xbm5N8Mese1xbH7Fcy` against a supply of 0.019408 (slot 485,892,347). It is no longer a claim on anything.
+
 A ratio can still be computed for toroUSDC (2.254 USDC on paper). Nobody will pay it. Do not buy toroUSDC or toro2USDC as a dollar coin.
 
 ## Programs and keys
