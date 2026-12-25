@@ -3,10 +3,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
-import { TORO_PROTOCOL_PROGRAM_ID } from '../src/constants.js'
+import { ORCA_WHIRLPOOL_PROGRAM_ID, TORO_PROTOCOL_PROGRAM_ID, USDC_MINT, WSOL_MINT } from '../src/constants.js'
 import { KeeperServer, KeeperSimulation, SCHEDULE, createKeyFile, readRecord, writeRecord } from '../src/server.js'
 import { parseServerArgs } from '../src/server_cli.js'
 import { LIMITS, emptyRecord, noteCrank } from '../src/server_rules.js'
+import { SOL_USDC_POOL } from '../src/worth.js'
 import { FakeChain } from './fake_chain.js'
 import launch from './fixtures/launched_lst.json'
 
@@ -151,6 +152,15 @@ describe('harvests', () => {
     expect(waits(server)).toEqual([{ kind: 'crank_harvest_and_burn', target: '8KEDGp', text: '4 lamports so far' }])
   })
 
+  test('a list from a node that lags behind does not bring it back either', async () => {
+    const { chain, server, rounds, mint, harvests } = launched()
+    chain.holder(mint, 75_635n)
+    chain.freezeLists()
+    await rounds(30)
+    expect(harvests().length).toBe(1)
+    expect(waits(server)[0]!.text).toBe('0 lamports so far')
+  })
+
   test('small amounts are not even simulated; they add up until they are worth ten network fees', async () => {
     const { chain, server, rounds, mint, harvests } = launched()
     const holder = chain.holder(mint, 30_000n)
@@ -291,6 +301,21 @@ describe('nodes', () => {
     await rounds(2)
     expect(chain.poolEpoch).toBe(1125n)
     expect(server.record.errors.some((e) => e.target === 'rpc')).toBe(true)
+  })
+
+  test('the price of SOL comes with every look at the chain, and an old one is not kept', async () => {
+    const { chain, server, rounds } = setup()
+    const pool = Buffer.alloc(653)
+    WSOL_MINT.toBuffer().copy(pool, 101)
+    USDC_MINT.toBuffer().copy(pool, 181)
+    pool.writeBigUInt64LE(1n, 49)
+    pool.writeBigUInt64LE(4_549_677_000_000_000_000n, 65)
+    chain.put(SOL_USDC_POOL, ORCA_WHIRLPOOL_PROGRAM_ID.toBase58(), pool)
+    await rounds(1)
+    expect((server as any).solUsdc).toBe(4_549_677_000_000_000_000n)
+    chain.put(SOL_USDC_POOL, ORCA_WHIRLPOOL_PROGRAM_ID.toBase58(), Buffer.alloc(0))
+    await rounds(1)
+    expect((server as any).solUsdc).toBeNull()
   })
 
   test('not even the first scan has to work', async () => {

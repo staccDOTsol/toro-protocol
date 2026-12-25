@@ -69,6 +69,7 @@ export class FakeChain {
   readonly lines: string[] = []
   private readonly landed = new Map<string, number>()
   private readonly holders = new Set<string>()
+  private oldLists = new Map<string, unknown>()
   private readonly accounts = new Map<string, { owner: string; lamports: number; data: Buffer }>()
 
   constructor(readonly keeper: PublicKey, balance: number) {
@@ -106,6 +107,11 @@ export class FakeChain {
     this.holders.add(address.toBase58())
     this.withhold(address, withheld)
     return address
+  }
+
+  /** From now on lists of holders show the amounts of this moment, as from a node that lags behind. */
+  freezeLists(): void {
+    this.oldLists = new Map([...this.holders].map((h) => [h, this.read(h)]))
   }
 
   /** A transfer to this account pays its toll. */
@@ -180,7 +186,7 @@ export class FakeChain {
           if (mint) {
             return [...this.holders]
               .filter((h) => new PublicKey(this.data(h).subarray(0, 32)).toBase58() === mint)
-              .map((h) => ({ pubkey: h, account: this.read(h) }))
+              .map((h) => ({ pubkey: h, account: this.oldLists.get(h) ?? this.read(h) }))
           }
           const owner = params[1]?.filters?.find((f: any) => f.memcmp?.offset === 32)?.memcmp.bytes
           return this.navCoins
