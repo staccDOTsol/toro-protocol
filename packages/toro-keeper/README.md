@@ -1,109 +1,122 @@
 # @staccdot/toro-keeper
 
-Permissionless, open-source program keeper for **`toro-protocol`** (`toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG`).
+Permissionless upkeep for **toroSOL** and for everything launched on **toro-protocol** (`62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP`).
 
-Anyone can run `toro-keeper` with their own Solana wallet to discover live `toro-protocol` accounts, evaluate profitable permissionless cranks, simulate atomically, and earn capped on-chain fee-surplus bounties (`<= 250 bp`).
+Two keepers in one package:
 
-## Key Guarantees
+| | Command | For whom |
+| --- | --- | --- |
+| **Server keeper** | `toro-keeper serve` | Runs all upkeep that nobody is paid for: epoch updates, fee levers, harvests and burns. Pays the network fees itself and passes the tips on. |
+| **Bounty keeper** | `toro-keeper --execute` | Anyone who wants to earn the tips that the program pays (2.5% at most). Only sends what brings more than it costs. |
 
-- **100% Permissionless & Standalone**: Zero dependency on legacy wallets or private services. Existing infrastructure (such as `331n` legacy keeper loops) stays completely untouched; operators can optionally run `toro-keeper` as an isolated sidecar with a strict `0.25 SOL` balance floor guard.
-- **Bit-Exact Anchor v2 Wire Encoding**: Uses exact single-byte instruction discriminators (`#[discrim = N]`), exact 8-byte Anchor account discriminators (`ProtocolConfig`, `LaunchedLst`, `WrapVault`, `ManagedPair`), and `[__event_authority, program_id]` tails for truncation-proof `emit_cpi!`.
-- **Strict `1x <= 4,096 B` `0x81` `TransactionV1`**: Compiles and signs every crank as a single native Solana `TransactionV1` (SIMD-0385 `0x81` header) with mandatory preflight RPC simulation (`skipPreflight: false`).
-- **Net-Profit Gate & Safe Default**: Defaults to `--dry-run` (discover + plan + simulate only). Never submits unless `--execute` is explicitly passed AND `expectedBountyLamports > estimatedTxFeeLamports + minProfitLamports`.
-- **Conditional `50/50` Width-vs-Depth Graph Engine (`handle_graph`, disc `30`)**:
-  - **Tier 0 (`PreferredMember`, `edgeTier=0`)**: Live `toro-protocol` ecosystem members (`LaunchedLst`, `WrapVault`, `ManagedPair`, `toroSOL`) receive a `+50 bp` keeper priority bonus (capped at `<= 250 bp`).
-  - **Tier 1 (`Empire263kFallback`, `edgeTier=1`)**: `12Nqk2jy` `proto25` Orca Whirlpools configs (`2JFwRaPCGHEaMKBqHWzAx4bZS8ZRQ9GohUzG3fKYB52Z`).
-  - **Tier 2 (`PythVerifiedFallback`, `edgeTier=2`)**: Any canonical Orca (`2LecshUwdy9xi7meFgHtFJQNSKk4KdTrcpvaB56dP2NQ`) pool paired with a live, fresh, tight Pyth `PriceUpdateV2` oracle (`rec5EKMG...`, `verificationLevel == 1`, `age <= 120s`, `conf <= 5%`).
+Both simulate every transaction before they sign it and send native version 1 transactions (`0x81`, up to 4,096 bytes).
 
-## Supported Permissionless Cranks
+## Server keeper
 
-| Module | Instruction | Discrim | Role |
+```bash
+toro-keeper simulate --payer <any funded public address>   # one full round against mainnet, signs and sends nothing
+toro-keeper serve                                          # the service
+toro-keeper status                                         # balance, last epoch update per pool, last crank per kind, errors
+```
+
+- **Epoch first.** One small read a minute shows epoch, balance and all stake pools. Pools are updated as soon as the rewards of the old epoch are paid out.
+- **New launches need no restart.** The whole protocol is read every five minutes.
+- **Nothing is signed blind.** A crank that the network would refuse is not sent. It is tried again after 10 minutes, then after 20, up to 6 hours.
+- **Tips.** Where the program pays one, the keeper names an account of the coin, of its creator or of toroSOL as the receiver. Only if there is none does it open an account of its own.
+- **Limits.** Works above 0.02 SOL and only watches below that. At most 0.005 SOL a day; epoch updates are exempt. Harvests and burns have to move at least 0.00005 SOL and twice their cost, a recentre may cost a twentieth of the position.
+- **Cost.** About 0.0003 SOL a day: some 45 lever transactions, two or three epoch updates, now and then a harvest. 0.1 SOL lasts for more than eight months.
+
+### What it cranks
+
+Everything in this table may be called by **anyone**. "Checked" is the answer of mainnet to a simulation on 2026-12-25 (epoch 1124).
+
+| Crank | What it does | When it is sent | Checked |
 | --- | --- | --- | --- |
-| Launchpad | `crank_harvest_and_burn` | `2` | Harvest T22 transfer fees, 60/40 split, burn `toroSOL` sink |
-| Launchpad | `crank_lst_fee_lever` | `5` | Step on-chain TWAP-verified LST transfer-fee lever |
-| Launchpad | `crank_epoch_stake_pool` | `50` | Once-per-epoch StakePool balance crank |
-| Launchpad | `crank_protocol_fee_lever` | `51` | Step protocol-level TWAP fee lever |
-| WrapVault | `wrap_crank_harvest_and_burn` | `13` | Harvest wrapped T22 fees, 60/40 split, floor lift |
-| WrapVault | `flush_wsol_protocol_fees` | `14` | Unwrap wSOL protocol treasury into `burnt-toroSOL` sink |
-| WrapVault | `buy_protocol_fees_with_torosol` | `15` | Permissionless Dutch auction for arbitrary SPL/T22 treasuries |
-| WrapVault | `crank_wrap_fee_levers` | `16` | Step WrapVault TWAP fee levers |
-| LiqManager | `crank_60_40` | `21` | Collect LP + T22 fees, run 60/40 burn & LP compound |
-| LiqManager | `rebalance_range` | `22` | Shift active LP range to live floor tick |
-| LiqManager | `recenter_to_floor` | `23` | Atomic NFT recenter to on-chain floor NAV |
-| LiqManager | `crank_adaptive_fee` | `24` | Step Orca Whirlpool adaptive LP fee rate |
-| LiqManager | `flush_protocol_sink` | `28` | Swap `pending_protocol_sink_asset` into `burnt-toroSOL` |
-| LiqManager | `rebalance_inventory` | `29` | 0-custody PDA StakePool inventory balance |
-| LiqManager | `handle_graph` | `30` | Conditional 50/50 Width-vs-Depth Tier 0/1/2 graph expansion |
-| BlenderVaults | `crank_rebalance` | `7` | Permissionless delta-neutral rebalance (`8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ`, mainnet vault `DjZvjPiaZKgmfmgZoypAME6xJKPware2RTb1d62bxFon`) |
-| BlenderVaults | `harvest_fees` | `12` | Permissionless vault fee harvest (`8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ`) |
-| BlenderBinary | `settle_oracle` | `2` | Permissionless strict-slot oracle settlement (`55U6wiXKCSjh8YzN1hmcaag2cEmRKW7NXGVpC15dKwen`, mainnet market `HnmDxSe9Bmn1cw6LkEhPa46w3avycMMVxjRVjLqCsdDJ`) |
+| Epoch update of a stake pool (stake pool program `6`, `7`, `8`) | Takes stake, supply and price into the new epoch. Without it nobody can stake or unstake, and burns are refused. | toroSOL, every launched LST and two pools of closed programs: once per epoch, right after the rewards are paid out | accepted, 46,529 units for toroSOL, 8,321 for a pool without validators |
+| `crank_epoch_stake_pool` (`50`) | The same for a launched LST, and notes the epoch in its launch record. | Instead of the direct update as soon as the LST has a fee account | accepted, 16,416 |
+| Supply sync (stake pool `7`, or `50`) | After a burn the pool takes over the smaller supply, which lifts the price. | Once an hour at most, when 0.00005 SOL is at stake. toroSOL: also for tiny differences, every 6 hours, while collected fees wait to be burned | accepted for all three pools |
+| toroSOL fee harvest (Token-2022) | Collects withheld transfer fees from holder accounts into the mint. | Looked at every hour | accepted, 4,411 |
+| `crank_harvest_and_burn` (`2`) | Harvests an LST's transfer fees: burns, liquidity share, creator share, toroSOL burn. Creates missing accounts of the LST once. | When worth it | accepted, 193,584 to 220,618 |
+| `wrap_crank_harvest_and_burn` (`13`) | The same for a wrapped coin, lifts its floor. | When worth it. Coins without a price: once a day | accepted, 45,247 |
+| `flush_wsol_protocol_fees` (`14`) | Burns toroSOL with the wSOL from a coin's fee treasury. | When worth it | accepted with a filled treasury, 123,540; all are empty today |
+| `flush_router_fee_vault_to_sink` (`47`) | The same with the router's fees. | When worth it | accepted with a filled vault, 114,703; empty today |
+| `crank_60_40` (`21`) | Collects a pair's trading fees: 60% burn, 40% liquidity. | When worth it | accepted on both pairs, 90,324 and 168,394 |
+| `flush_protocol_sink` (`28`) | Swaps a pair's protocol share into toroSOL and burns it. | After `21`, when something is waiting | accepted after a simulated trade, 105,215 |
+| `recenter_to_floor` (`23`) | Moves a pair's position to its floor, creates missing tick arrays. | Out of range, once a day per pair at most | accepted on both pairs, 378,143 and 458,045 |
+| `rebalance_range` (`22`) | Moves the range without a new position. | When the program allows it | refused today; the recentre does the job |
+| `rebalance_inventory` (`29`) | Turns a pair's surplus of its coin into toroSOL. | When worth it | reaches the swap, then refused: today's amounts of about 100 atoms are lost in rounding |
+| `collect_graph_edge_fees` (`31`) | Collects fees of bridge positions. | When there are any | no bridge position exists yet |
+| `crank_lst_fee_lever` (`5`), `crank_wrap_fee_levers` (`16`), `crank_adaptive_fee` (`24`), `crank_router_fee_lever` (`43`), `crank_protocol_fee_lever` (`51`) | Move the fees of LSTs, wrapped coins, pairs, router and protocol by their price averages. | Every 30 minutes, all in one transaction | accepted, 139,230 for all of them |
+| `CrankFees` (`3`) of `Fwd8W2RJ3ptGutucK1aTUYfe8iXj37WtjQBzUx7awF9K` (tUSDC and later coins there) | Collects withheld fees, burns half. | Looked at every hour, when worth it | accepted, 12,130 |
 
-## Quickstart
+### What it leaves alone
 
-### Install
+| | Why |
+| --- | --- |
+| Burning toroSOL's collected fees | Only the key that may withdraw them can do it. That key is not on the server. The harvest and the supply sync above prepare the burn. |
+| `buy_protocol_fees_with_torosol` (`15`), `handle_graph` (`30`) | Open to anyone, but they spend the caller's own tokens or open positions with them. |
+| `burn_to_torosol_sink` (`3`), `burn_torosol_sink` (`4`) | Burn the caller's own tokens. |
+| `accept_stake_pool_manager` (`56`) | Needs the signature of the pool's current manager. |
+| `6`, `7`, `17`, `18`, `25`, `26` | Only a coin's creator. |
+| `44`, `45`, `52`, `53` | Only the authority of router or protocol. |
+| `0`, `1`, `8`, `9`, `10`, `11`, `12`, `19`, `20`, `27`, `33` to `42`, `46`, `54`, `55` | Set-up and trades of users, no upkeep. |
+| Coins of closed programs | Their programs are gone, so nobody can crank their levers, harvests, wraps and pairs any more. `toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG`: toroLST-ARpP, stacc, toroUSDC, toro2USDC and four pairs. `62c8kgj1MYxCsXqVkxBuTcdKZaBu5rwvkrH1uRpLAiHm`: bKSH-PUMP, toro-kSH. The stake pools of toroLST-ARpP and stacc still take the epoch update, and they get it, so that holders can unstake. |
+
+### Installing it on a Linux server
+
+Needs systemd 254 or newer and node 20 or newer in `/usr/local/bin`.
+
+```bash
+npm install && npm run bundle                # needs bun, puts everything into dist/server
+scp -r dist/server root@host:/root/toro-keeper-install
+ssh root@host sh /root/toro-keeper-install/install.sh
+```
+
+`install.sh` creates the user `toro-keeper` and has it make a **new key on that machine**. The key file can only be read by that user and is never shown; the script prints the address to top up. Then:
+
+```bash
+systemctl enable --now toro-keeper
+toro-keeper-status
+journalctl -u toro-keeper -f
+```
+
+RPC nodes go into `/etc/toro-keeper.env` as `TORO_KEEPER_RPC_URLS`, separated by commas, first choice first. Their addresses can hold a key, so they belong there and not on a command line; logs show host names only. Without the file two public nodes are used. A node that refuses, lags or times out rests for a while and the next one takes over.
+
+The key pays fees and nothing else. Keep only fee money on it: there is no copy.
+
+## Bounty keeper
 
 ```bash
 npm install -g @staccdot/toro-keeper
+
+# One round, nothing is sent (the default)
+toro-keeper --rpc https://api.mainnet-beta.solana.com --keypair ./keeper-keypair.json --dry-run --once
+
+# Live
+toro-keeper --rpc "$SOLANA_RPC_URL" --keypair ./keeper-keypair.json \
+  --floor-sol 0.25 --min-profit-lamports 10000 --interval-ms 15000 --execute
 ```
 
-### Dry-Run One Cycle (Safe Default)
+- Sends only with `--execute`, and only when the tip is worth more than the fee plus `--min-profit-lamports`.
+- `--operator-maintenance` adds cranks that pay no tip.
+- `--fallback-rpc` names a second node for the case that the first one returns an empty protocol.
+- The key can also come from `KEEPER_KEYPAIR_JSON` (64-byte JSON array or base58). It is never logged.
+- `handle_graph` (`30`) opens bridge positions in three tiers: members of the protocol first, then pools of the configs of `12Nqk2jyA3XNe3rPxAaLFixytmohnMrBfCsdwrCfWNm2`, then Orca pools with a fresh and tight Pyth price.
+- `toro-keeper --help` lists all options, `--print-launchd` prints a LaunchAgent for macOS.
 
-```bash
-toro-keeper \
-  --rpc https://api.mainnet-beta.solana.com \
-  --keypair ./keeper-keypair.json \
-  --dry-run \
-  --once
-```
+Run it with a wallet of its own when other keepers share the machine; the floor of 0.25 SOL keeps rent and fees in reserve.
 
-### Live Execution
-
-```bash
-toro-keeper \
-  --rpc "$SOLANA_RPC_URL" \
-  --keypair ./keeper-keypair.json \
-  --floor-sol 0.25 \
-  --min-profit-lamports 10000 \
-  --interval-ms 15000 \
-  --execute
-```
-
-You can also supply the keypair via the `KEEPER_KEYPAIR_JSON` environment variable (64-byte JSON array or base58 secret key). Secrets are never logged.
-
-## Running as a Sidecar Alongside Legacy Wallets (`331n`)
-
-Do not modify existing keeper processes. Run `toro-keeper` as a separate sidecar process with `--floor-sol 0.25` (the hard default floor) so legacy wallets are never starved for transaction rent or deployment reserves.
-
-Generate a macOS `launchd` LaunchAgent template directly from the CLI:
-
-```bash
-toro-keeper \
-  --print-launchd \
-  --rpc "https://your-rpc.example.com" \
-  --keypair "/path/to/your/keeper-keypair.json" \
-  --floor-sol 0.25 \
-  --execute > ~/Library/LaunchAgents/fun.torosol.toro-keeper.sidecar.plist
-
-launchctl load ~/Library/LaunchAgents/fun.torosol.toro-keeper.sidecar.plist
-```
-
-## Programmatic Usage
+## As a library
 
 ```ts
 import { Connection } from '@solana/web3.js'
-import {
-  discoverProtocolAccounts,
-  planProfitableCranks,
-  compileAndSignTransactionV1,
-  loadKeeperKeypair,
-} from '@staccdot/toro-keeper'
+import { compileAndSignTransactionV1, discoverProtocolAccounts, loadKeeperKeypair, planProfitableCranks } from '@staccdot/toro-keeper'
 
 const connection = new Connection(process.env.SOLANA_RPC_URL!, 'confirmed')
 const keeper = loadKeeperKeypair({ keypairJsonEnv: process.env.KEEPER_KEYPAIR_JSON })
 const state = await discoverProtocolAccounts(connection)
-const actions = planProfitableCranks(state, { keeper: keeper.publicKey })
 
-for (const action of actions) {
+for (const action of planProfitableCranks(state, { keeper: keeper.publicKey })) {
   const { blockhash } = await connection.getLatestBlockhash('confirmed')
   const tx = compileAndSignTransactionV1({
     feePayer: keeper,
@@ -115,15 +128,16 @@ for (const action of actions) {
 }
 ```
 
-## Development & Publishing
+`stake_pool.ts` builds the epoch update of any SPL stake pool, `rpc_pool.ts` puts several RPC nodes behind one `fetch`, `blender_adapter.ts` builds instructions for BlenderVaults and BlenderBinary (neither keeper sends those).
+
+## Development
 
 ```bash
 npm install
 npm run typecheck
+npm test            # needs bun, but no network
 npm run build
-npm test
-npm pack --dry-run
-npm publish --access public
+npm run bundle      # one file for a server, needs bun
 ```
 
 ## License
