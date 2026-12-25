@@ -206,6 +206,7 @@ export class KeeperServer {
   protected duePools: PoolSnapshot[] = []
   protected networkEpoch = 0n
   private nextPlanAt = 0
+  private nextNavRegistryAt = 0
   private solUsd: number | undefined
   private solUsdAt = 0
   private priorityFeeLamports = 0
@@ -270,6 +271,7 @@ export class KeeperServer {
         this.record.state = 'waiting for funds'
         this.noteRarely('low-balance', HOUR, `low balance: ${this.payer.toBase58()} has ${Number(probe.balance) / 1e9} SOL, works above ${Number(LIMITS.floorLamports) / 1e9}`)
         if (this.due('topology', SCHEDULE.idleTopologyMs)) await this.step('topology', async () => void (await this.discover()))
+        await this.step('nav_registry', () => this.readNavRegistry())
         return
       }
       this.record.state = 'running'
@@ -644,19 +646,24 @@ export class KeeperServer {
     })
   }
 
-  private async navWraps(state: DiscoveredProtocolState, options: PlannerOptions): Promise<void> {
-    if (this.due('nav_registry', SCHEDULE.navWrapRegistryMs)) {
-      this.record.timers.nav_registry = this.now()
-      for (const entry of await listNavWrapRegistry(this.connection)) {
-        const id = entry.address.toBase58()
-        if (this.navWrapCoins.has(id)) continue
-        const coin = await resolveNavWrapCoin(this.connection, entry)
-        if (!coin) continue
-        this.navWrapCoins.set(id, coin)
-        this.log(`watching ${coin.wrappedMint.toBase58()} under ${short(NAV_WRAP_PROGRAM_ID)}`)
-      }
-      this.record.coverage.navWrapCoins = this.navWrapCoins.size
+  /** The coins are only kept in memory, so this runs after every start. A failed look is repeated soon. */
+  private async readNavRegistry(): Promise<void> {
+    if (this.now() < this.nextNavRegistryAt) return
+    this.nextNavRegistryAt = this.now() + SCHEDULE.planMs
+    for (const entry of await listNavWrapRegistry(this.connection)) {
+      const id = entry.address.toBase58()
+      if (this.navWrapCoins.has(id)) continue
+      const coin = await resolveNavWrapCoin(this.connection, entry)
+      if (!coin) continue
+      this.navWrapCoins.set(id, coin)
+      this.log(`watching ${coin.wrappedMint.toBase58()} under ${short(NAV_WRAP_PROGRAM_ID)}`)
     }
+    this.record.coverage.navWrapCoins = this.navWrapCoins.size
+    this.nextNavRegistryAt = this.now() + SCHEDULE.navWrapRegistryMs
+  }
+
+  private async navWraps(state: DiscoveredProtocolState, options: PlannerOptions): Promise<void> {
+    await this.step('nav_registry', () => this.readNavRegistry())
     for (const coin of this.navWrapCoins.values()) {
       const readTimer = `nav_read:${coin.address.toBase58()}`
       if (!this.due(readTimer, SCHEDULE.navWrapFeesMs)) continue

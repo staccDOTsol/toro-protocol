@@ -1,5 +1,7 @@
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
+import { getAssociatedTokenAddressSync } from '@solana/spl-token'
 import { TOKEN_2022_PROGRAM_ID, TOROSOL_MINT } from '../src/constants.js'
+import { NAV_WRAP_PROGRAM_ID, NAV_WRAP_REGISTRY_SIZE, deriveNavWrapAuthority, deriveNavWrapRegistry } from '../src/nav_wrap.js'
 import { RpcError, RpcUnavailableError } from '../src/rpc_pool.js'
 import { SYSVAR_EPOCH_REWARDS_PUBKEY } from '../src/stake_pool.js'
 import { inspectTransactionV1Wire } from '../src/txv1.js'
@@ -54,6 +56,8 @@ export class FakeChain {
   onLanding: () => void = () => {}
   offline = new Set<string>()
   launched = false
+  /** Coins of the second wrap program: registry account and the wrapped mint. */
+  readonly navCoins: Array<{ registry: PublicKey; mint: PublicKey; feeAccount: PublicKey; authority: PublicKey }> = []
   readonly simulated: FakeTransaction[] = []
   readonly sent: FakeTransaction[] = []
   readonly rested: string[] = []
@@ -81,6 +85,22 @@ export class FakeChain {
     this.put(new PublicKey(launch.validatorList), launch.poolProgram, Buffer.from(launch.listData, 'base64'))
     this.put(new PublicKey(launch.mint), TOKEN_2022_PROGRAM_ID.toBase58(), Buffer.from(launch.mintData, 'base64'))
     return new PublicKey(launch.pool)
+  }
+
+  /** Somebody wraps a new coin with the second wrap program. */
+  wrapCoin(mint: PublicKey): PublicKey {
+    const [authority, bump] = deriveNavWrapAuthority(mint)
+    const registry = deriveNavWrapRegistry(mint)
+    const escrow = new PublicKey(Buffer.alloc(32, 7))
+    const entry = Buffer.alloc(NAV_WRAP_REGISTRY_SIZE)
+    escrow.toBuffer().copy(entry, 32)
+    entry[128] = bump
+    this.put(registry, NAV_WRAP_PROGRAM_ID.toBase58(), entry)
+    const escrowData = Buffer.alloc(165)
+    authority.toBuffer().copy(escrowData, 32)
+    this.put(escrow, TOKEN_2022_PROGRAM_ID.toBase58(), escrowData)
+    this.navCoins.push({ registry, mint, authority, feeAccount: getAssociatedTokenAddressSync(mint, authority, true, TOKEN_2022_PROGRAM_ID) })
+    return mint
   }
 
   get balance(): number {
@@ -123,6 +143,13 @@ export class FakeChain {
       case 'getAccountInfo':
         return { context, value: this.read(params[0]) }
       case 'getProgramAccounts':
+        if (params[0] === NAV_WRAP_PROGRAM_ID.toBase58()) return this.navCoins.map((c) => ({ pubkey: c.registry.toBase58(), account: this.read(c.registry.toBase58()) }))
+        if (params[0] === TOKEN_2022_PROGRAM_ID.toBase58()) {
+          const owner = params[1]?.filters?.find((f: any) => f.memcmp?.offset === 32)?.memcmp.bytes
+          return this.navCoins
+            .filter((c) => c.authority.toBase58() === owner)
+            .map((c) => ({ pubkey: c.feeAccount.toBase58(), account: { owner: params[0], lamports: 1, data: [c.mint.toBuffer().toString('base64'), 'base64'], executable: false, rentEpoch: 0 } }))
+        }
         return this.launched && params[0] === launch.program ? [{ pubkey: launch.launch, account: this.read(launch.launch) }] : []
       case 'getTokenAccountsByOwner':
         return { context, value: [] }

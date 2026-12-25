@@ -124,6 +124,35 @@ describe('new launches', () => {
   })
 })
 
+describe('coins of the second wrap program', () => {
+  const coin = new PublicKey('4RnKJDZ3EKsWnFqQ5zVgFeZfuf9WPFLfX8ZG7uRzSkHf')
+
+  test('are known right after a start, also while waiting for funds and with the record of the last run', async () => {
+    const { chain, server, keypair, rounds } = setup(0)
+    chain.wrapCoin(coin)
+    await rounds(1)
+    expect(server.record.coverage.navWrapCoins).toBe(1)
+    const again = new KeeperServer({ pool: chain as any, keypair, payer: keypair.publicKey, now: chain.now, sleep: chain.sleep, log: chain.log, record: { ...server.record, coverage: {} } })
+    await again.round()
+    expect(again.record.coverage.navWrapCoins).toBe(1)
+  })
+
+  test('new ones are found without a restart, and a failed look is repeated after five minutes', async () => {
+    const { chain, server, rounds } = setup(0)
+    await rounds(1)
+    expect(server.record.coverage.navWrapCoins).toBe(0)
+    chain.wrapCoin(coin)
+    await rounds(29)
+    chain.offline.add('getProgramAccounts')
+    await rounds(1)
+    expect(server.record.coverage.navWrapCoins).toBe(0)
+    chain.offline.clear()
+    await rounds(5)
+    expect(server.record.coverage.navWrapCoins).toBe(1)
+    expect(chain.lines.filter((l) => l.startsWith('watching')).length).toBe(1)
+  })
+})
+
 describe('supply sync', () => {
   test('after a burn the pool follows the mint, at most once an hour', async () => {
     const { chain, rounds } = setup()
