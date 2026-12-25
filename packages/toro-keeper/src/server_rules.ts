@@ -64,8 +64,10 @@ export function costVerdict(
   if (valueLamports === undefined) {
     return costLamports > LIMITS.plainCostLamports ? `costs ${costLamports} lamports and moves no value` : null
   }
+  const movesRange = RANGE_KINDS.has(kind)
+  if (!movesRange && valueLamports < LIMITS.worthwhileLamports) return `only moves ${valueLamports} lamports so far`
   // A recentre moves a position, it does not earn its value: at most a twentieth may go into the move.
-  const factor = RANGE_KINDS.has(kind) ? 20n : 2n
+  const factor = movesRange ? 20n : 2n
   return valueLamports < costLamports * factor
     ? `costs ${costLamports} lamports for ${valueLamports} lamports of value`
     : null

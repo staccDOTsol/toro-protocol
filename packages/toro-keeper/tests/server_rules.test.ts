@@ -38,8 +38,9 @@ describe('costVerdict', () => {
     expect(costVerdict('fee_levers', 5_000n, undefined, 0n)).toBeNull()
     expect(costVerdict('fee_levers', 800_000n, undefined, 0n)).toContain('moves no value')
   })
-  test('cranks that move value must move at least twice what they cost', () => {
-    expect(costVerdict('crank_harvest_and_burn', 5_000n, 10_000n, 0n)).toBeNull()
+  test('cranks that move value must move ten network fees and at least twice what they cost', () => {
+    expect(costVerdict('crank_harvest_and_burn', 5_000n, LIMITS.worthwhileLamports, 0n)).toBeNull()
+    expect(costVerdict('crank_60_40', 5_000n, LIMITS.worthwhileLamports - 1n, 0n)).toContain('so far')
     expect(costVerdict('crank_harvest_and_burn', 1_601_500n, 3_000_000n, 0n)).toContain('for 3000000')
   })
   test('a recentre may cost a twentieth of the position (both pairs as seen on mainnet)', () => {
