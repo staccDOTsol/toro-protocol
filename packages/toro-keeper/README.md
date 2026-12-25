@@ -11,6 +11,12 @@ Two keepers in one package:
 
 Both simulate every transaction before they sign it and send native version 1 transactions (`0x81`, up to 4,096 bytes).
 
+The package is **not on npm**. Build it from this folder; `toro-keeper` below stands for `node dist/cli.js`:
+
+```bash
+npm install && npm run build
+```
+
 ## Server keeper
 
 ```bash
@@ -42,7 +48,7 @@ Everything in this table may be called by **anyone**. "Checked" is the answer of
 | `flush_router_fee_vault_to_sink` (`47`) | The same with the router's fees. | When worth it | accepted with a filled vault, 114,703; empty today |
 | `crank_60_40` (`21`) | Collects a pair's trading fees: 60% burn, 40% liquidity. | When worth it | accepted on both pairs, 90,324 and 168,394 |
 | `flush_protocol_sink` (`28`) | Swaps a pair's protocol share into toroSOL and burns it. | After `21`, when something is waiting | accepted after a simulated trade, 105,215 |
-| `recenter_to_floor` (`23`) | Moves a pair's position to its floor, creates missing tick arrays. | Out of range, once a day per pair at most | accepted on both pairs, 378,143 and 458,045 |
+| `recenter_to_floor` (`23`) | Moves a pair's position to its floor, creates missing tick arrays. | Out of range, once a day per pair at most | accepted on both pairs, about 380,000 and 460,000. For the second one it costs more than the position is worth today, so it is left alone |
 | `rebalance_range` (`22`) | Moves the range without a new position. | When the program allows it | refused today; the recentre does the job |
 | `rebalance_inventory` (`29`) | Turns a pair's surplus of its coin into toroSOL. | When worth it | reaches the swap, then refused: today's amounts of about 100 atoms are lost in rounding |
 | `collect_graph_edge_fees` (`31`) | Collects fees of bridge positions. | When there are any | no bridge position exists yet |
@@ -87,8 +93,6 @@ The key pays fees and nothing else. Keep only fee money on it: there is no copy.
 ## Bounty keeper
 
 ```bash
-npm install -g @staccdot/toro-keeper
-
 # One round, nothing is sent (the default)
 toro-keeper --rpc https://api.mainnet-beta.solana.com --keypair ./keeper-keypair.json --dry-run --once
 
