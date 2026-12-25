@@ -1,0 +1,5 @@
+#!/bin/sh
+# State, balance, last epoch update per pool, last crank per kind and the errors of the last hour. Run as root.
+echo "service  $(systemctl is-active toro-keeper.service), $(systemctl is-enabled toro-keeper.service), running since $(systemctl show -P ActiveEnterTimestamp toro-keeper.service), restarts $(systemctl show -P NRestarts toro-keeper.service)"
+# One library mentions on every start that it runs without its native part; that is fine here.
+/usr/local/bin/node --no-deprecation /opt/toro-keeper/cli.js status --record /var/lib/toro-keeper/status.json 2>&1 | grep -v '^bigint: '

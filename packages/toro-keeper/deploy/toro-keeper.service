@@ -1,0 +1,59 @@
+[Unit]
+Description=toroSOL keeper: permissionless upkeep for toroSOL and everything launched on it
+Documentation=https://github.com/staccDOTsol/toro-protocol/tree/main/packages/toro-keeper
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=toro-keeper
+Group=toro-keeper
+StateDirectory=toro-keeper
+StateDirectoryMode=0750
+Environment=NODE_ENV=production
+# RPC nodes belong into this file (TORO_KEEPER_RPC_URLS, separated by commas): their addresses can hold a key.
+EnvironmentFile=-/etc/toro-keeper.env
+ExecStart=/usr/local/bin/node --no-deprecation --max-old-space-size=320 /opt/toro-keeper/cli.js serve
+
+Restart=always
+RestartSec=10
+RestartSteps=6
+RestartMaxDelaySec=10min
+TimeoutStopSec=150
+
+# The machine has other work to do.
+MemoryMax=512M
+CPUWeight=20
+IOWeight=20
+Nice=10
+TasksMax=64
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
