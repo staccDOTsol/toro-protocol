@@ -1168,6 +1168,8 @@ describe('toro-keeper v2.2 ordering, Custom:6020 elimination, Epoch 1104 & CU ti
       logger: () => {},
     })
     ;(runner as unknown as { connection: Connection }).connection = mockConn
+    // No price request: this test needs no network.
+    ;(runner as unknown as { lastPriceFetchMs: number }).lastPriceFetchMs = Date.now()
     const qMap = (runner as unknown as { simQuarantineUntilMs: Map<string, number> }).simQuarantineUntilMs
     const wpObj: DecodedOrcaWhirlpool = {
       address: wpAddr,

@@ -16,6 +16,7 @@ import {
   discoverProtocolAccounts,
 } from './discovery.js'
 import { PlannedCrankAction, PlannerOptions, planProfitableCranks } from './planner.js'
+import { fetchMarketPrices } from './prices.js'
 import {
   ProceedsSplitConfig,
   ProceedsSplitFlushResult,
@@ -73,6 +74,7 @@ async function rpcJsonCall<T>(rpcUrl: string, method: string, params: unknown[])
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    signal: AbortSignal.timeout(30_000),
   })
   if (!res.ok) {
     throw new Error(`RPC HTTP ${res.status} on ${method}`)
@@ -376,26 +378,9 @@ export class ToroKeeperRunner {
     const now = Date.now()
     if (now - this.lastPriceFetchMs < 300_000) return
     this.lastPriceFetchMs = now
-    try {
-      const res = await fetch('https://torosol.fun/api/state')
-      if (res.ok) {
-        const d = (await res.json()) as {
-          solUsd?: number
-          navSol?: number
-          prices?: { solUsd?: number; navSol?: number }
-        }
-        const solUsd = d.prices?.solUsd ?? d.solUsd
-        const navSol = d.prices?.navSol ?? d.navSol
-        if (typeof solUsd === 'number' && Number.isFinite(solUsd) && solUsd > 1) {
-          this.cachedSolUsd = solUsd
-        }
-        if (typeof navSol === 'number' && Number.isFinite(navSol) && navSol > 0.5) {
-          this.cachedTorosolNavSol = navSol
-        }
-      }
-    } catch {
-      // Keep last cached pricing safely if offline
-    }
+    const prices = await fetchMarketPrices()
+    this.cachedSolUsd = prices.solUsd ?? this.cachedSolUsd
+    this.cachedTorosolNavSol = prices.navSol ?? this.cachedTorosolNavSol
   }
 
   public stop(): void {
