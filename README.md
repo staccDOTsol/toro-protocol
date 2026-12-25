@@ -36,17 +36,17 @@ They are small. Together they hold 0.176 SOL, 1.103 USDC and 0.078 toroSOL. Read
 
 | Coin | In the vault or pool | Supply | Ratio | Toll on transfers now, from epoch 1125 (bounds) | To clear now / at the ceilings |
 |---|---|---|---|---|---|
-| xSOL `GD3zCihwACgDj8fSJKw5nPgPRhgbbscVNtmaW4BThECT` | 0.002545000 SOL | 0.002475000 | 1.028283 | 1.50%, 2.00% (1.25% to 3.75%) | 1.21% / 2.03% |
-| xSOL `BiFTmLPu1jvfv3tJ6QLYBTDCHaDTG42sxZL6FAjgdk7w` | 0.001572802 SOL | 0.001508611 | 1.042550 | 1.50%, 2.00% (1.25% to 3.75%) | 0.91% / 2.03% |
-| xSOL `ELL76JT5uHFykrg5EDYo6HFqwNGSTvZ2PExrcr7qf7id` | 0.001908750 SOL | 0.001856250 | 1.028283 | 1.59%, 2.09% (1.25% to 3.75%) | 1.21% / 2.03% |
-| xUSDC `6P4sLxA2jAtPpCovk7q24AJ8ETFWwAu1KBWwVBLDqUJJ` | 1.057349 USDC | 0.000297 | 3,560.098 | 10.00%, 9.50% (5% to 10%) | 7.61% / 10.80% |
-| xUSDC `9XNZc3f2j4eYSPPF5YYbZ8JuCXBgCpk1giSpAdWK5QB` | 0.045451 USDC | 0 | nobody holds any | 10.00%, 9.50% (5% to 10%) | 13.41% / 13.90% |
-| xTORO `8sWLmrh7YcN2dQMk9T9zH6HrP6eCdTzEVa9qiTkEvCEd` | 0.004900500 toroSOL | 0.004851495 | 1.010101 | 9.50%, 9.00% (5% to 10%) | 6.81% / 8.44% |
-| xTORO `2WLijzdi5stcDtPAL1SaCTTTCHFuSsYz1a4NgRb4EYJy` | 0.072821323 toroSOL | 0.001575884 | 46.210 | 1.50%, 3.75% (1.25% to 3.75%) | 8.44% / 8.44% |
-| I057 `8KEDGpE6hmrZDZE4nfiSnpD6ieC3e3zPAvsFMkSY7zFb` | 0.099221206 SOL | 0.095939104 | 1.034210 | 1.75%, 1.50% (1.50% to 5.00%) | 1.16% / 4.12% |
-| toroLST-JAhq `JAhqoPcqNoqjBR6GTekookTJyLvVduqC6ecqCPoq9fYK` | 0.070638684 SOL | 0.070638684 | 1.000000 | 1.50%, 2.25% (1.50% to 5.00%) | 0.65% / no ceiling |
+| xSOL [`GD3z…hECT`](https://solscan.io/token/GD3zCihwACgDj8fSJKw5nPgPRhgbbscVNtmaW4BThECT) | 0.002545000 SOL | 0.002475000 | 1.028283 | 1.50%, 2.00% (1.25% to 3.75%) | 1.21% / 2.03% |
+| xSOL [`BiFT…dk7w`](https://solscan.io/token/BiFTmLPu1jvfv3tJ6QLYBTDCHaDTG42sxZL6FAjgdk7w) | 0.001572802 SOL | 0.001508611 | 1.042550 | 1.50%, 2.00% (1.25% to 3.75%) | 0.91% / 2.03% |
+| xSOL [`ELL7…f7id`](https://solscan.io/token/ELL76JT5uHFykrg5EDYo6HFqwNGSTvZ2PExrcr7qf7id) | 0.001908750 SOL | 0.001856250 | 1.028283 | 1.59%, 2.09% (1.25% to 3.75%) | 1.21% / 2.03% |
+| xUSDC [`6P4s…qUJJ`](https://solscan.io/token/6P4sLxA2jAtPpCovk7q24AJ8ETFWwAu1KBWwVBLDqUJJ) | 1.057349 USDC | 0.000297 | 3,560.098 | 10.00%, 9.50% (5% to 10%) | 7.61% / 10.80% |
+| xUSDC [`9XNZ…K5QB`](https://solscan.io/token/9XNZc3f2j4eYSPPF5YYbZ8JuCXBgCpk1giSpAdWK5QB) | 0.045451 USDC | 0 | nobody holds any | 10.00%, 9.50% (5% to 10%) | 13.41% / 13.90% |
+| xTORO [`8sWL…vCEd`](https://solscan.io/token/8sWLmrh7YcN2dQMk9T9zH6HrP6eCdTzEVa9qiTkEvCEd) | 0.004900500 toroSOL | 0.004851495 | 1.010101 | 9.50%, 9.00% (5% to 10%) | 6.81% / 8.44% |
+| xTORO [`2WLi…EYJy`](https://solscan.io/token/2WLijzdi5stcDtPAL1SaCTTTCHFuSsYz1a4NgRb4EYJy) | 0.072821323 toroSOL | 0.001575884 | 46.210 | 1.50%, 3.75% (1.25% to 3.75%) | 8.44% / 8.44% |
+| I057 [`8KED…7zFb`](https://solscan.io/token/8KEDGpE6hmrZDZE4nfiSnpD6ieC3e3zPAvsFMkSY7zFb) | 0.099221206 SOL | 0.095939104 | 1.034210 | 1.75%, 1.50% (1.50% to 5.00%) | 1.16% / 4.12% |
+| toroLST-JAhq [`JAhq…9fYK`](https://solscan.io/token/JAhqoPcqNoqjBR6GTekookTJyLvVduqC6ecqCPoq9fYK) | 0.070638684 SOL | 0.070638684 | 1.000000 | 1.50%, 2.25% (1.50% to 5.00%) | 0.65% / no ceiling |
 
-- **The names are only those of torosol.fun.** None of these coins carries a name on the chain, and several share one. The address decides.
+- **The names are only those of torosol.fun.** None of these coins carries a name on the chain, and several share one. The address decides; the full one is behind each short form.
 - **"To clear"** is how far the ratio has to climb after your entry before you are ahead of plain X, when you go in and out through the vault or the pool. See "The cap".
 - **46 and 3,560 are not the work of tolls.** On 19 December at 08:11 UTC the operator burned its own tokens of these two coins: [0.069497312 of 0.071073196 xTORO](https://solscan.io/tx/JG8sJLaP5aiMswN5tu7BrV22cEScen8SKSctByBhbYcpJxBJWoksadbcnLTTgsameSRtBnKvPH7LjTseexM58zd) and [10.418569 of 10.424507 xUSDC](https://solscan.io/tx/2L7Bvb7rdW3Y6ejzdFXqyppXsJaNYYgoSNZcxx8AaBEWWkqRU56QVLujxiTvHisRAXBMgAJqRjGEFV2o4g1S2g2). What was in the two vaults then belonged to the few tokens that were left.
 - No yearly figures here: the seven wrapped coins were created and the two pool coins registered between 14 and 19 December 2026.
@@ -124,10 +124,12 @@ A ratio can still be computed for toroUSDC (2.254 USDC on paper). Nobody will pa
 
 | Program | State |
 |---|---|
-| [`62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP`](https://solscan.io/account/62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP) | alive. Last deployed 2026-12-13 at 16:52:40 UTC (slot 481,081,632), 765,905 bytes, SHA-256 `a7a4bec2ea9c7da69f8c7bafc0c5678a55e2f52d5972d168c4150976cde893a9`, program data [`5BB2Q8MtChtNcJVX89NNoy7nTZtUwi4DtvXUgDKhK3Sb`](https://solscan.io/account/5BB2Q8MtChtNcJVX89NNoy7nTZtUwi4DtvXUgDKhK3Sb), upgrade key `331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth` |
+| [`62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP`](https://solscan.io/account/62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP) | alive. Last deployed 2026-12-13 at 16:52:40 UTC, slot 481,081,632 |
 | [`toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG`](https://solscan.io/account/toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG) | closed on 2026-12-07, for good |
 | [`62c8kgj1MYxCsXqVkxBuTcdKZaBu5rwvkrH1uRpLAiHm`](https://solscan.io/account/62c8kgj1MYxCsXqVkxBuTcdKZaBu5rwvkrH1uRpLAiHm) | closed on 2026-12-08, for good |
 | Sanctum's stake pool program [`SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY`](https://solscan.io/account/SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY) | alive, not ours |
+
+The living one in detail: program data [`5BB2Q8MtChtNcJVX89NNoy7nTZtUwi4DtvXUgDKhK3Sb`](https://solscan.io/account/5BB2Q8MtChtNcJVX89NNoy7nTZtUwi4DtvXUgDKhK3Sb), 765,905 bytes, SHA-256 `a7a4bec2ea9c7da69f8c7bafc0c5678a55e2f52d5972d168c4150976cde893a9`, upgrade key `331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth`.
 
 **The code in this repository still names the closed address:** `declare_id!` in `programs/toro-protocol/src/lib.rs`, `Anchor.toml`, the keeper's `constants.ts` and both router adapters. As they stand, they call an address that no longer runs anything. Nothing published proves that the binary on the chain was built from this source; what is said above about live coins comes from their accounts, what is said about the rules comes from the source.
 
