@@ -1659,6 +1659,8 @@ export interface PlannedCrankAction {
   isMaintenance?: boolean
   /** Total lamport value of protocol fees / burn / sink lift unlocked by this crank */
   harvestableValueLamports?: bigint
+  /** Range the position moves to (disc 22, 23): both of its tick arrays have to exist */
+  newTickRange?: { lower: number; upper: number }
 }
 
 export interface PlannerOptions {
@@ -1675,6 +1677,11 @@ export interface PlannerOptions {
   lamportsPerAtomByMint?: Map<string, bigint>
   /** Optional extra explicitly whitelisted root underlying mints */
   extraWhitelist?: ReadonlySet<string>
+  /**
+   * Flat value for any amount of an extra-whitelisted coin without a known price. Lets a caller that
+   * spaces such cranks by time instead of by value (the server keeper) plan them at all. Default 0.
+   */
+  unpricedValueLamports?: bigint
   /**
    * P3-4: Allow explicit-WL / canonical StakePool maintenance cranks (adaptive fees, rebalance,
    * recenter, sink flush, inventory rebalance, handle_graph, fee levers, edge fee collection)
@@ -1713,7 +1720,10 @@ export function valueAtomsInLamports(
   atoms: bigint,
   mint: PublicKey,
   state: DiscoveredProtocolState,
-  options: Pick<PlannerOptions, 'lamportsPerAtomByMint' | 'solUsd' | 'torosolNavSol' | 'extraWhitelist'>,
+  options: Pick<
+    PlannerOptions,
+    'lamportsPerAtomByMint' | 'solUsd' | 'torosolNavSol' | 'extraWhitelist' | 'unpricedValueLamports'
+  >,
 ): bigint {
   if (atoms <= 0n) return 0n
   const explicit = options.lamportsPerAtomByMint?.get(mint.toBase58())
@@ -1768,7 +1778,7 @@ export function valueAtomsInLamports(
   }
 
   // Major BTC/ETH (8 decimals) or extra-whitelisted mints require explicit lamportsPerAtomByMint oracle
-  return 0n
+  return options.unpricedValueLamports ?? 0n
 }
 
 export function planProfitableCranks(
@@ -2480,6 +2490,7 @@ export function planProfitableCranks(
               rootUnderlying: safety.rootUnderlying,
               safetyReason: safety.reason,
               isMaintenance: true,
+              newTickRange: { lower: newTickLower, upper: newTickUpper },
             })
           } else {
             actions.push({
@@ -2502,6 +2513,7 @@ export function planProfitableCranks(
               rootUnderlying: safety.rootUnderlying,
               safetyReason: safety.reason,
               isMaintenance: true,
+              newTickRange: { lower: newTickLower, upper: newTickUpper },
             })
           }
         }
