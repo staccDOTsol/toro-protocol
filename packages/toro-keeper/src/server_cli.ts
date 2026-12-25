@@ -1,5 +1,4 @@
 import { PublicKey } from '@solana/web3.js'
-import { fetchMarketPrices } from './prices.js'
 import { RpcPool } from './rpc_pool.js'
 import { loadKeeperKeypair } from './runner.js'
 import { KeeperServer, KeeperSimulation, createKeyFile, readRecord, writeRecord } from './server.js'
@@ -39,8 +38,6 @@ export function parseServerArgs(args: string[], env: Record<string, string | und
   }
   return options
 }
-
-const fetchSolUsd = async (): Promise<number | null> => (await fetchMarketPrices()).solUsd ?? null
 
 function openPool(rpcUrls: string[], log: (line: string) => void): RpcPool {
   return new RpcPool({
@@ -85,13 +82,13 @@ export async function runServerCommand(
       pool: openPool(options.rpcUrls, (line) => console.error(line)),
       payer: new PublicKey(options.payer),
       log: (line) => console.error(line),
-      fetchSolUsd,
     })
     await simulation.round()
     for (const r of simulation.results) {
       const value = r.valueLamports === undefined ? '' : `, moves ${r.valueLamports}`
       console.log(`${r.kind.padEnd(30)} ${r.target.padEnd(16)} ${r.text}${r.units > 0 ? ` (${r.units} units, costs ${r.costLamports} lamports${value})` : ''}`)
     }
+    for (const w of simulation.record.waiting) console.log(`${w.kind.padEnd(30)} ${w.target.padEnd(16)} waits: ${w.text}`)
     console.log(JSON.stringify({ epoch: simulation.record.epoch, coverage: simulation.record.coverage, rpc: simulation.record.rpc }))
     return
   }
@@ -102,7 +99,6 @@ export async function runServerCommand(
     payer: keypair.publicKey,
     record: readRecord(options.record, keypair.publicKey.toBase58()),
     save: (record) => writeRecord(options.record, record),
-    fetchSolUsd,
   })
   process.once('SIGTERM', () => server.stop())
   process.once('SIGINT', () => server.stop())

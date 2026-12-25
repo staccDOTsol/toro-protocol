@@ -28,7 +28,7 @@ export const SERVER_KINDS: ReadonlySet<PlannedCrankKind> = new Set<PlannedCrankK
   'crank_protocol_fee_lever',
 ])
 
-/** Cranks that move no value and share one transaction on their own timer. */
+/** Cranks that set fees. They share one transaction on their own timer. */
 export const LEVER_KINDS: ReadonlySet<PlannedCrankKind> = new Set<PlannedCrankKind>([
   'crank_lst_fee_lever',
   'crank_wrap_fee_levers',
@@ -44,26 +44,30 @@ export const LIMITS = {
   floorLamports: 20_000_000n,
   /** Fees and rent per UTC day. Epoch updates go through even when it is used up. */
   dailyLamports: 5_000_000n,
-  /** Upper bound for cranks that move no value (levers, epoch updates, supply syncs). */
+  /** Upper bound for an epoch update. */
   plainCostLamports: 100_000n,
   /** Upper bound for any other transaction. */
   anyCostLamports: 5_000_000n,
-  /** Fees worth less than this stay where they are until more has come together (ten base fees). */
+  /** Whatever is worth less than this waits until more has come together (ten base fees). */
   worthwhileLamports: 50_000n,
 }
 
-/** Why a transaction that simulates fine is still not worth sending, or `null` to send it. */
+/**
+ * Why a transaction that simulates fine is still not worth sending, or `null` to send it. The cost is the
+ * network fee plus the rent of accounts it opens. Only epoch updates go without a value: holders cannot
+ * unstake before them. Anything else without a known value waits.
+ */
 export function costVerdict(
   kind: string,
   costLamports: bigint,
-  valueLamports: bigint | undefined,
+  valueLamports: bigint,
   spentTodayLamports: bigint,
 ): string | null {
   if (costLamports > LIMITS.anyCostLamports) return `costs ${costLamports} lamports, more than the limit`
-  if (kind !== 'epoch_update' && spentTodayLamports + costLamports > LIMITS.dailyLamports) return 'daily limit reached'
-  if (valueLamports === undefined) {
-    return costLamports > LIMITS.plainCostLamports ? `costs ${costLamports} lamports and moves no value` : null
+  if (kind === 'epoch_update') {
+    return costLamports > LIMITS.plainCostLamports ? `costs ${costLamports} lamports, too much for an epoch update` : null
   }
+  if (spentTodayLamports + costLamports > LIMITS.dailyLamports) return 'daily limit reached'
   const movesRange = RANGE_KINDS.has(kind)
   if (!movesRange && valueLamports < LIMITS.worthwhileLamports) return `only moves ${valueLamports} lamports so far`
   // A recentre moves a position, it does not earn its value: at most a twentieth may go into the move.
@@ -173,6 +177,8 @@ const STAKE_POOL_ERROR_NAMES: Record<number, string> = {
   16: 'StakeListOutOfDate',
   17: 'StakeListAndPoolOutOfDate',
   18: 'UnknownValidatorStakeAccount',
+  28: 'WithdrawalTooSmall',
+  29: 'DepositTooSmall',
 }
 
 const ORCA_ERROR_NAMES: Record<number, string> = {
@@ -269,6 +275,8 @@ export interface KeeperRecord {
   /** Last run per timer or target, in ms. */
   timers: Record<string, number>
   errors: Array<{ at: number; kind: string; target: string; text: string }>
+  /** Work that is there but not worth a transaction yet, or not possible right now. */
+  waiting: Array<{ kind: string; target: string; text: string }>
   rpc: Array<{ node: string; state: string; ok: number; failed: number; lastFault: string | null }>
   coverage: Record<string, number>
 }
@@ -291,6 +299,7 @@ export function emptyRecord(keeper: string): KeeperRecord {
     lastByKind: {},
     timers: {},
     errors: [],
+    waiting: [],
     rpc: [],
     coverage: {},
   }
@@ -367,6 +376,8 @@ export function formatStatus(record: KeeperRecord, now: number): string {
             ([kind, c]) =>
               `  ${kind.padEnd(32)} ${ago(c.at, now).padEnd(12)} x${c.count}  ${c.target}  ${c.signature.slice(0, 16)}`,
           )),
+    `waiting: ${record.waiting.length}`,
+    ...record.waiting.slice(0, 20).map((w) => `  ${w.kind.padEnd(32)} ${w.target.padEnd(10)} ${w.text}`),
     `errors in the last hour: ${errors.length}`,
     ...errors.slice(-8).map((e) => `  ${ago(e.at, now)}  ${e.kind} ${e.target}: ${e.text}`),
     'rpc',

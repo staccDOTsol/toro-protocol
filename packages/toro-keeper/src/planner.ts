@@ -1529,6 +1529,41 @@ export function computeQuotedMinTorosolOut(
 }
 
 /**
+ * Why a pair's coins should not be swapped for toroSOL in its pool right now, or `null` when they can.
+ *
+ * The program asks for the average price minus an allowance, and it caps that allowance (disc 29 at 10%,
+ * disc 28 at 15%). When the coin's toll, toroSOL's toll and the pool's fee take more than that, no swap can
+ * pass and the caller cannot change it: `minTorosolOut` only raises what is asked for. Besides, a swap has
+ * to bring what the coins are worth by their reserves, give or take a tenth.
+ */
+export function swapObstacle(swap: {
+  assetFeeBps: number
+  torosolFeeBps: number
+  /** Orca's unit, a hundredth of a basis point. */
+  poolFeeRate: number
+  liveSqrtPriceX64: bigint
+  averageSqrtPriceX64: bigint
+  torosolIsA: boolean
+  allowanceBps: number
+  lamportsGiven: bigint
+  lamportsFromPool: bigint
+}): string | null {
+  const drift = (Number(swap.liveSqrtPriceX64) / Number(swap.averageSqrtPriceX64)) ** 2
+  const arrives =
+    (1 - swap.assetFeeBps / 10_000) *
+    (1 - swap.poolFeeRate / 1_000_000) *
+    (1 - swap.torosolFeeBps / 10_000) *
+    (swap.torosolIsA ? 1 / drift : drift)
+  const asked = 1 - swap.allowanceBps / 10_000
+  const percent = (share: number) => `${(share * 100).toFixed(1)}%`
+  if (arrives < asked) return `tolls and fees leave ${percent(arrives)} of a swap, the program asks for ${percent(asked)}`
+  if (swap.lamportsFromPool * 10n < swap.lamportsGiven * 9n) {
+    return `the pool pays ${swap.lamportsFromPool} lamports for coins worth ${swap.lamportsGiven}`
+  }
+  return null
+}
+
+/**
  * Returns true when a Token-2022 mint already has a pending `newerTransferFee` scheduled for a
  * future epoch (`currentEpoch < newerEpoch`). Calling upstream Token-2022 `SetTransferFee` while
  * `currentEpoch < newerEpoch` overwrites `newerTransferFee.epoch = currentEpoch + 2`, starving
@@ -1661,6 +1696,10 @@ export interface PlannedCrankAction {
   harvestableValueLamports?: bigint
   /** Range the position moves to (disc 22, 23): both of its tick arrays have to exist */
   newTickRange?: { lower: number; upper: number }
+  /** Where a harvest (disc 2, 13) takes its coins from: withheld fees of these accounts and the whole balance of those */
+  collects?: { mint: PublicKey; withheldIn: PublicKey[]; balancesOf: PublicKey[] }
+  /** Disc 24 only: the pair's price average is cold or off, and its swaps and range moves wait for it */
+  warmsAverage?: boolean
 }
 
 export interface PlannerOptions {
@@ -1678,10 +1717,12 @@ export interface PlannerOptions {
   /** Optional extra explicitly whitelisted root underlying mints */
   extraWhitelist?: ReadonlySet<string>
   /**
-   * Flat value for any amount of an extra-whitelisted coin without a known price. Lets a caller that
-   * spaces such cranks by time instead of by value (the server keeper) plan them at all. Default 0.
+   * Exact value of an amount, `null` when nobody can tell. Replaces every other price here, and then the
+   * value alone decides whether a harvest is due, not the coin's own minimum in atoms.
    */
-  unpricedValueLamports?: bigint
+  valueLamports?: (atoms: bigint, mint: PublicKey) => bigint | null
+  /** Hears about work that is there but has to wait, and why. */
+  onWait?: (wait: { kind: PlannedCrankKind; targetAccount: PublicKey; reason: string }) => void
   /**
    * P3-4: Allow explicit-WL / canonical StakePool maintenance cranks (adaptive fees, rebalance,
    * recenter, sink flush, inventory rebalance, handle_graph, fee levers, edge fee collection)
@@ -1722,10 +1763,11 @@ export function valueAtomsInLamports(
   state: DiscoveredProtocolState,
   options: Pick<
     PlannerOptions,
-    'lamportsPerAtomByMint' | 'solUsd' | 'torosolNavSol' | 'extraWhitelist' | 'unpricedValueLamports'
+    'lamportsPerAtomByMint' | 'solUsd' | 'torosolNavSol' | 'extraWhitelist' | 'valueLamports'
   >,
 ): bigint {
   if (atoms <= 0n) return 0n
+  if (options.valueLamports) return options.valueLamports(atoms, mint) ?? 0n
   const explicit = options.lamportsPerAtomByMint?.get(mint.toBase58())
   if (explicit !== undefined) return atoms * explicit
 
@@ -1778,7 +1820,7 @@ export function valueAtomsInLamports(
   }
 
   // Major BTC/ETH (8 decimals) or extra-whitelisted mints require explicit lamportsPerAtomByMint oracle
-  return options.unpricedValueLamports ?? 0n
+  return 0n
 }
 
 export function planProfitableCranks(
@@ -1807,6 +1849,8 @@ export function planProfitableCranks(
   )
 
   const valLamports = (atoms: bigint, mint: PublicKey): bigint => valueAtomsInLamports(atoms, mint, state, options)
+  const worthSoFar = (atoms: bigint, mint: PublicKey): string =>
+    options.valueLamports?.(atoms, mint) === null ? 'nobody can tell what it is worth' : `${valLamports(atoms, mint)} lamports so far`
   const safetyFor = (mint: PublicKey) => checkUnderlyingSafety(mint, state, { extraWhitelist: options.extraWhitelist })
 
   const twapSpacingElapsed = (
@@ -1863,7 +1907,8 @@ export function planProfitableCranks(
     const harvestReady =
       totalHarvestable > 0n &&
       cooldownElapsed &&
-      (t22Harvestable >= lst.minHarvestThreshold ||
+      (options.valueLamports !== undefined ||
+        t22Harvestable >= lst.minHarvestThreshold ||
         (mgrFeeBal > 0n && allowWlMaintenance && safety.whitelisted))
     if (harvestReady) {
       const harvestableValueLamports = valLamports(totalHarvestable, lst.mint)
@@ -1907,7 +1952,14 @@ export function planProfitableCranks(
           requiredKeeperAtas: [{ ata: keeperLstAta, mint: lst.mint, tokenProgram: TOKEN_2022_PROGRAM_ID }],
           isMaintenance: !prof.profitable,
           harvestableValueLamports,
+          collects: {
+            mint: lst.mint,
+            withheldIn: harvestSources,
+            balancesOf: [lstFeeAta, ...(mgrFeeEntry?.owner.equals(lst.address) ? [lst.managerFeeAccount] : [])],
+          },
         })
+      } else {
+        options.onWait?.({ kind: 'crank_harvest_and_burn', targetAccount: lst.address, reason: worthSoFar(totalHarvestable, lst.mint) })
       }
     }
 
@@ -2047,7 +2099,7 @@ export function planProfitableCranks(
     )
 
     // B1. disc 13 wrap_crank_harvest_and_burn (with v2.1 trailing [managedPair, pairAssetAta] + v2.0 fallback)
-    if (totalHarvestable >= vault.minHarvestThreshold && totalHarvestable > 0n) {
+    if ((options.valueLamports !== undefined || totalHarvestable >= vault.minHarvestThreshold) && totalHarvestable > 0n) {
       const harvestableValueLamports = valLamports(totalHarvestable, vault.wrappedMint)
       const bountyAtoms =
         vault.crankTipBps > 0
@@ -2092,7 +2144,10 @@ export function planProfitableCranks(
           requiredKeeperAtas: [{ ata: keeperWrappedAta, mint: vault.wrappedMint, tokenProgram: TOKEN_2022_PROGRAM_ID }],
           isMaintenance: !prof.profitable,
           harvestableValueLamports,
+          collects: { mint: vault.wrappedMint, withheldIn: harvestSources, balancesOf: [vault.feeVault] },
         })
+      } else {
+        options.onWait?.({ kind: 'wrap_crank_harvest_and_burn', targetAccount: vault.address, reason: worthSoFar(totalHarvestable, vault.wrappedMint) })
       }
     }
 
@@ -2394,6 +2449,7 @@ export function planProfitableCranks(
           rootUnderlying: safety.rootUnderlying,
           safetyReason: safety.reason,
           isMaintenance: true,
+          warmsAverage: needsTwapWarm,
         })
       }
     }
@@ -2520,12 +2576,34 @@ export function planProfitableCranks(
       }
     }
 
+    const poolSwapObstacle = (wp: DecodedOrcaWhirlpool, assetAtoms: bigint, allowanceBps: number): string | null =>
+      swapObstacle({
+        assetFeeBps,
+        torosolFeeBps: toroFeeBps,
+        poolFeeRate: wp.feeRate,
+        liveSqrtPriceX64: wp.sqrtPrice,
+        averageSqrtPriceX64: pairRefSp,
+        torosolIsA: pair.torosolIsA,
+        allowanceBps,
+        // Rough prices cannot tell whether a pool is cheap, only exact ones can.
+        lamportsGiven: options.valueLamports ? valLamports(assetAtoms, pair.assetMint) : 0n,
+        lamportsFromPool: valLamports(computePdaFloorValueInTorosol(assetAtoms, 0n, wp.sqrtPrice, pair.torosolIsA), TOROSOL_MINT),
+      })
+
     // C4. P1-4 disc 28 flush_protocol_sink (swaps pendingProtocolSinkAsset -> 100% burnt-toroSOL sink)
     if (wp && pair.pendingProtocolSinkAsset > 0n && allowWlMaintenance && safety.whitelisted && !twapGuardBlocked) {
       const sinkValueLamports = valLamports(pair.pendingProtocolSinkAsset, pair.assetMint)
-      if (sinkValueLamports >= txFee * 2n) {
+      const tollsBps = Math.floor(wp.feeRate / 100) + assetFeeBps + toroFeeBps
+      const sinkAllowanceBps = Math.min(1_500, tollsBps + 300)
+      const obstacle = poolSwapObstacle(
+        wp,
+        pair.pendingProtocolSinkAsset,
+        Math.min(sinkAllowanceBps, tollsBps + pair.maxSpotTwapDevBps),
+      )
+      if (sinkValueLamports >= txFee * 2n && obstacle !== null) {
+        options.onWait?.({ kind: 'flush_protocol_sink', targetAccount: pair.address, reason: obstacle })
+      } else if (sinkValueLamports >= txFee * 2n) {
         const aToB = !pair.torosolIsA
-        const sinkAllowanceBps = Math.min(1_500, Math.floor(wp.feeRate / 100) + assetFeeBps + toroFeeBps + 300)
         const minTorosolBurned = computeQuotedMinTorosolOut(
           pair.pendingProtocolSinkAsset,
           pairRefSp,
@@ -2591,7 +2669,19 @@ export function planProfitableCranks(
         const bountyLamports =
           pair.keeperBountyPoolTorosol > 0n ? valLamports(pair.keeperBountyPoolTorosol, TOROSOL_MINT) : 0n
         const prof = evaluateProfitability(bountyLamports, txFee, minProfit)
-        if (
+        // Mirrors `allowance_bps` of the wrapped branch, which is capped at 10%. LST pairs go through the
+        // stake pools instead of the Whirlpool, so neither tolls nor the pool's price are in their way.
+        const obstacle =
+          pair.pairKind === 1
+            ? poolSwapObstacle(
+                wp,
+                pair.pendingAddLiqAsset,
+                Math.min(1_000, Math.floor(wp.feeRate / 100) + assetFeeBps + toroFeeBps + 150),
+              )
+            : null
+        if (obstacle !== null) {
+          options.onWait?.({ kind: 'rebalance_inventory', targetAccount: pair.address, reason: obstacle })
+        } else if (
           (pair.keeperBountyPoolTorosol > 0n && prof.profitable) ||
           (allowWlMaintenance && safety.whitelisted && assetVal >= txFee * 2n)
         ) {
@@ -2629,7 +2719,8 @@ export function planProfitableCranks(
             safetyReason: safety.reason,
             requiredKeeperAtas: [{ ata: keeperTorosolAta, mint: TOROSOL_MINT, tokenProgram: TOKEN_2022_PROGRAM_ID }],
             isMaintenance: !(pair.keeperBountyPoolTorosol > 0n && prof.profitable),
-            harvestableValueLamports: assetVal,
+            // About half of the surplus is converted, the rest stays the coin it is.
+            harvestableValueLamports: (assetVal - toroVal) / 2n,
           })
         }
       }

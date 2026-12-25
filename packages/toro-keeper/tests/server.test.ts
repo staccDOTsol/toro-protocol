@@ -8,6 +8,7 @@ import { KeeperServer, KeeperSimulation, SCHEDULE, createKeyFile, readRecord, wr
 import { parseServerArgs } from '../src/server_cli.js'
 import { LIMITS, emptyRecord, noteCrank } from '../src/server_rules.js'
 import { FakeChain } from './fake_chain.js'
+import launch from './fixtures/launched_lst.json'
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -121,6 +122,61 @@ describe('new launches', () => {
     await rounds(31)
     expect(server.record.pools.some((p) => p.pool === pool)).toBe(true)
     expect(chain.sent).toEqual([])
+  })
+})
+
+/** A launched LST whose pool is up to date: 0.0992 SOL in it, 1.034 SOL each. */
+function launched() {
+  const all = setup()
+  all.chain.poolEpoch = 1124n
+  all.chain.launch()
+  all.chain.data(launch.pool).writeBigUInt64LE(1124n, 274)
+  const mint = new PublicKey(launch.mint)
+  return { ...all, mint, harvests: () => all.chain.sent.filter((t) => t.kinds.includes(2)) }
+}
+
+describe('harvests', () => {
+  const waits = (server: KeeperServer) => server.record.waiting.filter((w) => w.kind === 'crank_harvest_and_burn')
+
+  test('one that was just collected is not collected again, however old the list of holders is', async () => {
+    const { chain, server, rounds, mint, harvests } = launched()
+    const holder = chain.holder(mint, 75_635n)
+    await rounds(3)
+    expect(harvests().length).toBe(1)
+    // From then on nodes that do not know the harvest yet are not asked.
+    expect(chain.notBeforeSlot).toBe(chain.slot)
+    chain.withhold(holder, 4n)
+    await rounds(30)
+    expect(harvests().length).toBe(1)
+    expect(waits(server)).toEqual([{ kind: 'crank_harvest_and_burn', target: '8KEDGp', text: '4 lamports so far' }])
+  })
+
+  test('small amounts are not even simulated; they add up until they are worth ten network fees', async () => {
+    const { chain, server, rounds, mint, harvests } = launched()
+    const holder = chain.holder(mint, 30_000n)
+    await rounds(60)
+    expect(chain.simulated.filter((t) => t.kinds.includes(2))).toEqual([])
+    expect(waits(server)[0]!.text).toBe('31026 lamports so far')
+    chain.withhold(holder, 10_000n)
+    await rounds(20)
+    expect(harvests()).toEqual([])
+    chain.withhold(holder, 10_000n)
+    await rounds(20)
+    expect(harvests().length).toBe(1)
+    expect(server.record.daySpentLamports).toBe(5_000)
+    expect(waits(server)).toEqual([])
+  })
+
+  test('the rent of accounts a harvest has to open counts as well', async () => {
+    const { chain, server, rounds, mint, harvests } = launched()
+    chain.cost = (tx) => (tx.kinds.includes(2) ? 803_250 : 5_000)
+    const holder = chain.holder(mint, 500_000n)
+    await rounds(50)
+    expect(harvests()).toEqual([])
+    expect(waits(server)[0]!.text).toBe('costs 803250 lamports for 517105 lamports of value')
+    chain.withhold(holder, 1_100_000n)
+    await rounds(80)
+    expect(harvests().length).toBe(1)
   })
 })
 
@@ -246,27 +302,54 @@ describe('nodes', () => {
 })
 
 describe('levers', () => {
-  const lever = (n: number) => {
-    const target = Keypair.generate().publicKey
-    return {
-      kind: 'crank_wrap_fee_levers',
-      targetAccount: target,
-      instructions: [new TransactionInstruction({ programId: TORO_PROTOCOL_PROGRAM_ID, keys: [{ pubkey: target, isSigner: false, isWritable: true }], data: Buffer.from([n]) })],
+  const lever = (n: number, targetAccount = Keypair.generate().publicKey, kind = 'crank_wrap_fee_levers') => ({
+    kind,
+    targetAccount,
+    instructions: [new TransactionInstruction({ programId: TORO_PROTOCOL_PROGRAM_ID, keys: [{ pubkey: targetAccount, isSigner: false, isWritable: true }], data: Buffer.from([n]) })],
+  })
+  /** Three due levers, the first one of a launched LST. A run of it moves the LST's own toll by `stepBps`. */
+  const due = async (stepBps: number) => {
+    const all = launched()
+    all.chain.after = (tx) => {
+      const data = Buffer.from(all.chain.data(launch.launch))
+      if (tx.kinds.includes(101)) data.writeUInt16LE(data.readUInt16LE(412) + stepBps, 412)
+      return { [launch.launch]: data }
     }
+    const state = await (all.server as any).discover()
+    await all.rounds(1)
+    all.chain.sent.length = 0
+    const levers = [lever(101, new PublicKey(launch.launch), 'crank_lst_fee_lever'), lever(102), lever(103)]
+    const run = () => (all.server as any).levers(levers, state, (all.server as any).plannerOptions(state))
+    return { ...all, run }
   }
+
+  test('are not sent when they change nothing, or next to nothing', async () => {
+    for (const [stepBps, lamports] of [[0, 0], [5, 49_610]] as const) {
+      const { chain, server, run } = await due(stepBps)
+      await run()
+      await run()
+      expect(chain.sent).toEqual([])
+      expect((server as any).waiting.get('fee_levers:all').text).toBe(`3 levers, ${lamports} lamports so far`)
+    }
+  })
+
+  test('are sent when a fee moves on a reserve that makes it worth it', async () => {
+    const { chain, server, run } = await due(25)
+    await run()
+    expect(chain.sent.map((t) => t.kinds)).toEqual([[101, 102, 103]])
+    expect((server as any).waiting.has('fee_levers:all')).toBe(false)
+  })
+
   test('share one transaction; one that fails is left out and rests, the others still run', async () => {
-    const { chain, server, rounds } = setup()
-    chain.poolEpoch = 1124n
-    await rounds(1)
+    const { chain, server, run } = await due(25)
     chain.refuse = (tx) => {
       const at = tx.kinds.indexOf(102)
       return at < 0 ? null : { err: { InstructionError: [at, { Custom: 6019 }] }, logs: [`Program ${TORO_PROTOCOL_PROGRAM_ID.toBase58()} failed: custom program error: 0x1783`] }
     }
-    const levers = [101, 102, 103].map(lever)
-    await (server as any).levers(levers)
+    await run()
     expect(chain.sent.map((t) => t.kinds)).toEqual([[101, 103]])
     expect(server.record.errors.at(-1)!.text).toBe('toro 6019 FeeLeverLocked')
-    await (server as any).levers(levers)
+    await run()
     expect(chain.sent.map((t) => t.kinds)).toEqual([[101, 103], [101, 103]])
   })
 })

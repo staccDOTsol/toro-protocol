@@ -34,9 +34,16 @@ describe('what the server may send', () => {
 })
 
 describe('costVerdict', () => {
-  test('plain cranks have to be cheap', () => {
-    expect(costVerdict('fee_levers', 5_000n, undefined, 0n)).toBeNull()
-    expect(costVerdict('fee_levers', 800_000n, undefined, 0n)).toContain('moves no value')
+  test('only epoch updates go without a value, and they have to be cheap', () => {
+    expect(costVerdict('epoch_update', 5_000n, 0n, 0n)).toBeNull()
+    expect(costVerdict('epoch_update', 800_000n, 0n, 0n)).toContain('too much')
+    for (const kind of ['fee_levers', 'supply_sync', 'crank_harvest_and_burn', 'crank_60_40']) {
+      expect(costVerdict(kind, 5_000n, 0n, 0n)).toBe('only moves 0 lamports so far')
+    }
+  })
+  test('the dust of the first evening stays where it is (coins and lamports as seen on mainnet)', () => {
+    for (const lamports of [21_802n, 1_776n, 9n, 13n, 2n, 1n, 760n]) expect(costVerdict('crank_harvest_and_burn', 5_000n, lamports, 0n)).toContain('so far')
+    expect(costVerdict('crank_harvest_and_burn', 5_000n, 176_512n, 0n)).toBeNull()
   })
   test('cranks that move value must move ten network fees and at least twice what they cost', () => {
     expect(costVerdict('crank_harvest_and_burn', 5_000n, LIMITS.worthwhileLamports, 0n)).toBeNull()
@@ -49,8 +56,8 @@ describe('costVerdict', () => {
   })
   test('the daily limit stops everything but epoch updates', () => {
     expect(costVerdict('crank_60_40', 5_000n, 1_000_000n, LIMITS.dailyLamports)).toBe('daily limit reached')
-    expect(costVerdict('epoch_update', 5_000n, undefined, LIMITS.dailyLamports)).toBeNull()
-    expect(costVerdict('epoch_update', LIMITS.anyCostLamports + 1n, undefined, 0n)).toContain('more than the limit')
+    expect(costVerdict('epoch_update', 5_000n, 0n, LIMITS.dailyLamports)).toBeNull()
+    expect(costVerdict('epoch_update', LIMITS.anyCostLamports + 1n, 0n, 0n)).toContain('more than the limit')
   })
 })
 
@@ -117,6 +124,7 @@ describe('explainFailure', () => {
     expect(say(TORO_PROTOCOL_PROGRAM_ID, 6036)).toBe('toro 6036 InvalidAccountOwner')
     expect(say(ORCA_WHIRLPOOL_PROGRAM_ID, 6036)).toBe('orca 6036 AmountOutBelowMinimum')
     expect(say(TOROSOL_STAKE_POOL_PROGRAM, 17)).toBe('stake pool 17 StakeListAndPoolOutOfDate')
+    expect(say(TOROSOL_STAKE_POOL_PROGRAM, 28)).toBe('stake pool 28 WithdrawalTooSmall')
   })
   test('falls back to the plain error', () => {
     expect(explainFailure('AccountNotFound', [], TORO_PROTOCOL_PROGRAM_ID, [])).toBe('AccountNotFound')
@@ -162,7 +170,9 @@ describe('record and status', () => {
     noteCrank(r, { kind: 'fee_levers', target: '11 levers', signature: 'abcdefghijklmnopqrstuvwxyz', costLamports: 5_000n }, now - 60_000)
     noteError(r, { kind: 'crank_60_40', target: 'old', text: 'old' }, now - 2 * HOUR)
     noteError(r, { kind: 'crank_60_40', target: '8sWLmr', text: 'toro 6006 Unauthorized' }, now - 60_000)
+    r.waiting = [{ kind: 'crank_harvest_and_burn', target: 'JAhqoP', text: '401 lamports so far' }]
     const text = formatStatus(r, now)
+    expect(text).toMatch(/waiting: 1\n +crank_harvest_and_burn +JAhqoP +401 lamports so far/)
     expect(text).toContain('0.098000 SOL (works above 0.020000)')
     expect(text).toMatch(/toroSOL +updated in epoch 1123 {2}<- DUE/)
     expect(text).toContain('by this keeper 2 h ago')

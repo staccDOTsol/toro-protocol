@@ -81,6 +81,7 @@ export class RpcPool {
   private running = 0
   private readonly waiting: Array<() => void> = []
   private highestSlot = 0
+  private oldestUsefulSlot = 0
   private nextId = 1
 
   constructor(options: RpcPoolOptions) {
@@ -253,6 +254,9 @@ export class RpcPool {
           return fault(`${this.highestSlot - slot} slots behind`, 120_000, 'node')
         }
         this.highestSlot = Math.max(this.highestSlot, slot)
+        if (slot < this.oldestUsefulSlot) {
+          return fault(`does not know our last transaction yet (${this.oldestUsefulSlot - slot} slots)`, growing(2_000, 30_000), 'node')
+        }
       }
       node.ok += 1
       node.failures = 0
@@ -260,6 +264,14 @@ export class RpcPool {
     } finally {
       this.leave()
     }
+  }
+
+  /**
+   * From now on only answers from this slot or later count. Called with the slot of every transaction that
+   * landed: a node that is a few blocks behind would still show the fees that were just collected.
+   */
+  notBefore(slot: number): void {
+    this.oldestUsefulSlot = Math.max(this.oldestUsefulSlot, Math.min(slot, this.highestSlot))
   }
 
   /** Rests the first node in line. The caller knows its answers are no good, e.g. because its clock stands still. */

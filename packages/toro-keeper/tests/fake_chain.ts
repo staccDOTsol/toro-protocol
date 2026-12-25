@@ -12,8 +12,8 @@ export interface FakeTransaction {
   payer: string
   signature: string
   signed: boolean
-  /** Program and first data byte of every instruction. */
-  steps: Array<{ program: string; kind: number }>
+  /** Program, first data byte and accounts of every instruction. */
+  steps: Array<{ program: string; kind: number; accounts: string[] }>
   kinds: number[]
   hasPriorityFee: boolean
 }
@@ -33,8 +33,9 @@ export function readTransaction(base64: string): FakeTransaction {
   at += 4 * heads.length
   const steps = heads.map((h) => {
     const kind = wire[at + h.accounts] ?? -1
+    const accounts = [...wire.subarray(at, at + h.accounts)].map((i) => addresses[i]!)
     at += h.accounts + h.data
-    return { program: h.program, kind }
+    return { program: h.program, kind, accounts }
   })
   const signed = wire.subarray(wire.length - 64 * head.numSigners).some((b) => b !== 0)
   return { payer: head.feePayer, signature: head.firstSignature, signed, steps, kinds: steps.map((s) => s.kind), hasPriorityFee }
@@ -56,13 +57,18 @@ export class FakeChain {
   onLanding: () => void = () => {}
   offline = new Set<string>()
   launched = false
+  /** What the accounts look like after a simulated transaction, where it changes them. */
+  after: (tx: FakeTransaction) => Record<string, Buffer> = () => ({})
+  /** The nodes answer for the block of the last transaction or later. */
+  notBeforeSlot = 0
   /** Coins of the second wrap program: registry account and the wrapped mint. */
   readonly navCoins: Array<{ registry: PublicKey; mint: PublicKey; feeAccount: PublicKey; authority: PublicKey }> = []
   readonly simulated: FakeTransaction[] = []
   readonly sent: FakeTransaction[] = []
   readonly rested: string[] = []
   readonly lines: string[] = []
-  private readonly landed = new Set<string>()
+  private readonly landed = new Map<string, number>()
+  private readonly holders = new Set<string>()
   private readonly accounts = new Map<string, { owner: string; lamports: number; data: Buffer }>()
 
   constructor(readonly keeper: PublicKey, balance: number) {
@@ -85,6 +91,31 @@ export class FakeChain {
     this.put(new PublicKey(launch.validatorList), launch.poolProgram, Buffer.from(launch.listData, 'base64'))
     this.put(new PublicKey(launch.mint), TOKEN_2022_PROGRAM_ID.toBase58(), Buffer.from(launch.mintData, 'base64'))
     return new PublicKey(launch.pool)
+  }
+
+  /** A token account in which transfer fees wait. */
+  holder(mint: PublicKey, withheld: bigint): PublicKey {
+    const address = new PublicKey(Buffer.alloc(32, 40 + this.holders.size))
+    const data = Buffer.alloc(178)
+    mint.toBuffer().copy(data, 0)
+    data[108] = 1
+    data[165] = 2
+    data.writeUInt16LE(2, 166)
+    data.writeUInt16LE(8, 168)
+    this.put(address, TOKEN_2022_PROGRAM_ID.toBase58(), data)
+    this.holders.add(address.toBase58())
+    this.withhold(address, withheld)
+    return address
+  }
+
+  /** A transfer to this account pays its toll. */
+  withhold(holder: PublicKey, atoms: bigint): void {
+    const { data } = this.accounts.get(holder.toBase58())!
+    data.writeBigUInt64LE(data.readBigUInt64LE(170) + atoms, 170)
+  }
+
+  data(key: PublicKey | string): Buffer {
+    return this.accounts.get(String(key))!.data
   }
 
   /** Somebody wraps a new coin with the second wrap program. */
@@ -145,6 +176,12 @@ export class FakeChain {
       case 'getProgramAccounts':
         if (params[0] === NAV_WRAP_PROGRAM_ID.toBase58()) return this.navCoins.map((c) => ({ pubkey: c.registry.toBase58(), account: this.read(c.registry.toBase58()) }))
         if (params[0] === TOKEN_2022_PROGRAM_ID.toBase58()) {
+          const mint = params[1]?.filters?.find((f: any) => f.memcmp?.offset === 0)?.memcmp.bytes
+          if (mint) {
+            return [...this.holders]
+              .filter((h) => new PublicKey(this.data(h).subarray(0, 32)).toBase58() === mint)
+              .map((h) => ({ pubkey: h, account: this.read(h) }))
+          }
           const owner = params[1]?.filters?.find((f: any) => f.memcmp?.offset === 32)?.memcmp.bytes
           return this.navCoins
             .filter((c) => c.authority.toBase58() === owner)
@@ -162,18 +199,23 @@ export class FakeChain {
       case 'getLatestBlockhash':
         return { context, value: { blockhash: this.blockhash(), lastValidBlockHeight: this.height + 150 } }
       case 'getSignatureStatuses':
-        return { context, value: params[0].map((s: string) => (this.landed.has(s) ? { err: null, confirmationStatus: 'confirmed' } : null)) }
+        return { context, value: params[0].map((s: string) => (this.landed.has(s) ? { slot: this.landed.get(s), err: null, confirmationStatus: 'confirmed' } : null)) }
       case 'simulateTransaction': {
         const tx = readTransaction(params[0])
         this.simulated.push(tx)
         const refusal = this.refuse(tx)
+        const changed = refusal ? {} : this.after(tx)
         return {
           context,
           value: {
             err: refusal?.err ?? null,
             logs: refusal?.logs ?? [],
             unitsConsumed: 40_000,
-            accounts: [{ lamports: refusal ? this.balance : this.balance - this.cost(tx), owner: '', data: ['', 'base64'] }],
+            accounts: params[1].accounts.addresses.map((key: string) => {
+              if (key === this.keeper.toBase58()) return { lamports: refusal ? this.balance : this.balance - this.cost(tx), owner: '', data: ['', 'base64'] }
+              const now = this.read(key)
+              return now && changed[key] ? { ...now, data: [changed[key]!.toString('base64'), 'base64'] } : now
+            }),
           },
         }
       }
@@ -187,8 +229,13 @@ export class FakeChain {
     if (this.sent.some((s) => s.signature === tx.signature)) return { accepted: 1, error: null }
     this.sent.push(tx)
     if (this.lands) {
-      this.landed.add(tx.signature)
+      this.slot += 3
+      this.landed.set(tx.signature, this.slot)
       this.balance -= this.cost(tx)
+      for (const [key, data] of Object.entries(this.after(tx))) data.copy(this.data(key))
+      for (const step of tx.steps.filter((s) => s.program === launch.program && s.kind === 2)) {
+        for (const key of step.accounts.filter((a) => this.holders.has(a))) this.data(key).writeBigUInt64LE(0n, 170)
+      }
       if (tx.steps.some((s) => s.program === fixture.program && s.kind === 7)) {
         const pool = this.accounts.get(fixture.pool)!.data
         pool.writeBigUInt64LE(this.epoch, 274)
@@ -207,6 +254,7 @@ export class FakeChain {
     return new Response(JSON.stringify({ jsonrpc: '2.0', id, result: await this.call(method, params) }))
   }
 
+  readonly notBefore = (slot: number) => void (this.notBeforeSlot = Math.max(this.notBeforeSlot, slot))
   readonly health = () => []
   readonly restFirst = (reason: string) => void this.rested.push(reason)
 

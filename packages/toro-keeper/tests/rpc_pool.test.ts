@@ -117,6 +117,26 @@ describe('RpcPool', () => {
     expect((await pool.call('getBalance')).value).toBe('b')
   })
 
+  test('after a transaction only nodes that know it count, and one that catches up is asked again', async () => {
+    let slotA = 5_000
+    const { pool, wait } = setup({ 'a.test': () => good('a', slotA), 'b.test': () => good('b', 5_008) })
+    pool.restFirst('test', 1_000)
+    expect((await pool.call('getBalance')).value).toBe('b')
+    pool.notBefore(5_005)
+    wait(1_001)
+    expect((await pool.call('getBalance')).value).toBe('b')
+    slotA = 5_006
+    wait(2_001)
+    expect((await pool.call('getBalance')).value).toBe('a')
+  })
+
+  test('a slot nobody has seen yet does not shut out every node', async () => {
+    const { pool } = setup({ 'a.test': () => good('a', 5_000) })
+    await pool.call('getBalance')
+    pool.notBefore(9_000)
+    expect((await pool.call('getBalance')).value).toBe('a')
+  })
+
   test('broadcast asks every node and is happy with one', async () => {
     const { pool, asked } = setup({
       'a.test': () => error(-32602, 'cannot deserialize transaction'),

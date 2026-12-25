@@ -5,6 +5,8 @@ import {
   createAssociatedTokenAccountIdempotentInstruction,
   createHarvestWithheldTokensToMintInstruction,
   getAssociatedTokenAddressSync,
+  getTransferFeeAmount,
+  unpackAccount,
 } from '@solana/spl-token'
 import {
   TOKEN_2022_PROGRAM_ID,
@@ -74,13 +76,15 @@ import {
   type ValidatorEntry,
 } from './stake_pool.js'
 import { compileAndSignTransactionV1, compileMessageV1, unsignedTransactionV1 } from './txv1.js'
+import { SOL_USDC_POOL, backingLamports, leverShiftBps, readSolUsdcPrice } from './worth.js'
 
 // =============================================================================
 // Server keeper: all permissionless maintenance for toroSOL and what was launched on it
 //
 // Every minute one cheap read tells epoch, balance and the state of all stake pools; epoch
 // updates come first. Every five minutes the whole protocol is read and planned. A transaction
-// is only signed after the same message went through a simulation, and only if it is worth it.
+// is only signed after the same message went through a simulation, and only if what it moves is
+// worth more than what it costs. Until then small amounts stay where they are and add up.
 // Below the floor nothing is signed at all.
 // =============================================================================
 
@@ -101,7 +105,8 @@ export const SCHEDULE = {
   navWrapRegistryMs: 30 * MINUTE,
   navWrapFeesMs: HOUR,
   rangeMs: 24 * HOUR,
-  unpricedMs: 24 * HOUR,
+  /** Simulated fine but not worth its cost: looked at again after this time. */
+  notWorthItMs: HOUR,
 }
 
 /** The operator's burn loop starts at this many withheld toroSOL atoms. */
@@ -109,10 +114,6 @@ const BURN_LOOP_MIN_ATOMS = 32_000n
 const TOROSOL_HARVEST_MAX_SOURCES = 24
 const MAX_JOBS_PER_ROUND = 12
 const MAX_UNITS = 1_400_000
-/** Deliberately high: USD fees then look small, so without a real price the keeper rather waits. */
-const FALLBACK_SOL_USD = 300
-/** What the planner may assume for coins without a price; the server spaces those cranks by time. */
-const UNPRICED_VALUE = 100_000n
 
 /**
  * Launched under programs that no longer exist. Nobody can crank their levers, harvests or pairs any
@@ -123,7 +124,11 @@ export const CLOSED_PROGRAM_POOLS: ReadonlyArray<{ name: string; pool: string }>
   { name: 'stacc (closed)', pool: '3xuoskUu4hoQXeokyzn7XhtzRFJaJGCKKn1DG9dxDxwB' },
 ]
 
-const KNOWN_ROOTS = new Set(['usd_stable', 'torosol', 'sol', 'sol_lst', 'canonical_launched_lst'])
+interface Account {
+  owner: PublicKey
+  data: Buffer
+  lamports: number
+}
 
 interface Job {
   kind: string
@@ -134,7 +139,7 @@ interface Job {
   /** Tried in order; the first one that simulates cleanly is sent. */
   variants: TransactionInstruction[][]
   extraSigners?: Keypair[]
-  /** Undefined: the transaction moves no value and must be cheap. */
+  /** What the transaction moves. Epoch updates have none; anything else without one is not sent. */
   valueLamports?: bigint
 }
 
@@ -160,10 +165,12 @@ interface Simulation {
   logs: string[]
   units: number
   payerLamports: bigint | null
+  /** The accounts asked for, as they are after the transaction. */
+  after: Array<Buffer | null>
 }
 
 export interface KeeperServerOptions {
-  pool: Pick<RpcPool, 'call' | 'broadcast' | 'fetch' | 'health' | 'restFirst'>
+  pool: Pick<RpcPool, 'call' | 'broadcast' | 'fetch' | 'health' | 'restFirst' | 'notBefore'>
   /** Missing in simulation mode: then nothing can be signed. */
   keypair?: Keypair
   /** Whose balance pays; the keeper's own address except in simulation mode. */
@@ -174,11 +181,19 @@ export interface KeeperServerOptions {
   now?: () => number
   sleep?: (ms: number) => Promise<void>
   log?: (line: string) => void
-  /** SOL price in USD, only used to judge whether USD fees are worth a transaction. */
-  fetchSolUsd?: () => Promise<number | null>
 }
 
 const short = (key: PublicKey | string) => String(key).slice(0, 6)
+
+/** Transfer fees that wait in a token account. */
+function withheldIn(address: PublicKey, account: Account | null | undefined): bigint {
+  if (!account) return 0n
+  try {
+    return getTransferFeeAmount(unpackAccount(address, { ...account, executable: false }, TOKEN_2022_PROGRAM_ID))?.withheldAmount ?? 0n
+  } catch {
+    return 0n
+  }
+}
 
 export class KeeperServer {
   readonly record: KeeperRecord
@@ -191,7 +206,6 @@ export class KeeperServer {
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly log: (line: string) => void
-  private readonly fetchSolUsd: () => Promise<number | null>
   private readonly backoff = new Backoff()
   private readonly cache: DiscoveryCache = createDiscoveryCache({
     programGpaTtlMs: 5 * MINUTE,
@@ -207,8 +221,9 @@ export class KeeperServer {
   protected networkEpoch = 0n
   private nextPlanAt = 0
   private nextNavRegistryAt = 0
-  private solUsd: number | undefined
-  private solUsdAt = 0
+  /** Square root price of SOL in USDC. Without it nothing in dollars can be valued. */
+  private solUsdc: bigint | null = null
+  private readonly waiting = new Map<string, { kind: string; target: string; text: string; until: number }>()
   private priorityFeeLamports = 0
   private lastNote = new Map<string, number>()
   private quietRounds = 0
@@ -225,7 +240,6 @@ export class KeeperServer {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
     const log = options.log ?? console.log
     this.log = (line) => log(plainText(line))
-    this.fetchSolUsd = options.fetchSolUsd ?? (async () => null)
     this.connection = new Connection('http://rpc-pool.invalid', {
       commitment: 'confirmed',
       disableRetryOnRateLimit: true,
@@ -325,7 +339,7 @@ export class KeeperServer {
       ...this.launchedLsts.map((lst) => ({ name: short(lst.mint), address: lst.stakePool, lst: lst as DecodedLaunchedLst | undefined })),
       ...CLOSED_PROGRAM_POOLS.map((p) => ({ name: p.name, address: new PublicKey(p.pool), lst: undefined })),
     ]
-    const first = await this.accounts([SYSVAR_CLOCK_PUBKEY, SYSVAR_EPOCH_REWARDS_PUBKEY, this.payer, ...pools.map((p) => p.address)])
+    const first = await this.accounts([SYSVAR_CLOCK_PUBKEY, SYSVAR_EPOCH_REWARDS_PUBKEY, this.payer, SOL_USDC_POOL, ...pools.map((p) => p.address)])
     if (!first[0] || !first[1]) throw new Error('the node did not return the clock')
     const clock = decodeClock(first[0].data)
     const lagSeconds = Math.round(this.now() / 1000) - Number(clock.unixTimestamp)
@@ -333,8 +347,9 @@ export class KeeperServer {
       this.pool.restFirst(`its clock is ${lagSeconds} s old`, 2 * MINUTE)
       throw new Error(`the node's clock is ${lagSeconds} s old`)
     }
+    this.solUsdc = readSolUsdcPrice(first[3])
     const views = pools.flatMap((p, i) => {
-      const account = first[3 + i]
+      const account = first[4 + i]
       if (!account) return []
       try {
         return [{ ...p, view: decodeStakePool(p.address, account.owner, account.data) }]
@@ -358,8 +373,8 @@ export class KeeperServer {
     }
   }
 
-  private async accounts(keys: PublicKey[]): Promise<Array<{ owner: PublicKey; data: Buffer; lamports: number } | null>> {
-    const out: Array<{ owner: PublicKey; data: Buffer; lamports: number } | null> = []
+  private async accounts(keys: PublicKey[]): Promise<Array<Account | null>> {
+    const out: Array<Account | null> = []
     for (let i = 0; i < keys.length; i += 100) {
       const part = await this.pool.call('getMultipleAccounts', [
         keys.slice(i, i + 100).map((k) => k.toBase58()),
@@ -392,19 +407,9 @@ export class KeeperServer {
     return state
   }
 
-  private async plannerOptions(state: DiscoveredProtocolState): Promise<PlannerOptions> {
-    if (this.now() - this.solUsdAt > 30 * MINUTE) {
-      const price = await this.fetchSolUsd().catch(() => null)
-      if (price !== null) {
-        this.solUsd = price
-        this.solUsdAt = this.now()
-      } else {
-        this.noteRarely('price', HOUR, `no SOL price, using ${this.solUsd ?? FALLBACK_SOL_USD} USD`)
-      }
-    }
-    const toro = state.stakePoolStates?.get(TOROSOL_STAKE_POOL.toBase58())
-    const nav = toro && toro.poolTokenSupply > 0n ? Number(toro.totalLamports) / Number(toro.poolTokenSupply) : 1
-    // Coins on top of any harmless token get the same upkeep as the well known ones.
+  private plannerOptions(state: DiscoveredProtocolState): PlannerOptions {
+    // Coins on top of any harmless token are looked after too. Without a value their fees wait, but their
+    // levers go along with those of other coins.
     const extraWhitelist = new Set<string>()
     for (const vault of state.wrapVaults) {
       const report = checkUnderlyingSafety(vault.wrappedMint, state)
@@ -412,10 +417,9 @@ export class KeeperServer {
     }
     return {
       keeper: this.payer,
-      solUsd: this.solUsd ?? FALLBACK_SOL_USD,
-      torosolNavSol: nav,
+      valueLamports: (atoms, mint) => backingLamports(atoms, mint, state, this.solUsdc),
+      onWait: (wait) => this.noteWait(wait.kind, this.nameOf(wait.targetAccount, state), wait.reason),
       extraWhitelist,
-      unpricedValueLamports: UNPRICED_VALUE,
       allowWlMaintenanceCranks: true,
       enableV21Extensions: true,
       leversDuringPendingFeeChange: true,
@@ -471,13 +475,11 @@ export class KeeperServer {
   private async supplySyncs(probe: Probe): Promise<void> {
     for (const pool of probe.pools) {
       if (pool.view.lastUpdateEpoch < probe.epoch || pool.view.poolTokenSupply <= pool.mintSupply) continue
-      const drift = pool.view.poolTokenSupply - pool.mintSupply
-      const value = pool.view.poolTokenSupply > 0n ? (drift * pool.view.totalLamports) / pool.view.poolTokenSupply : 0n
+      const worth = (atoms: bigint) => (atoms * pool.view.totalLamports) / pool.view.poolTokenSupply
+      const value = worth(pool.view.poolTokenSupply - pool.mintSupply)
       const timer = `sync:${pool.view.address.toBase58()}`
-      const burnWaits =
-        pool.name === 'toroSOL' &&
-        (this.record.coverage.torosolWithheldAtoms ?? 0) >= Number(BURN_LOOP_MIN_ATOMS) &&
-        this.due(timer, SCHEDULE.burnReadySyncMs)
+      const feesWaiting = pool.name === 'toroSOL' ? BigInt(this.record.coverage.torosolWithheldAtoms ?? 0) : 0n
+      const burnWaits = feesWaiting >= BURN_LOOP_MIN_ATOMS && this.due(timer, SCHEDULE.burnReadySyncMs)
       if (!burnWaits && !(value >= LIMITS.worthwhileLamports && this.due(timer, SCHEDULE.supplySyncMs))) continue
       const own = this.epochCrank(pool, probe)
       const direct = [buildUpdateStakePoolBalanceIx(pool.view)]
@@ -486,6 +488,7 @@ export class KeeperServer {
         target: pool.name,
         key: timer,
         variants: own ? [[own], direct] : [direct],
+        valueLamports: burnWaits ? value + worth(feesWaiting) : value,
       })
       if (done) this.record.timers[timer] = this.now()
     }
@@ -497,7 +500,11 @@ export class KeeperServer {
 
   private async fullPlan(): Promise<void> {
     const state = await this.discover()
-    const options = await this.plannerOptions(state)
+    const options = this.plannerOptions(state)
+    // This plan says anew what waits, except for what rests until a certain time.
+    for (const [key, wait] of this.waiting) {
+      if ((SERVER_KINDS as ReadonlySet<string>).has(wait.kind) && wait.until <= this.now()) this.waiting.delete(key)
+    }
     const actions = planProfitableCranks(state, options).filter((a) => SERVER_KINDS.has(a.kind))
     let jobs = 0
     for (const action of actions) {
@@ -506,20 +513,22 @@ export class KeeperServer {
       const job = await this.jobFor(action, state, options)
       if (!job) continue
       jobs += 1
-      await this.step(action.kind, async () => void (await this.execute(job)))
+      await this.step(action.kind, async () => {
+        const done = await this.execute(job)
+        // What the list of holders says about this coin is no longer true.
+        if (done && action.collects) this.cache.invalidateWithheldMint(action.collects.mint.toBase58())
+      })
       if (action.kind === 'recenter_to_floor' || action.kind === 'rebalance_range') this.record.timers[job.key] = this.now()
-      else if (this.isUnpriced(action, state)) this.record.timers[job.key] = this.now()
     }
     await this.step('torosol_harvest', () => this.torosolHarvest(state, options))
     await this.step('nav_wrap_crank_fees', () => this.navWraps(state, options))
     if (this.due('levers', SCHEDULE.leversMs)) {
       this.record.timers.levers = this.now()
-      await this.step('fee_levers', () => this.levers(actions.filter((a) => LEVER_KINDS.has(a.kind))))
+      await this.step('fee_levers', () => this.levers(actions.filter((a) => LEVER_KINDS.has(a.kind)), state, options))
     }
   }
 
-  private mintOf(action: PlannedCrankAction, state: DiscoveredProtocolState): PublicKey | null {
-    const at = action.targetAccount
+  private mintOf(at: PublicKey, state: DiscoveredProtocolState): PublicKey | null {
     return (
       state.launchedLsts.find((l) => l.address.equals(at))?.mint ??
       state.wrapVaults.find((v) => v.address.equals(at))?.wrappedMint ??
@@ -528,9 +537,27 @@ export class KeeperServer {
     )
   }
 
-  private isUnpriced(action: PlannedCrankAction, state: DiscoveredProtocolState): boolean {
-    const mint = this.mintOf(action, state)
-    return mint !== null && !KNOWN_ROOTS.has(checkUnderlyingSafety(mint, state).category)
+  private nameOf(at: PublicKey, state: DiscoveredProtocolState): string {
+    const mint = this.mintOf(at, state)
+    return mint ? short(mint) : 'protocol'
+  }
+
+  /** What a planned crank moves, in lamports. */
+  private async worthOf(action: PlannedCrankAction, state: DiscoveredProtocolState, options: PlannerOptions): Promise<bigint> {
+    if (action.kind === 'recenter_to_floor' || action.kind === 'rebalance_range') {
+      const pair = state.managedPairs.find((p) => p.address.equals(action.targetAccount))
+      return pair ? this.positionValue(pair.position.toBase58(), state, options) : 0n
+    }
+    const from = action.collects
+    if (!from) return action.harvestableValueLamports ?? 0n
+    // A harvest is measured right before it runs: the list of holders it was planned from can be a quarter
+    // of an hour old, and what it says may have been collected since.
+    const accounts = await this.accounts([from.mint, ...from.withheldIn, ...from.balancesOf])
+    const mint = accounts[0] ? buildMintWithheldSummaryFromAccount(from.mint, accounts[0], []) : null
+    if (!mint) return 0n
+    const fees = from.withheldIn.reduce((sum, address, i) => sum + withheldIn(address, accounts[1 + i]), mint.mintWithheld)
+    const balances = accounts.slice(1 + from.withheldIn.length).map((a) => (a && a.data.length >= 72 ? a.data.readBigUInt64LE(64) : 0n))
+    return valueAtomsInLamports(balances.reduce((sum, b) => sum + b, fees), from.mint, state, options)
   }
 
   /** Turns a planned action into something that can be sent by a keeper without token accounts. */
@@ -539,12 +566,16 @@ export class KeeperServer {
     state: DiscoveredProtocolState,
     options: PlannerOptions,
   ): Promise<Job | null> {
-    const mint = this.mintOf(action, state)
+    const target = this.nameOf(action.targetAccount, state)
     const key = `${action.kind}:${action.targetAccount.toBase58()}`
     const isRange = action.kind === 'recenter_to_floor' || action.kind === 'rebalance_range'
     if (this.backoff.isWaiting(key, this.now())) return null
     if (isRange && !this.due(key, SCHEDULE.rangeMs)) return null
-    if (this.isUnpriced(action, state) && !this.due(key, SCHEDULE.unpricedMs)) return null
+    const valueLamports = await this.worthOf(action, state, options)
+    if (valueLamports < LIMITS.worthwhileLamports) {
+      this.noteWait(action.kind, target, `${valueLamports} lamports so far`)
+      return null
+    }
 
     let variants = [action.instructions, ...(action.v20FallbackInstructions ? [action.v20FallbackInstructions] : [])]
     const creations: TransactionInstruction[] = []
@@ -578,24 +609,17 @@ export class KeeperServer {
       else creations.push(createAta(this.payer, need.mint))
     }
 
-    let valueLamports = action.harvestableValueLamports
-    if (isRange) {
+    if (isRange && action.newTickRange) {
       const pair = state.managedPairs.find((p) => p.address.equals(action.targetAccount))!
-      valueLamports = this.positionValue(pair.position.toBase58(), state, options)
-      if (action.newTickRange) creations.push(...(await this.missingTickArrays(pair, action.newTickRange)))
-    } else if (action.kind === 'flush_wsol_protocol_fees') {
-      const vault = state.wrapVaults.find((v) => v.address.equals(action.targetAccount))
-      valueLamports = vault ? (state.tokenBalances.get(vault.protocolFeeTreasury.toBase58())?.amount ?? 0n) : 0n
-    } else if (action.kind === 'flush_router_fee_vault_to_sink') {
-      valueLamports = (state.routerFeeVaultLamports ?? 0n) - (state.routerFeeVaultRentExemptLamports ?? 0n)
+      creations.push(...(await this.missingTickArrays(pair, action.newTickRange)))
     }
     return {
       kind: action.kind,
-      target: mint ? short(mint) : 'protocol',
+      target,
       key,
       variants: variants.map((v) => [...creations, ...v]),
       extraSigners: action.extraSigners,
-      valueLamports: valueLamports ?? LIMITS.worthwhileLamports,
+      valueLamports,
     }
   }
 
@@ -636,6 +660,8 @@ export class KeeperServer {
     this.record.coverage.torosolWithheldAtoms = Number((summary?.mintWithheld ?? 0n) + total(all))
     const sources = all.slice(0, TOROSOL_HARVEST_MAX_SOURCES)
     const value = valueAtomsInLamports(total(sources), TOROSOL_MINT, state, options)
+    const tooLittle = sources.length > 0 && value < LIMITS.worthwhileLamports
+    this.noteWait('torosol_harvest', 'toroSOL', tooLittle ? `${value} lamports so far` : null)
     if (value < LIMITS.worthwhileLamports) return
     await this.execute({
       kind: 'torosol_harvest',
@@ -669,26 +695,28 @@ export class KeeperServer {
       if (!this.due(readTimer, SCHEDULE.navWrapFeesMs)) continue
       this.record.timers[readTimer] = this.now()
       const fees = await readNavWrapFees(this.connection, coin)
-      if (!fees || fees.pending < 2n) continue
-      const priced = KNOWN_ROOTS.has(checkUnderlyingSafety(coin.unwrappedMint, state).category)
-      const crankTimer = `nav_wrap_crank_fees:${coin.address.toBase58()}`
-      const value = priced ? valueAtomsInLamports(navWrapBurnValue(fees), coin.unwrappedMint, state, options) : LIMITS.worthwhileLamports
+      if (!fees) continue
+      const target = short(coin.wrappedMint)
+      const value = valueAtomsInLamports(navWrapBurnValue(fees), coin.unwrappedMint, state, options)
+      const tooLittle = fees.pending > 0n && value < LIMITS.worthwhileLamports
+      this.noteWait('nav_wrap_crank_fees', target, tooLittle ? `${value} lamports so far` : null)
       if (value < LIMITS.worthwhileLamports) continue
-      // Without a price: once a day, and only when a ten-thousandth of the supply has come together.
-      if (!priced && (fees.pending * 10_000n < fees.supply || !this.due(crankTimer, SCHEDULE.unpricedMs))) continue
-      const done = await this.execute({
+      await this.execute({
         kind: 'nav_wrap_crank_fees',
-        target: short(coin.wrappedMint),
-        key: crankTimer,
+        target,
+        key: `nav_wrap_crank_fees:${coin.address.toBase58()}`,
         variants: [[buildNavWrapCrankFeesIx(coin, fees.sources.map((s) => s.address))]],
         valueLamports: value,
       })
-      if (done) this.record.timers[crankTimer] = this.now()
     }
   }
 
-  /** All due levers in as few transactions as possible. One that fails is left out, the others still run. */
-  private async levers(actions: PlannedCrankAction[]): Promise<void> {
+  /**
+   * All due levers in as few transactions as possible. One that fails is left out, the others still run.
+   * A batch is sent when the fees it moves and the price moves it writes down are worth it together.
+   */
+  private async levers(actions: PlannedCrankAction[], state: DiscoveredProtocolState, options: PlannerOptions): Promise<void> {
+    this.noteWait('fee_levers', 'all', null)
     const items = actions
       .filter((a) => !this.backoff.isWaiting(`${a.kind}:${a.targetAccount.toBase58()}`, this.now()))
       .map((action) => ({
@@ -701,10 +729,15 @@ export class KeeperServer {
       let live = batch
       while (live.length > 0 && !this.stopped) {
         const instructions = live.flatMap((i) => i.instructions)
-        const sim = await this.simulate(instructions)
+        // The account that shows what a crank did: the coin's record, for a pair its pool.
+        const shown = live.map(({ action: { targetAccount: at } }) => state.managedPairs.find((p) => p.address.equals(at))?.whirlpool ?? at)
+        const before = await this.accounts(shown)
+        const sim = await this.simulate(instructions, shown)
         const index = failedInstructionIndex(sim.err)
         if (sim.err === null) {
-          await this.execute({ kind: 'fee_levers', target: `${live.length} levers`, key: 'fee_levers', variants: [instructions] })
+          const value = live.reduce((sum, i, at) => sum + this.leverWorth(i.action, before[at]?.data, sim.after[at], state, options), 0n)
+          if (value < LIMITS.worthwhileLamports) this.noteWait('fee_levers', 'all', `${live.length} levers, ${value} lamports so far`)
+          else await this.execute({ kind: 'fee_levers', target: `${live.length} levers`, key: 'fee_levers', variants: [instructions], valueLamports: value })
           break
         }
         if (index === null) {
@@ -723,11 +756,33 @@ export class KeeperServer {
     }
   }
 
+  /**
+   * What a lever crank is worth: the share of the coin's reserve that the change stands for, so a fee that moves
+   * by 0.5% on a reserve of 1 SOL counts as 0.005 SOL. For a pair its position is what counts, and a price
+   * average it needs before it can move is worth what the move may cost, a twentieth. The router's and the
+   * protocol's levers have no reserve and only go along.
+   */
+  private leverWorth(
+    action: PlannedCrankAction,
+    before: Buffer | undefined,
+    after: Buffer | null | undefined,
+    state: DiscoveredProtocolState,
+    options: PlannerOptions,
+  ): bigint {
+    const mint = this.mintOf(action.targetAccount, state)
+    if (!mint || !before || !after) return 0n
+    const pair = state.managedPairs.find((p) => p.address.equals(action.targetAccount))
+    const base = pair
+      ? this.positionValue(pair.position.toBase58(), state, options)
+      : valueAtomsInLamports(state.withheldByMint?.get(mint.toBase58())?.supply ?? 0n, mint, state, options)
+    return action.warmsAverage ? base / 20n : (base * BigInt(leverShiftBps(action.kind, before, after))) / 10_000n
+  }
+
   // ---------------------------------------------------------------------------
   // Simulating, signing, sending
   // ---------------------------------------------------------------------------
 
-  private async simulate(instructions: TransactionInstruction[]): Promise<Simulation> {
+  private async simulate(instructions: TransactionInstruction[], watch: PublicKey[] = []): Promise<Simulation> {
     const message = compileMessageV1({
       feePayer: this.payer,
       recentBlockhash: PublicKey.default.toBase58(),
@@ -741,7 +796,7 @@ export class KeeperServer {
         commitment: 'confirmed',
         sigVerify: false,
         replaceRecentBlockhash: true,
-        accounts: { encoding: 'base64', addresses: [this.payer.toBase58()] },
+        accounts: { encoding: 'base64', addresses: [this.payer, ...watch].map((k) => k.toBase58()) },
       },
     ])
     const value = answer?.value
@@ -752,6 +807,10 @@ export class KeeperServer {
       logs: value.logs ?? [],
       units: Number(value.unitsConsumed ?? 0),
       payerLamports: Number.isSafeInteger(post) ? BigInt(post) : null,
+      after: watch.map((_, i) => {
+        const data = value.accounts?.[1 + i]?.data?.[0]
+        return typeof data === 'string' ? Buffer.from(data, 'base64') : null
+      }),
     }
   }
 
@@ -794,9 +853,11 @@ export class KeeperServer {
       return null
     }
     const cost = this.balance > sim.payerLamports ? this.balance - sim.payerLamports : 0n
-    const verdict = costVerdict(job.kind, cost, job.valueLamports, BigInt(this.record.daySpentLamports))
+    const verdict = costVerdict(job.kind, cost, job.valueLamports ?? 0n, BigInt(this.record.daySpentLamports))
     if (verdict) {
-      this.backoff.postpone(job.key, this.now() + 6 * HOUR)
+      const until = this.now() + SCHEDULE.notWorthItMs
+      this.backoff.postpone(job.key, until)
+      this.noteWait(job.kind, job.target, verdict, until)
       this.leftAlone(job, verdict)
       return null
     }
@@ -857,6 +918,7 @@ export class KeeperServer {
     }
     this.priorityFeeLamports = Math.floor(this.priorityFeeLamports / 2) < 2_000 ? 0 : Math.floor(this.priorityFeeLamports / 2)
     this.backoff.clear(job.key)
+    this.noteWait(job.kind, job.target, null)
     this.log(`${job.kind} ${job.target}: done, ${paid} lamports, ${signed.signatureBase58}`)
     return signed.signatureBase58
   }
@@ -867,13 +929,17 @@ export class KeeperServer {
       await this.sleep(2 * SECOND)
       try {
         const status = (await this.pool.call('getSignatureStatuses', [[signature]])).value[0]
+        const settled = status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized'
+        // From here on only nodes that know this transaction may say what is left to collect.
+        if (settled && status.slot > 0) this.pool.notBefore(status.slot)
         if (status?.err) return status.err
-        if (status && (status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized')) return null
+        if (settled) return null
         if (turn % 3 === 0) {
           const height = Number(await this.pool.call('getBlockHeight', [{ commitment: 'confirmed' }]))
           if (height > lastValidBlockHeight) {
             // One last look: it may have landed in the final blocks.
             const late = (await this.pool.call('getSignatureStatuses', [[signature]])).value[0]
+            if (late?.slot > 0) this.pool.notBefore(late.slot)
             return late ? (late.err ?? null) : 'expired'
           }
           await resend()
@@ -889,6 +955,12 @@ export class KeeperServer {
   // ---------------------------------------------------------------------------
   // Small helpers
   // ---------------------------------------------------------------------------
+
+  /** What the status command lists as waiting. `null` takes the entry away. */
+  private noteWait(kind: string, target: string, text: string | null, until = 0): void {
+    if (text === null) this.waiting.delete(`${kind}:${target}`)
+    else this.waiting.set(`${kind}:${target}`, { kind, target, text, until })
+  }
 
   private due(timer: string, everyMs: number): boolean {
     return this.now() - (this.record.timers[timer] ?? 0) >= everyMs
@@ -913,6 +985,7 @@ export class KeeperServer {
 
   private persist(): void {
     this.record.updatedAt = this.now()
+    this.record.waiting = [...this.waiting.values()].map(({ kind, target, text }) => ({ kind, target, text }))
     this.record.rpc = this.pool.health()
     try {
       this.save(this.record)

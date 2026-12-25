@@ -22,15 +22,17 @@ npm install && npm run build
 ```bash
 toro-keeper simulate --payer <any funded public address>   # one full round against mainnet, signs and sends nothing
 toro-keeper serve                                          # the service
-toro-keeper status                                         # balance, last epoch update per pool, last crank per kind, errors
+toro-keeper status                                         # balance, last epoch update per pool, last crank per kind, what waits, errors
 ```
 
 - **Epoch first.** One small read a minute shows epoch, balance and all stake pools. Pools are updated as soon as the rewards of the old epoch are paid out.
 - **New launches need no restart.** The whole protocol is read every five minutes.
 - **Nothing is signed blind.** A crank that the network would refuse is not sent. It is tried again after 10 minutes, then after 20, up to 6 hours.
 - **Tips.** Where the program pays one, the keeper names an account of the coin, of its creator or of toroSOL as the receiver. Only if there is none does it open an account of its own.
-- **Limits.** Works above 0.02 SOL and only watches below that. At most 0.005 SOL a day; epoch updates are exempt. Harvests and burns have to move at least 0.00005 SOL and twice their cost, a recentre may cost a twentieth of the position.
-- **Cost.** About 0.0003 SOL a day: some 45 lever transactions, two or three epoch updates, now and then a harvest. 0.1 SOL lasts for more than eight months.
+- **No dust.** Epoch updates aside, a transaction has to move at least 0.00005 SOL (ten network fees) and at least twice what it costs, rent of new accounts included. A recentre may cost a twentieth of the position. Whatever is too little stays where it is and adds up; `toro-keeper status` lists it.
+- **Values come from the chain.** A wrapped coin is worth its reserve divided by its supply, toroSOL and launched LSTs their share of their stake pool. Dollars become SOL at the price of Orca's SOL/USDC pool `Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE`. What cannot be valued waits. Amounts are read again right before a harvest, and only from nodes that know the keeper's last transaction.
+- **Limits.** Works above 0.02 SOL and only watches below that. At most 0.005 SOL a day; epoch updates are exempt.
+- **Cost.** About 0.00002 SOL a day: two or three epoch updates, now and then a harvest or a change of fees. 0.1 SOL lasts for years.
 
 ### What it cranks
 
@@ -43,16 +45,16 @@ Everything in this table may be called by **anyone**. "Checked" is the answer of
 | Supply sync (stake pool `7`, or `50`) | After a burn the pool takes over the smaller supply, which lifts the price. | Once an hour at most, when 0.00005 SOL is at stake. toroSOL: also for tiny differences, every 6 hours, while collected fees wait to be burned | accepted for all three pools |
 | toroSOL fee harvest (Token-2022) | Collects withheld transfer fees from holder accounts into the mint. | Looked at every hour | accepted, 4,411 |
 | `crank_harvest_and_burn` (`2`) | Harvests an LST's transfer fees: burns, liquidity share, creator share, toroSOL burn. Creates missing accounts of the LST once. | When worth it | accepted, 193,584 to 220,618 |
-| `wrap_crank_harvest_and_burn` (`13`) | The same for a wrapped coin, lifts its floor. | When worth it. Coins without a price: once a day | accepted, 45,247 |
+| `wrap_crank_harvest_and_burn` (`13`) | The same for a wrapped coin, lifts its floor. | When worth it | accepted, 45,247 |
 | `flush_wsol_protocol_fees` (`14`) | Burns toroSOL with the wSOL from a coin's fee treasury. | When worth it | accepted with a filled treasury, 123,540; all are empty today |
 | `flush_router_fee_vault_to_sink` (`47`) | The same with the router's fees. | When worth it | accepted with a filled vault, 114,703; empty today |
 | `crank_60_40` (`21`) | Collects a pair's trading fees: 60% burn, 40% liquidity. | When worth it | accepted on both pairs, 90,324 and 168,394 |
-| `flush_protocol_sink` (`28`) | Swaps a pair's protocol share into toroSOL and burns it. | After `21`, when something is waiting | accepted after a simulated trade, 105,215 |
+| `flush_protocol_sink` (`28`) | Swaps a pair's protocol share into toroSOL and burns it. | After `21`, when worth it and the pool pays what the coins are worth | accepted after a simulated trade, 105,215 |
 | `recenter_to_floor` (`23`) | Moves a pair's position to its floor, creates missing tick arrays. | Out of range, once a day per pair at most | accepted on both pairs, about 380,000 and 460,000. For the second one it costs more than the position is worth today, so it is left alone |
 | `rebalance_range` (`22`) | Moves the range without a new position. | When the program allows it | refused today; the recentre does the job |
-| `rebalance_inventory` (`29`) | Turns a pair's surplus of its coin into toroSOL. | When worth it | reaches the swap, then refused: today's amounts of about 100 atoms are lost in rounding |
+| `rebalance_inventory` (`29`) | Turns a pair's surplus of its coin into toroSOL. | When worth it, and the swap can pass | not sent today. The program accepts a swap that loses 10% at most, but the transfer tolls of the coin (9.5% and 10%) and of toroSOL (3%) alone take more. It starts by itself once the coin's toll is down to about 7% |
 | `collect_graph_edge_fees` (`31`) | Collects fees of bridge positions. | When there are any | no bridge position exists yet |
-| `crank_lst_fee_lever` (`5`), `crank_wrap_fee_levers` (`16`), `crank_adaptive_fee` (`24`), `crank_router_fee_lever` (`43`), `crank_protocol_fee_lever` (`51`) | Move the fees of LSTs, wrapped coins, pairs, router and protocol by their price averages. | Every 30 minutes, all in one transaction | accepted, 139,230 for all of them |
+| `crank_lst_fee_lever` (`5`), `crank_wrap_fee_levers` (`16`), `crank_adaptive_fee` (`24`), `crank_router_fee_lever` (`43`), `crank_protocol_fee_lever` (`51`) | Move the fees of LSTs, wrapped coins, pairs, router and protocol by their price averages. | Looked at every 30 minutes, sent in one transaction when the change is worth it: the step of a fee or of a noted price, times the coin's reserve | accepted, 139,230 for all of them |
 | `CrankFees` (`3`) of `Fwd8W2RJ3ptGutucK1aTUYfe8iXj37WtjQBzUx7awF9K` (tUSDC and later coins there) | Collects withheld fees, burns half. | Looked at every hour, when worth it | accepted, 12,130 |
 
 ### What it leaves alone
