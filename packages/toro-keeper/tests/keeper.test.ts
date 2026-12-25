@@ -314,7 +314,7 @@ describe('discovery Pod decoders & Pyth PriceUpdateV2 verification', () => {
     const wrappedMint = Keypair.generate().publicKey
     const [wrapPda] = deriveWrapVaultPda(WSOL_MINT, 7n)
     const vault = decodeWrapVault(wrapPda, makeWrapVaultBuffer(WSOL_MINT, wrappedMint, 7n))
-    expect(TORO_PROTOCOL_PROGRAM_ID.toBase58()).toBe('toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG')
+    expect(TORO_PROTOCOL_PROGRAM_ID.toBase58()).toBe('62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP')
     expect(vault.unwrappedMint.equals(WSOL_MINT)).toBe(true)
     expect(vault.wrappedMint.equals(wrappedMint)).toBe(true)
     expect(vault.vaultId).toBe(7n)

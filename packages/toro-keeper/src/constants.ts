@@ -5,7 +5,7 @@ import { PublicKey, StakeProgram } from '@solana/web3.js'
 // Canonical Mainnet Program & Mint Addresses (Bit-Exact with toro-protocol)
 // =============================================================================
 
-export const TORO_PROTOCOL_PROGRAM_ID = new PublicKey('toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG')
+export const TORO_PROTOCOL_PROGRAM_ID = new PublicKey('62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP')
 
 export const TOROSOL_MINT = new PublicKey('Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt')
 export const TOROSOL_STAKE_POOL = new PublicKey('3X1zrKG6mkWPrbKNuBckNEwUKeQkEB3FEcbSAUdzzAfp')
@@ -93,9 +93,10 @@ export const IX_DISCRIM = {
   rebalance_inventory: 29,
   handle_graph: 30,
   collect_graph_edge_fees: 31,
-  // Router (33..=47)
+  // Router (33..=48)
   crank_router_fee_lever: 43,
   flush_router_fee_vault_to_sink: 47,
+  lst_redeem_via_stake: 48,
   // Launchpad Extended Cranks & v2.2 Entrypoints (50..=56)
   crank_epoch_stake_pool: 50,
   crank_protocol_fee_lever: 51,

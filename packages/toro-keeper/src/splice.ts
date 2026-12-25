@@ -90,6 +90,7 @@ export interface LaunchdPlistOptions {
   intervalMs?: number
   minProfitLamports?: bigint
   execute?: boolean
+  heliusRebateAddress?: string
   stdoutLogPath?: string
   stderrLogPath?: string
 }
@@ -130,6 +131,7 @@ export function generateLaunchdPlist(options: LaunchdPlistOptions = {}): string 
     String(intervalMs),
     '--min-profit-lamports',
     minProfitLamports.toString(),
+    ...(options.heliusRebateAddress ? ['--helius-rebate-address', options.heliusRebateAddress] : []),
     options.execute ? '--execute' : '--dry-run',
   ]
 

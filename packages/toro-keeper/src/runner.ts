@@ -1,6 +1,6 @@
 import fs from 'fs'
 import bs58 from 'bs58'
-import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
+import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from '@solana/web3.js'
 import { createAssociatedTokenAccountIdempotentInstruction } from '@solana/spl-token'
 import {
   ATA_RENT_LAMPORTS,
@@ -65,6 +65,7 @@ export interface RpcSimulationOutcome {
   unitsConsumed: number
   err: unknown
   logs: string[]
+  payerPostLamports?: number
 }
 
 async function rpcJsonCall<T>(rpcUrl: string, method: string, params: unknown[]): Promise<T> {
@@ -86,10 +87,11 @@ async function rpcJsonCall<T>(rpcUrl: string, method: string, params: unknown[])
 export async function simulateTransactionV1(
   rpcUrl: string,
   wireBytes: Uint8Array,
+  feePayer?: PublicKey,
 ): Promise<RpcSimulationOutcome> {
   const b64 = Buffer.from(wireBytes).toString('base64')
   const result = await rpcJsonCall<{
-    value?: { err?: unknown; logs?: string[] | null; unitsConsumed?: number }
+    value?: { err?: unknown; logs?: string[] | null; unitsConsumed?: number; accounts?: ({lamports?: number; owner?: string; executable?: boolean} | null)[] }
   }>(rpcUrl, 'simulateTransaction', [
     b64,
     {
@@ -97,14 +99,19 @@ export async function simulateTransactionV1(
       sigVerify: true,
       commitment: 'confirmed',
       replaceRecentBlockhash: false,
+      ...(feePayer ? {accounts:{encoding:'base64',addresses:[feePayer.toBase58()]}} : {}),
     },
   ])
   const val = result?.value
+  const post = val?.accounts?.[0]
+  const payerProof = !feePayer || Boolean(post && Number.isSafeInteger(post.lamports) && post.owner === SystemProgram.programId.toBase58() && !post.executable)
   return {
-    ok: val?.err === null || val?.err === undefined,
+    ok: val?.err === null && payerProof,
     unitsConsumed: val?.unitsConsumed ?? 0,
-    err: val?.err ?? null,
+    err: val?.err === null && !payerProof ? 'Unverified simulated payer account'
+      : val?.err === undefined ? 'Incomplete simulation response' : val.err,
     logs: val?.logs ?? [],
+    payerPostLamports: payerProof ? post?.lamports : undefined,
   }
 }
 
@@ -128,13 +135,28 @@ export function applyHeliusRebateAddress(rpcUrl: string, rebateAddress?: PublicK
   return parsed.toString()
 }
 
+/**
+ * Returns true iff `rebateAddress` is configured and `rpcUrl` targets a Helius endpoint
+ * (`*.helius-rpc.com`) so `sendTransaction` will carry `&rebate-address=...`.
+ */
+export function isHeliusRebateActive(rpcUrl: string, rebateAddress?: PublicKey): boolean {
+  if (!rebateAddress || rebateAddress.equals(PublicKey.default)) return false
+  try {
+    const url = new URL(applyHeliusRebateAddress(rpcUrl, rebateAddress))
+    return (url.hostname === 'helius-rpc.com' || url.hostname.endsWith('.helius-rpc.com')) &&
+      url.searchParams.get('rebate-address') === rebateAddress.toBase58()
+  } catch {
+    return false
+  }
+}
+
 export async function sendTransactionV1(
   rpcUrl: string,
   wireBytes: Uint8Array,
   opts?: { heliusRebateAddress?: PublicKey },
 ): Promise<string> {
   const b64 = Buffer.from(wireBytes).toString('base64')
-  return rpcJsonCall<string>(applyHeliusRebateAddress(rpcUrl, opts?.heliusRebateAddress), 'sendTransaction', [
+  const params = [
     b64,
     {
       encoding: 'base64',
@@ -143,7 +165,20 @@ export async function sendTransactionV1(
       preflightCommitment: 'confirmed',
       maxRetries: 2,
     },
-  ])
+  ]
+  const rebateUrl = applyHeliusRebateAddress(rpcUrl, opts?.heliusRebateAddress)
+  if (rebateUrl !== rpcUrl) {
+    try {
+      return await rpcJsonCall<string>(rebateUrl, 'sendTransaction', params)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      // Preserve real JSON-RPC execution errors; only fall back to base rpcUrl on HTTP/transport hiccups
+      if (msg.startsWith('RPC sendTransaction error')) {
+        throw err
+      }
+    }
+  }
+  return rpcJsonCall<string>(rpcUrl, 'sendTransaction', params)
 }
 
 // =============================================================================
@@ -152,6 +187,8 @@ export async function sendTransactionV1(
 
 export interface KeeperRunnerConfig {
   rpcUrl: string
+  /** Optional secondary RPC used only when the primary returns an empty program topology. */
+  fallbackRpcUrl?: string
   programId?: PublicKey
   keypair: Keypair
   /** Default false (dry-run safe). Must pass explicit --execute to submit live transactions. */
@@ -241,8 +278,28 @@ export interface KeeperCycleSummary {
   proceedsSplitFlush?: ProceedsSplitFlushResult
 }
 
+/** Confirm over HTTP. The local Holosol proxy serves no websocket, so subscription-based
+ *  confirmation never settles and stalls the cycle until the blockhash expires. */
+export async function confirmByPolling(
+  connection: Pick<Connection, 'getSignatureStatuses' | 'getBlockHeight'>,
+  signature: string,
+  lastValidBlockHeight: number,
+  pollMs = 1000,
+): Promise<{ value: { err: unknown } }> {
+  for (;;) {
+    const expired = (await connection.getBlockHeight('confirmed')) > lastValidBlockHeight
+    const status = (await connection.getSignatureStatuses([signature])).value[0]
+    if (status && (status.err || status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized')) {
+      return { value: { err: status.err } }
+    }
+    if (expired) throw new Error(`Signature ${signature} has expired: block height exceeded.`)
+    await new Promise((resolve) => setTimeout(resolve, pollMs))
+  }
+}
+
 export class ToroKeeperRunner {
   private readonly connection: Connection
+  private readonly fallbackConnection?: Connection
   private readonly programId: PublicKey
   private readonly floorSol: number
   private readonly logger: (entry: Record<string, unknown>) => void
@@ -262,6 +319,11 @@ export class ToroKeeperRunner {
 
   constructor(private readonly config: KeeperRunnerConfig) {
     this.connection = new Connection(config.rpcUrl, 'confirmed')
+    const fallbackRpcUrl = config.fallbackRpcUrl?.trim()
+    this.fallbackConnection =
+      fallbackRpcUrl && fallbackRpcUrl !== config.rpcUrl
+        ? new Connection(fallbackRpcUrl, 'confirmed')
+        : undefined
     this.programId = config.programId ?? TORO_PROTOCOL_PROGRAM_ID
     this.floorSol = config.floorSol ?? DEFAULT_SOL_DEPLOY_FLOOR_SOL
     this.logger = config.logger ?? ((entry) => console.log(JSON.stringify(entry)))
@@ -379,6 +441,7 @@ export class ToroKeeperRunner {
       (await discoverProtocolAccounts(this.connection, this.programId, {
         keeper: keeperPubkey,
         cache: this.discoveryCache,
+        fallbackConnection: this.fallbackConnection,
       }))
     const balanceLamports =
       state.keeperBalanceLamports !== undefined
@@ -583,7 +646,7 @@ export class ToroKeeperRunner {
 
       let activeAction = effectiveAction
       let built = this.buildSignedActionTxV1(activeAction, blockhash)
-      let sim = await simulateTransactionV1(this.config.rpcUrl, built.wireBytes)
+      let sim = await simulateTransactionV1(this.config.rpcUrl, built.wireBytes, keeperPubkey)
       let usedV20Fallback = false
 
       if (!sim.ok && action.v20FallbackInstructions && action.v20FallbackInstructions.length > 0) {
@@ -592,7 +655,7 @@ export class ToroKeeperRunner {
           instructions: [...createIxs, ...action.v20FallbackInstructions],
         }
         const fallbackBuilt = this.buildSignedActionTxV1(fallbackAction, blockhash)
-        const fallbackSim = await simulateTransactionV1(this.config.rpcUrl, fallbackBuilt.wireBytes)
+        const fallbackSim = await simulateTransactionV1(this.config.rpcUrl, fallbackBuilt.wireBytes, keeperPubkey)
         if (fallbackSim.ok) {
           activeAction = fallbackAction
           built = fallbackBuilt
@@ -607,7 +670,13 @@ export class ToroKeeperRunner {
         const tightCu = computeTightCuLimit(sim.unitsConsumed, built.computeUnitLimit)
         if (tightCu < built.computeUnitLimit) {
           built = this.buildSignedActionTxV1(activeAction, blockhash, tightCu)
+          sim = await simulateTransactionV1(this.config.rpcUrl, built.wireBytes, keeperPubkey)
         }
+      }
+      // Bounty valuation is not actual spendable SOL. Require the real
+      // simulated payer balance on the exact final wire to preserve its floor.
+      if (sim.ok && (sim.payerPostLamports === undefined || BigInt(sim.payerPostLamports) < floorLamports)) {
+        sim = {...sim, ok:false, err:`Post-fee payer floor: ${sim.payerPostLamports ?? 'unverified'} < ${floorLamports}`}
       }
 
       const report: KeeperActionReport = {
@@ -645,10 +714,7 @@ export class ToroKeeperRunner {
             const sig = await sendTransactionV1(this.config.rpcUrl, built.wireBytes, {
               heliusRebateAddress: this.config.heliusRebateAddress,
             })
-            const conf = await this.connection.confirmTransaction(
-              { signature: sig, blockhash, lastValidBlockHeight },
-              'confirmed',
-            )
+            const conf = await confirmByPolling(this.connection, sig, lastValidBlockHeight)
             if (conf?.value?.err) {
               throw new Error(`Confirmed crank failed on-chain (${sig}): ${JSON.stringify(conf.value.err)}`)
             }
@@ -719,17 +785,25 @@ export class ToroKeeperRunner {
 
   public async runLoop(): Promise<void> {
     const intervalMs = Math.max(this.config.intervalMs ?? 15_000, 2_000)
+    let consecutiveErrors = 0
     while (!this.stopped) {
+      let nextDelayMs = intervalMs
       try {
         await this.runOnce()
+        consecutiveErrors = 0
       } catch (err) {
+        consecutiveErrors += 1
+        // Exponential backoff (intervalMs up to 8x) on RPC/429/upstream errors to avoid retry storms.
+        nextDelayMs = intervalMs * 2 ** Math.min(consecutiveErrors - 1, 3)
         this.logger({
           event: 'keeper_cycle_error',
           error: err instanceof Error ? err.message : String(err),
+          consecutiveErrors,
+          nextDelayMs,
         })
       }
       if (this.stopped) break
-      await new Promise((resolve) => setTimeout(resolve, intervalMs))
+      await new Promise((resolve) => setTimeout(resolve, nextDelayMs))
     }
   }
 }

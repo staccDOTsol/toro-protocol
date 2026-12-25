@@ -87,9 +87,9 @@ describe('toro-keeper BlenderVaults & BlenderBinary permissionless crank adapter
   })
 
   it('derives deterministic BlenderVaults x toroSOL PDAs and builds exact 1-byte Anchor v2 crank instructions', () => {
-    expect(BLENDER_VAULTS_PROGRAM_ID.toBase58()).toBe('8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ')
-    expect(BLENDER_BINARY_PROGRAM_ID.toBase58()).toBe('55U6wiXKCSjh8YzN1hmcaag2cEmRKW7NXGVpC15dKwen')
-    expect(BLENDER_VENUE_PROGRAM_ID.toBase58()).toBe('9ENg28pf5XrzQb9syLZyb9VWmUT4widnNyR3aaCN43k7')
+    expect(BLENDER_VAULTS_PROGRAM_ID.toBase58()).toBe('HirHjxmZgxUyigcAPQQVwhu2Q1JxSAtxPcjhHfUKdBkM')
+    expect(BLENDER_BINARY_PROGRAM_ID.toBase58()).toBe('9ThRixp46TwtAhjxn2apyojMogQr3vvXUCBCsNrhFSgC')
+    expect(BLENDER_VENUE_PROGRAM_ID.toBase58()).toBe('34xEGh8xQdeovFrvP4owSYFsSFWRXyPbfeRe23qHWsbT')
     const pdasA = deriveBlenderTorosolVaultPdas({ quoteMint: USDC_MINT, baseMint: TOROSOL_MINT, vaultId: 1n, shortPoolId: 1n })
     const pdasB = deriveBlenderTorosolVaultPdas({ quoteMint: USDC_MINT, baseMint: TOROSOL_MINT, vaultId: 1n, shortPoolId: 1n })
     expect(pdasA.vault.equals(pdasB.vault)).toBe(true)

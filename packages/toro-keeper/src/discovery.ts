@@ -1,6 +1,8 @@
 import { Connection, PublicKey } from '@solana/web3.js'
 import {
   AccountState,
+  ExtensionType,
+  getExtensionTypes,
   getAssociatedTokenAddressSync,
   getDefaultAccountState,
   getNonTransferable,
@@ -43,7 +45,7 @@ export const LAUNCHED_LST_HEADER_MIN_SIZE = 432
 export const LAUNCHED_LST_SIZE = 1_616
 export const WRAP_VAULT_SIZE = 1_744
 export const MANAGED_PAIR_SIZE = 1_984
-export const PYTH_PRICE_UPDATE_V2_MIN_SIZE = 101
+export const PYTH_PRICE_UPDATE_V2_MIN_SIZE = 109
 export const ORCA_WHIRLPOOL_MIN_SIZE = 245
 export const ORCA_WHIRLPOOLS_CONFIG_MIN_SIZE = 106
 export const ORCA_POSITION_MIN_SIZE = 144
@@ -282,6 +284,7 @@ export interface ParsedPythPriceUpdateV2 {
   conf: bigint
   expo: number
   publishTime: bigint
+  prevPublishTime: bigint
 }
 
 export interface PythVerificationResult {
@@ -821,6 +824,7 @@ export function parsePythPriceUpdateV2(
     conf: buf.readBigUInt64LE(81),
     expo: buf.readInt32LE(89),
     publishTime: buf.readBigInt64LE(93),
+    prevPublishTime: buf.readBigInt64LE(101),
   }
 }
 
@@ -836,6 +840,9 @@ export function verifyPythPriceFreshAndTight(
   if (parsed.price <= 0n) {
     return { valid: false, reason: 'non_positive_price', ageSecs: 0n, confBps: 0n }
   }
+  if (parsed.prevPublishTime >= parsed.publishTime) {
+    return { valid: false, reason: 'non_monotonic_publish_time', ageSecs: 0n, confBps: 0n }
+  }
   if (parsed.publishTime > nowUnixSecs + BigInt(MAX_PYTH_FUTURE_SKEW_SECS)) {
     return { valid: false, reason: 'future_publish_time_skew', ageSecs: 0n, confBps: 0n }
   }
@@ -844,7 +851,7 @@ export function verifyPythPriceFreshAndTight(
     return { valid: false, reason: `stale_oracle_age_${ageSecs}s`, ageSecs, confBps: 0n }
   }
   const confBps = (parsed.conf * 10_000n) / parsed.price
-  if (confBps > maxConfBps) {
+  if (parsed.conf * 10_000n > parsed.price * maxConfBps) {
     return { valid: false, reason: `wide_confidence_${confBps}bps`, ageSecs, confBps }
   }
   return { valid: true, ageSecs, confBps }
@@ -1295,6 +1302,7 @@ export function buildMintWithheldSummaryFromAccount(
     },
     TOKEN_2022_PROGRAM_ID,
   )
+  const extensions = getExtensionTypes(unpackedMint.tlvData)
   const feeCfg = getTransferFeeConfig(unpackedMint)
   const mintWithheld = feeCfg?.withheldAmount ?? 0n
   const { activeFeeBps, activeMaxFee, scheduledFeeBps, newerEpoch } = resolveTransferFeeSchedule(feeCfg, currentEpoch)
@@ -1314,6 +1322,9 @@ export function buildMintWithheldSummaryFromAccount(
     hasPermanentDelegate: Boolean(permanentDelegate && !permanentDelegate.delegate.equals(PublicKey.default)),
     hasNonTransferable: Boolean(nonTransferable),
     hasFrozenDefaultState: defaultState?.state === AccountState.Frozen,
+    hasScaledUiAmount: extensions.includes(ExtensionType.ScaledUiAmountConfig),
+    hasInterestBearing: extensions.includes(ExtensionType.InterestBearingConfig),
+    hasPausable: extensions.includes(ExtensionType.PausableConfig),
     activeFeeBps,
     activeMaxFee,
     transferHookProgramId: hookProgram,
@@ -1370,7 +1381,13 @@ function deriveTickArrayPdaLocal(whirlpool: PublicKey, tickIndex: number, tickSp
 export async function discoverProtocolAccounts(
   connection: Connection,
   programId = TORO_PROTOCOL_PROGRAM_ID,
-  options?: { keeper?: PublicKey; cache?: DiscoveryCache; nowMs?: number },
+  options?: {
+    keeper?: PublicKey
+    cache?: DiscoveryCache
+    nowMs?: number
+    /** Optional secondary RPC used only when the primary returns an empty topology gPA result. */
+    fallbackConnection?: Connection
+  },
 ): Promise<DiscoveredProtocolState> {
   const [routerConfigPda] = deriveRouterConfigPda(programId)
   const [routerFeeVaultPda] = deriveRouterFeeVaultPda(programId)
@@ -1388,6 +1405,62 @@ export async function discoverProtocolAccounts(
     nowMs - cache.programGpaFetchedAtMs >= cache.programGpaTtlMs
 
   let liveSlot = cache?.cachedEpochInfo?.absoluteSlot ?? 0
+
+  const fetchProgramRows = async (): Promise<Array<{ pubkey: PublicKey; data: Buffer }>> => {
+    let parsed = (await connection.getProgramAccounts(programId, { commitment: 'confirmed' })).map((a) => ({
+      pubkey: a.pubkey,
+      data: toBuffer(a.account.data),
+    }))
+    // An indexed RPC can return an empty gPA array while accounts exist on-chain. Fail over to the
+    // secondary RPC on empty topology instead of treating it as a real zero-account discovery.
+    if (parsed.length === 0 && options?.fallbackConnection) {
+      try {
+        const fbRows = await options.fallbackConnection.getProgramAccounts(programId, {
+          commitment: 'confirmed',
+        })
+        if (fbRows.length > 0) {
+          parsed = fbRows.map((a) => ({ pubkey: a.pubkey, data: toBuffer(a.account.data) }))
+        }
+      } catch {
+        // Keep the primary empty result; preservation / retry logic below handles it.
+      }
+    }
+    if (parsed.length > 0) {
+      if (cache) {
+        cache.knownProgramAccountKeys = parsed
+          .filter(
+            (r) =>
+              r.pubkey.equals(routerConfigPda) ||
+              hasDiscriminator(r.data, ACCOUNT_DISCRIM.ProtocolConfig) ||
+              hasDiscriminator(r.data, ACCOUNT_DISCRIM.RouterConfig) ||
+              hasDiscriminator(r.data, ACCOUNT_DISCRIM.LaunchedLst) ||
+              hasDiscriminator(r.data, ACCOUNT_DISCRIM.WrapVault) ||
+              hasDiscriminator(r.data, ACCOUNT_DISCRIM.ManagedPair),
+          )
+          .map((r) => r.pubkey)
+        cache.programGpaFetchedAtMs = nowMs
+      }
+      return parsed
+    }
+    // Never wipe a previously known non-empty topology with an empty refresh.
+    if (cache && cache.knownProgramAccountKeys.length > 0) {
+      const preserved = await batchGetMultipleAccounts(connection, cache.knownProgramAccountKeys)
+      const rows: Array<{ pubkey: PublicKey; data: Buffer }> = []
+      for (const pk of cache.knownProgramAccountKeys) {
+        const entry = preserved.accounts.get(pk.toBase58())
+        if (entry && entry.owner.equals(programId) && entry.data.length > 0) {
+          rows.push({ pubkey: pk, data: entry.data })
+        }
+      }
+      if (rows.length > 0) {
+        cache.programGpaFetchedAtMs = nowMs
+        return rows
+      }
+    }
+    // Empty topology: throttle the next heavy gPA attempt to the normal TTL instead of retrying every tick.
+    if (cache) cache.programGpaFetchedAtMs = nowMs
+    return parsed
+  }
 
   const [epochInfo, rentExempt0, rawProgramRows] = await Promise.all([
     needEpochInfo
@@ -1409,24 +1482,7 @@ export async function discoverProtocolAccounts(
           })
       : Promise.resolve(cache!.rentExempt0!),
     needProgramGpa
-      ? connection.getProgramAccounts(programId, { commitment: 'confirmed' }).then((rows) => {
-          const parsed = rows.map((a) => ({ pubkey: a.pubkey, data: toBuffer(a.account.data) }))
-          if (cache) {
-            cache.knownProgramAccountKeys = parsed
-              .filter(
-                (r) =>
-                  r.pubkey.equals(routerConfigPda) ||
-                  hasDiscriminator(r.data, ACCOUNT_DISCRIM.ProtocolConfig) ||
-                  hasDiscriminator(r.data, ACCOUNT_DISCRIM.RouterConfig) ||
-                  hasDiscriminator(r.data, ACCOUNT_DISCRIM.LaunchedLst) ||
-                  hasDiscriminator(r.data, ACCOUNT_DISCRIM.WrapVault) ||
-                  hasDiscriminator(r.data, ACCOUNT_DISCRIM.ManagedPair),
-              )
-              .map((r) => r.pubkey)
-            cache.programGpaFetchedAtMs = nowMs
-          }
-          return parsed
-        })
+      ? fetchProgramRows()
       : batchGetMultipleAccounts(connection, cache!.knownProgramAccountKeys).then((batch) => {
           if (batch.contextSlot !== undefined) {
             liveSlot = Math.max(liveSlot, batch.contextSlot)
@@ -1669,9 +1725,11 @@ export async function discoverProtocolAccounts(
   }
 
   const routerFeeVaultLamports = BigInt(fetched.get(routerFeeVaultPda.toBase58())?.lamports ?? 0)
-  const keeperBalanceLamports = options?.keeper
-    ? BigInt(fetched.get(options.keeper.toBase58())?.lamports ?? 0)
-    : undefined
+  // If the keeper account is absent from the batch response, leave the balance undefined so the
+  // runner falls back to a direct getBalance instead of treating an RPC omission as 0 SOL.
+  const keeperEntry = options?.keeper ? fetched.get(options.keeper.toBase58()) : undefined
+  const keeperBalanceLamports =
+    options?.keeper && keeperEntry ? BigInt(keeperEntry.lamports ?? 0) : undefined
 
   const scannedWithheld: Array<MintWithheldSummary | null> = t22MintList.map((mint) => {
     const key = mint.toBase58()
@@ -1872,6 +1930,7 @@ export async function discoverProtocolAccounts(
         },
         TOKEN_2022_PROGRAM_ID,
       )
+      const extensions = getExtensionTypes(unpacked.tlvData)
       const feeCfg = getTransferFeeConfig(unpacked)
       const { activeFeeBps, activeMaxFee } = resolveTransferFeeSchedule(feeCfg, epochInfo.epoch)
       const permanentDelegate = getPermanentDelegate(unpacked)
@@ -1887,6 +1946,9 @@ export async function discoverProtocolAccounts(
         hasPermanentDelegate: Boolean(permanentDelegate && !permanentDelegate.delegate.equals(PublicKey.default)),
         hasNonTransferable: Boolean(nonTransferable),
         hasFrozenDefaultState: defaultState?.state === AccountState.Frozen,
+        hasScaledUiAmount: extensions.includes(ExtensionType.ScaledUiAmountConfig),
+        hasInterestBearing: extensions.includes(ExtensionType.InterestBearingConfig),
+        hasPausable: extensions.includes(ExtensionType.PausableConfig),
         activeFeeBps,
         activeMaxFee,
         transferHookProgramId: hookProgram,

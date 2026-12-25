@@ -13,6 +13,7 @@ import { generateLaunchdPlist } from './splice.js'
 
 export interface ParsedCliOptions {
   rpcUrl: string
+  fallbackRpcUrl?: string
   programId: PublicKey
   keypairPath?: string
   execute: boolean
@@ -43,6 +44,7 @@ export function formatCliHelp(): string {
     '',
     'Options:',
     '  --rpc <url>                      Solana RPC URL (or SOLANA_RPC_URL)',
+    '  --fallback-rpc <url>             Optional secondary RPC for empty program topology gPA (or TORO_KEEPER_FALLBACK_RPC_URL)',
     '  --keypair <path>                 Keeper keypair JSON path (or KEEPER_KEYPAIR_JSON)',
     `  --program-id <pubkey>            Program ID (default ${TORO_PROTOCOL_PROGRAM_ID.toBase58()})`,
     '  --dry-run                        Discover, plan, and simulate only (default)',
@@ -72,6 +74,7 @@ export function parseCliArgs(
   env: Record<string, string | undefined> = process.env,
 ): ParsedCliOptions {
   let rpcUrl = env.SOLANA_RPC_URL?.trim() || 'https://api.mainnet-beta.solana.com'
+  let fallbackRpcUrl = env.TORO_KEEPER_FALLBACK_RPC_URL?.trim() || undefined
   let programIdStr = env.TORO_PROTOCOL_PROGRAM_ID?.trim() || TORO_PROTOCOL_PROGRAM_ID.toBase58()
   let keypairPath = env.KEEPER_KEYPAIR_PATH?.trim() || env.TORO_KEEPER_KEYPAIR?.trim()
   let sawDryRun = false
@@ -97,7 +100,8 @@ export function parseCliArgs(
     ? Number(env.TORO_PROCEEDS_SPLIT_MIN_USD.trim())
     : DEFAULT_PROCEEDS_SPLIT_MIN_USD
   let proceedsSplitStatePath = env.TORO_PROCEEDS_SPLIT_STATE?.trim() || undefined
-  let heliusRebateAddressStr = env.TORO_HELIUS_REBATE_ADDRESS?.trim() || undefined
+  let heliusRebateAddressStr =
+    env.TORO_HELIUS_REBATE_ADDRESS?.trim() || env.HELIUS_REBATE_ADDRESS?.trim() || undefined
   let printLaunchd = false
   let help = false
 
@@ -118,6 +122,10 @@ export function parseCliArgs(
         break
       case '--rpc':
         rpcUrl = nextValue(i, arg)
+        i += 1
+        break
+      case '--fallback-rpc':
+        fallbackRpcUrl = nextValue(i, arg)
         i += 1
         break
       case '--keypair':
@@ -284,6 +292,7 @@ export function parseCliArgs(
 
   return {
     rpcUrl,
+    fallbackRpcUrl,
     programId: new PublicKey(programIdStr),
     keypairPath,
     execute: sawExecute,
@@ -322,6 +331,7 @@ async function main(): Promise<void> {
         floorSol: opts.floorSol,
         intervalMs: opts.intervalMs,
         minProfitLamports: opts.minProfitLamports,
+        heliusRebateAddress: opts.heliusRebateAddress?.toBase58(),
         execute: opts.execute,
       }),
     )
@@ -335,6 +345,7 @@ async function main(): Promise<void> {
 
   const runner = new ToroKeeperRunner({
     rpcUrl: opts.rpcUrl,
+    fallbackRpcUrl: opts.fallbackRpcUrl,
     programId: opts.programId,
     keypair,
     execute: opts.execute,

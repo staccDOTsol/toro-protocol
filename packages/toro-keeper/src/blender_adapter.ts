@@ -10,22 +10,22 @@ import { TOKEN_2022_PROGRAM_ID } from './constants.js'
  * - Strict slot window for blender_binary oracle settlement: mintEndSlot < slot <= decideEndSlot (Lean T21)
  */
 
-export const BLENDER_VAULTS_PROGRAM_ID = new PublicKey('8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ')
-export const BLENDER_BINARY_PROGRAM_ID = new PublicKey('55U6wiXKCSjh8YzN1hmcaag2cEmRKW7NXGVpC15dKwen')
-export const BLENDER_VENUE_PROGRAM_ID = new PublicKey('9ENg28pf5XrzQb9syLZyb9VWmUT4widnNyR3aaCN43k7')
+export const BLENDER_VAULTS_PROGRAM_ID = new PublicKey('HirHjxmZgxUyigcAPQQVwhu2Q1JxSAtxPcjhHfUKdBkM')
+export const BLENDER_BINARY_PROGRAM_ID = new PublicKey('9ThRixp46TwtAhjxn2apyojMogQr3vvXUCBCsNrhFSgC')
+export const BLENDER_VENUE_PROGRAM_ID = new PublicKey('34xEGh8xQdeovFrvP4owSYFsSFWRXyPbfeRe23qHWsbT')
 export const PREDICT_PM_AMM_PROGRAM_ID = new PublicKey('EvWE8LGzzyZRDASKLnLBy9qZRuL8iaJYiPf2mRZh75yV')
 
 /** Live initialized Solana Mainnet BlenderVaults x toroSOL/USDC accounts (vaultId=1, shortPoolId=1). */
 export const BLENDER_MAINNET_ACCOUNTS = {
-  vault: new PublicKey('DjZvjPiaZKgmfmgZoypAME6xJKPware2RTb1d62bxFon'),
-  vaultShareMint: new PublicKey('6gVze9WAr9e5qY8NQ2eZdw2BiGvLN7h3dFgJR7ZezkL6'),
-  shortPool: new PublicKey('GnsbrqxuWD2bgAow7DYxJAdnbEBFANmt2jjKBK7zWDJP'),
-  shortShareMint: new PublicKey('85uVh4QS9aC3vwhbTaXE8K36QKaV64CRQctzkarysRTe'),
-  venueMarket: new PublicKey('FwX2X3iFyk41A6PwQAYnBfMCf313j4YbptgWWUbiyERi'),
-  venueBank: new PublicKey('DeNZ5P3ohEDJ4YjRKEMfTPYtDLVVF2BSyLrAYGQu3xuh'),
-  binaryMarket: new PublicKey('HnmDxSe9Bmn1cw6LkEhPa46w3avycMMVxjRVjLqCsdDJ'),
-  perpPosition: new PublicKey('5FwcY6KVbQBKw3Sxe5fvvsv1uZkuZSU9VSfHRXgUW8hd'),
-  lpPosition: new PublicKey('Gy6fq3NZErM1vVxwwwW6ZXzFpAyXgiXTk8aN9KtcgNS1'),
+  vault: new PublicKey('8d7DX9Cm5597g2u1cbmSCn9CMESouSUnMfFr1PTyDSYu'),
+  vaultShareMint: new PublicKey('4bsncrdWDBLw3ou7MTYtqtDpe53irPgaF6EyfC5R6QDA'),
+  shortPool: new PublicKey('4GMosNshmdiXDScFwLktWMLLn6u9Z8CEnhykPnVywbMy'),
+  shortShareMint: new PublicKey('68NpkGs8sv745TxecHBuj3eST6Cma3qkRxhQxmczEurh'),
+  venueMarket: new PublicKey('EYbeGUy84zdLysjmPqYQrF8JRiaQFQoD1jpMQ2wwLP8u'),
+  venueBank: new PublicKey('5qYfrXj5eEt4iHshQ8BBdfKhzQxKNmuHxLkv1tQgpdhj'),
+  binaryMarket: new PublicKey('HN3AyB868bhP88weq8r9E5aq615pdr2xwzWgMjRkjxmV'),
+  perpPosition: new PublicKey('9QZ3GSDrjUsr5HpnhXrREG1QekQ2geq7hYXa1xvp8zXy'),
+  lpPosition: new PublicKey('Dt1wKzzdV3azxCYbxjfPwtfXDbkNo3nwZ3iHFEY4w82U'),
 } as const
 
 export const BLENDER_VAULTS_IX_DISCRIM = {

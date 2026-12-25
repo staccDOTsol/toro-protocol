@@ -72,11 +72,19 @@ export interface MintSafetySnapshot {
   hasPermanentDelegate: boolean
   hasNonTransferable: boolean
   hasFrozenDefaultState: boolean
+  hasScaledUiAmount?: boolean
+  hasInterestBearing?: boolean
+  hasPausable?: boolean
   activeFeeBps: number
   /** Active epoch-resolved Token-2022 TransferFeeConfig maximumFee (defaults to u64::MAX when omitted). */
   activeMaxFee?: bigint
   transferHookProgramId: PublicKey | null
 }
+
+function hasUnsupportedAmountExtension(mint: MintSafetySnapshot): boolean {
+  return Boolean(mint.hasScaledUiAmount || mint.hasInterestBearing || mint.hasPausable)
+}
+
 
 export type UnderlyingSafetyCategory = WhitelistAssetCategory | 'canonical_launched_lst' | 'unknown'
 
@@ -155,6 +163,9 @@ function checkLaunchedLstBacking(
     }
     if (snap.hasNonTransferable) {
       return { ok: false, reason: 'NON_TRANSFERABLE_PRESENT' }
+    }
+    if (hasUnsupportedAmountExtension(snap)) {
+      return { ok: false, reason: 'UNSUPPORTED_AMOUNT_OR_PAUSE_EXTENSION' }
     }
     if (snap.hasFrozenDefaultState) {
       return { ok: false, reason: 'DEFAULT_ACCOUNT_FROZEN' }
@@ -238,7 +249,7 @@ export function checkUnderlyingSafety(
           reason: 'WRAPPED_MINT_FREEZE_AUTHORITY',
         }
       }
-      if (wrapSnap.hasPermanentDelegate || wrapSnap.hasNonTransferable || wrapSnap.hasFrozenDefaultState) {
+      if (wrapSnap.hasPermanentDelegate || wrapSnap.hasNonTransferable || wrapSnap.hasFrozenDefaultState || hasUnsupportedAmountExtension(wrapSnap)) {
         return {
           mint: mint.toBase58(),
           rootUnderlying: vault.unwrappedMint.toBase58(),
@@ -312,7 +323,7 @@ export function checkUnderlyingSafety(
           reason: 'ROOT_UNDERLYING_NONZERO_FEE',
         }
       }
-      if (rootSnap.hasNonTransferable || rootSnap.hasFrozenDefaultState) {
+      if (rootSnap.hasNonTransferable || rootSnap.hasFrozenDefaultState || hasUnsupportedAmountExtension(rootSnap)) {
         return {
           mint: mint.toBase58(),
           rootUnderlying: rootKey,
@@ -321,7 +332,7 @@ export function checkUnderlyingSafety(
           category: 'unknown',
           symbol: wlEntry.symbol,
           safeForZeroCapitalCrank: false,
-          reason: 'ROOT_UNDERLYING_NON_TRANSFERABLE_OR_FROZEN',
+          reason: hasUnsupportedAmountExtension(rootSnap) ? 'UNSUPPORTED_AMOUNT_OR_PAUSE_EXTENSION' : 'ROOT_UNDERLYING_NON_TRANSFERABLE_OR_FROZEN',
         }
       }
     }
