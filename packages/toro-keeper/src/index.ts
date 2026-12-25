@@ -1,5 +1,6 @@
 export * from './constants.js'
 export * from './txv1.js'
+export * from './stake_pool.js'
 export * from './discovery.js'
 export * from './safety.js'
 export * from './planner.js'

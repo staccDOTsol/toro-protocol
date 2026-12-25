@@ -78,18 +78,27 @@ function signEd25519(message: Uint8Array, secretKey64: Uint8Array): Uint8Array {
   return Uint8Array.from(crypto.sign(null, Buffer.from(message), keyObj))
 }
 
-export function compileAndSignTransactionV1(args: {
-  feePayer: Keypair
+export interface V1CompiledMessage {
+  messageBytes: Uint8Array
+  orderedSigners: PublicKey[]
+  numReadonlySigners: number
+  numReadonlyUnsigned: number
+  numAddresses: number
+  configMask: number
+}
+
+/** Compiles the v1 message without any private key. Signatures are appended by the caller. */
+export function compileMessageV1(args: {
+  feePayer: PublicKey
   recentBlockhash: string
   instructions: TransactionInstruction[]
-  extraSigners?: Keypair[]
   config?: V1TxConfig
-}): V1CompiledTransaction {
-  const { feePayer, recentBlockhash, instructions, extraSigners = [], config } = args
-  const feePayerKey = feePayer.publicKey.toBase58()
+}): V1CompiledMessage {
+  const { feePayer, recentBlockhash, instructions, config } = args
+  const feePayerKey = feePayer.toBase58()
 
   const metaMap = new Map<string, { pubkey: PublicKey; isSigner: boolean; isWritable: boolean }>()
-  metaMap.set(feePayerKey, { pubkey: feePayer.publicKey, isSigner: true, isWritable: true })
+  metaMap.set(feePayerKey, { pubkey: feePayer, isSigner: true, isWritable: true })
 
   for (const ix of instructions) {
     for (const k of ix.keys) {
@@ -121,7 +130,7 @@ export function compileAndSignTransactionV1(args: {
     else readonlyNonSigners.push(entry.pubkey)
   }
 
-  const orderedSigners: PublicKey[] = [feePayer.publicKey, ...writableSigners, ...readonlySigners]
+  const orderedSigners: PublicKey[] = [feePayer, ...writableSigners, ...readonlySigners]
   const orderedAddresses: PublicKey[] = [...orderedSigners, ...writableNonSigners, ...readonlyNonSigners]
   const indexOf = new Map<string, number>()
   orderedAddresses.forEach((pk, idx) => indexOf.set(pk.toBase58(), idx))
@@ -202,11 +211,38 @@ export function compileAndSignTransactionV1(args: {
     }
   }
 
-  const messageBytes = Uint8Array.from(msg)
+  return {
+    messageBytes: Uint8Array.from(msg),
+    orderedSigners,
+    numReadonlySigners,
+    numReadonlyUnsigned,
+    numAddresses: orderedAddresses.length,
+    configMask,
+  }
+}
+
+/** Wire bytes with empty signatures: only good for `simulateTransaction` with `sigVerify: false`. */
+export function unsignedTransactionV1(message: V1CompiledMessage): Uint8Array {
+  const wire = new Uint8Array(message.messageBytes.length + message.orderedSigners.length * 64)
+  wire.set(message.messageBytes, 0)
+  return wire
+}
+
+export function compileAndSignTransactionV1(args: {
+  feePayer: Keypair
+  recentBlockhash: string
+  instructions: TransactionInstruction[]
+  extraSigners?: Keypair[]
+  config?: V1TxConfig
+}): V1CompiledTransaction {
+  const { feePayer, recentBlockhash, instructions, extraSigners = [], config } = args
+  const compiled = compileMessageV1({ feePayer: feePayer.publicKey, recentBlockhash, instructions, config })
+  const { messageBytes, orderedSigners } = compiled
+  const numSigners = orderedSigners.length
 
   // Map signer pubkeys -> Keypairs and append 64-byte signatures directly after message bytes (SIMD-0385)
   const signerByPubkey = new Map<string, Keypair>()
-  signerByPubkey.set(feePayerKey, feePayer)
+  signerByPubkey.set(feePayer.publicKey.toBase58(), feePayer)
   for (const s of extraSigners) signerByPubkey.set(s.publicKey.toBase58(), s)
 
   const signedTxBytes = new Uint8Array(messageBytes.length + numSigners * 64)
@@ -231,11 +267,11 @@ export function compileAndSignTransactionV1(args: {
     signatureBase58: bs58.encode(firstSig),
     totalBytes,
     numSigners,
-    numReadonlySigners,
-    numReadonlyUnsigned,
-    numAddresses: orderedAddresses.length,
+    numReadonlySigners: compiled.numReadonlySigners,
+    numReadonlyUnsigned: compiled.numReadonlyUnsigned,
+    numAddresses: compiled.numAddresses,
     numInstructions: instructions.length,
-    configMask,
+    configMask: compiled.configMask,
     fitsV1Limit: totalBytes <= V1_MAX_TX_BYTES,
     orderedSigners,
   }
