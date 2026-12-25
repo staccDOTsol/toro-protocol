@@ -20,7 +20,10 @@ import {
 import {
   computeFloorAnchoredRangeTicks,
   planProfitableCranks,
+  buildInitializeDynamicTickArrayIx,
+  ratioToTick,
   resolveLiveFloorTick,
+  sqrtPriceX64ToTick,
 } from '../src/planner.js'
 
 function writeU128LE(buf: Buffer, offset: number, val: bigint): void {
@@ -249,6 +252,59 @@ describe('Orca V2 DynamicTickArray parsing & single-sided recenter Custom:6003 g
     expect(newTickLower).toBe(-9008)
     expect(newTickUpper).toBe(-8752)
     expect(newTickLower < -8880 && -8880 < newTickUpper).toBe(true)
+  })
+
+  // Numbers read from pair B7srr on mainnet: with the arrays of [97848, 98112] the program accepted the
+  // recentre (simulated), with those that follow from the stale lastFloorTick 17205 Orca said TickNotFound.
+  test('resolveLiveFloorTick ratchets a wrapped coin by the growth of its backing, like the program', () => {
+    const pair = {
+      ...makePairFixture({
+        lastFloorTick: 17_205,
+        tickLower: 16_584,
+        tickUpper: 16_848,
+        lowerWidthTicks: 128,
+        upperWidthTicks: 128,
+        tickSpacing: 8,
+        torosolIsA: false,
+      }),
+      pairKind: 1,
+      lastBackingRatioX64: BigInt(Math.round(1.1057383337168847 * 2 ** 64)),
+    }
+    const escrow = Keypair.generate().publicKey
+    const usdc = new PublicKey('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')
+    const stateFor = (unwrappedMint: PublicKey, amount: bigint, supply: bigint) =>
+      ({
+        stakePoolStates: new Map(),
+        wrapVaults: [{ wrappedMint: pair.assetMint, unwrappedMint, escrow }],
+        tokenBalances: new Map([[escrow.toBase58(), { amount }]]),
+        withheldByMint: new Map([[pair.assetMint.toBase58(), { supply }]]),
+      }) as any
+
+    const floor = resolveLiveFloorTick(pair, stateFor(usdc, 1_057_349n, 297n))
+    expect(floor).toBe(97_979)
+    expect(computeFloorAnchoredRangeTicks(pair, 16_847, floor)).toEqual({ newTickLower: 97_848, newTickUpper: 98_112 })
+
+    // Over toroSOL the backing is the price itself; without a stored ratio the program takes the price average.
+    expect(resolveLiveFloorTick(pair, stateFor(TOROSOL_MINT, 2n, 1n))).toBe(ratioToTick(2)!)
+    expect(resolveLiveFloorTick({ ...pair, torosolIsA: true }, stateFor(TOROSOL_MINT, 2n, 1n))).toBe(ratioToTick(0.5)!)
+    expect(resolveLiveFloorTick({ ...pair, lastBackingRatioX64: 0n }, stateFor(usdc, 2n, 1n), 16_847)).toBe(16_847)
+    // Accounts missing from the snapshot: keep the last floor.
+    expect(resolveLiveFloorTick(pair, stateFor(usdc, 0n, 297n))).toBe(17_205)
+  })
+
+  test('price to tick', () => {
+    expect(sqrtPriceX64ToTick(1n << 64n)).toBe(0)
+    expect(ratioToTick(1.0001 ** 100)).toBe(100)
+    expect(ratioToTick(1.0001 ** -100)).toBe(-100)
+    expect(ratioToTick(0)).toBeNull()
+  })
+
+  test('initialize_dynamic_tick_array is idempotent and names the start tick', () => {
+    const whirlpool = Keypair.generate().publicKey
+    const ix = buildInitializeDynamicTickArrayIx({ whirlpool, funder: whirlpool, startTickIndex: -704 })
+    expect(ix.data.length).toBe(13)
+    expect(ix.data.readInt32LE(8)).toBe(-704)
+    expect(ix.data[12]).toBe(1)
   })
 
   test('C3 pre-flight skips single-sided OOR -> straddling recenter when missing side nets 0 after T22 fee (0 Custom:6003)', () => {

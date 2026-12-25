@@ -656,6 +656,28 @@ export function buildRebalanceRangeIx(params: {
   })
 }
 
+/** Orca `initialize_dynamic_tick_array` with `idempotent = true`: a recentre needs both arrays of the new range. */
+export function buildInitializeDynamicTickArrayIx(params: {
+  whirlpool: PublicKey
+  funder: PublicKey
+  startTickIndex: number
+}): TransactionInstruction {
+  const data = Buffer.alloc(13)
+  Buffer.from([41, 33, 165, 200, 120, 231, 142, 50]).copy(data)
+  data.writeInt32LE(params.startTickIndex, 8)
+  data.writeUInt8(1, 12)
+  return new TransactionInstruction({
+    programId: ORCA_WHIRLPOOL_PROGRAM_ID,
+    keys: [
+      { pubkey: params.whirlpool, isSigner: false, isWritable: false },
+      { pubkey: params.funder, isSigner: true, isWritable: true },
+      { pubkey: deriveWhirlpoolTickArrayPda(params.whirlpool, params.startTickIndex), isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ],
+    data,
+  })
+}
+
 export function buildRecenterToFloorIx(params: {
   funder: PublicKey
   newPositionMint: PublicKey
@@ -1334,37 +1356,62 @@ export function discoveredGraphEdgesToCandidates(
   }))
 }
 
+const LOG_TICK_BASE = Math.log(1.0001)
+
+/** `floor(log_1.0001(ratio))`; the epsilon keeps exact tick prices from dropping one tick through float rounding. */
+export function ratioToTick(ratio: number): number | null {
+  if (!Number.isFinite(ratio) || ratio <= 0) return null
+  const tick = Math.floor(Math.log(ratio) / LOG_TICK_BASE + 1e-7)
+  return Number.isFinite(tick) ? tick : null
+}
+
+export function sqrtPriceX64ToTick(sqrtPriceX64: bigint): number | null {
+  const sp = Number(sqrtPriceX64) / 2 ** 64
+  return ratioToTick(sp * sp)
+}
+
 /**
- * Resolves the live on-chain backing floor tick for a ManagedPair, mirroring
- * `liq_manager::resolve_live_floor_tick` for StakePoolLst pairs when both the asset
- * StakePool and canonical `TOROSOL_STAKE_POOL` are present in `state.stakePoolStates`.
- * Falls back cleanly to `pair.lastFloorTick` when StakePool states are unavailable.
+ * Mirrors `liq_manager::resolve_live_floor_tick`: the program works the floor out from live accounts,
+ * and the tick arrays we pass have to match the range that follows from it (else Orca `TickNotFound`).
+ * - StakePoolLst: price of the LST against toroSOL from both stake pools.
+ * - WrappedAsset over toroSOL or wSOL: exact backing per wrapped atom.
+ * - WrappedAsset over anything else: the last floor plus the growth of the backing ratio since then.
+ * Falls back to `pair.lastFloorTick` when an account is not in `state`.
  */
 export function resolveLiveFloorTick(
   pair: DecodedManagedPair,
-  state: Pick<DiscoveredProtocolState, 'stakePoolStates'>,
+  state: Pick<DiscoveredProtocolState, 'stakePoolStates'> &
+    Partial<Pick<DiscoveredProtocolState, 'wrapVaults' | 'tokenBalances' | 'withheldByMint'>>,
+  anchorTick?: number,
 ): number {
-  if (pair.pairKind === 0 && state.stakePoolStates) {
-    const assetSp = state.stakePoolStates.get(pair.backingAccount.toBase58())
-    const toroSp = state.stakePoolStates.get(TOROSOL_STAKE_POOL.toBase58())
-    if (
-      assetSp &&
-      toroSp &&
-      assetSp.totalLamports > 0n &&
-      assetSp.poolTokenSupply > 0n &&
-      toroSp.totalLamports > 0n &&
-      toroSp.poolTokenSupply > 0n
-    ) {
-      const assetNav = Number(assetSp.totalLamports) / Number(assetSp.poolTokenSupply)
-      const toroNav = Number(toroSp.totalLamports) / Number(toroSp.poolTokenSupply)
-      const ratio = pair.torosolIsA ? toroNav / assetNav : assetNav / toroNav
-      if (Number.isFinite(ratio) && ratio > 0) {
-        const liveTick = Math.floor(Math.log(ratio) / Math.log(1.0001))
-        if (Number.isFinite(liveTick)) return liveTick
-      }
-    }
+  const navOf = (pool: PublicKey): number | null => {
+    const sp = state.stakePoolStates?.get(pool.toBase58())
+    return sp && sp.totalLamports > 0n && sp.poolTokenSupply > 0n
+      ? Number(sp.totalLamports) / Number(sp.poolTokenSupply)
+      : null
   }
-  return pair.lastFloorTick
+  const oriented = (torosolPerAsset: number): number =>
+    ratioToTick(pair.torosolIsA ? 1 / torosolPerAsset : torosolPerAsset) ?? pair.lastFloorTick
+
+  const toroNav = navOf(TOROSOL_STAKE_POOL)
+  if (pair.pairKind === 0) {
+    const assetNav = navOf(pair.backingAccount)
+    return assetNav && toroNav ? oriented(assetNav / toroNav) : pair.lastFloorTick
+  }
+
+  const vault = state.wrapVaults?.find((v) => v.wrappedMint.equals(pair.assetMint))
+  const escrow = vault ? (state.tokenBalances?.get(vault.escrow.toBase58())?.amount ?? 0n) : 0n
+  const supply = state.withheldByMint?.get(pair.assetMint.toBase58())?.supply ?? 0n
+  if (!vault || escrow <= 0n || supply <= 0n) return pair.lastFloorTick
+  const backing = Number(escrow) / Number(supply)
+  if (vault.unwrappedMint.equals(TOROSOL_MINT)) return oriented(backing)
+  if (vault.unwrappedMint.equals(WSOL_MINT) && toroNav) return oriented(backing / toroNav)
+  const lastRatio = pair.lastBackingRatioX64
+  if (lastRatio === undefined) return pair.lastFloorTick
+  if (lastRatio === 0n) return anchorTick ?? pair.lastFloorTick
+  const growth = ratioToTick(Number((escrow << 64n) / supply) / Number(lastRatio)) ?? 0
+  const ratcheted = pair.torosolIsA ? pair.lastFloorTick - growth : pair.lastFloorTick + growth
+  return Math.min(443_636, Math.max(-443_636, ratcheted))
 }
 
 /**
@@ -1645,6 +1692,11 @@ export interface PlannerOptions {
   feeLeverMinIntervalSecs?: bigint
   /** Minimum interval in seconds between zero-bounty maintenance fee-lever cranks (default 1800s = 30m to eliminate 2m tx-fee jitter) */
   feeLeverMaintenanceMinIntervalSecs?: bigint
+  /**
+   * Run fee levers (disc 5, 16) also while a Token-2022 fee change is still waiting for its epoch.
+   * Mainnet simulations left the waiting change untouched. Default `false`.
+   */
+  leversDuringPendingFeeChange?: boolean
   /** Prefer `recenter_to_floor` (disc 23) over `rebalance_range` (disc 22) when a ManagedPair is OOR */
   preferRecenterToFloor?: boolean
 }
@@ -1902,7 +1954,7 @@ export function planProfitableCranks(
       allowWlMaintenance &&
       safety.whitelisted &&
       lstLeverMode !== FEE_LEVER_MODE_CREATOR_SET &&
-      !isT22ActivationPending(withheldSummary?.newerEpoch, state.epoch) &&
+      (options.leversDuringPendingFeeChange || !isT22ActivationPending(withheldSummary?.newerEpoch, state.epoch)) &&
       twapSpacingElapsed(lst.twapLastCrankTs, lst.twapMinObsSpacingSecs, true)
     ) {
       const pdaManagesPool =
@@ -2133,7 +2185,7 @@ export function planProfitableCranks(
       (vault.referralFeeLeverMode ?? FEE_LEVER_MODE_CREATOR_SET) !== FEE_LEVER_MODE_CREATOR_SET
     if (
       anyWrapLeverAuto &&
-      !isT22ActivationPending(withheldSummary?.newerEpoch, state.epoch) &&
+      (options.leversDuringPendingFeeChange || !isT22ActivationPending(withheldSummary?.newerEpoch, state.epoch)) &&
       twapSpacingElapsed(vault.twapLastCrankTs, vault.twapMinObsSpacingSecs, false)
     ) {
       // On-chain wrap.rs:114,3782-3784 pays FEE_LEVER_CRANK_BOUNTY_BPS = 25bp when fee_vault >= min_harvest_threshold
@@ -2364,8 +2416,10 @@ export function planProfitableCranks(
     if (wp && isOor && rebalanceSlotReady && rebalanceTsReady && !twapGuardBlocked) {
       if (allowWlMaintenance && safety.whitelisted) {
         const prof = evaluateProfitability(0n, txFee, minProfit)
-        const liveFloorTick = resolveLiveFloorTick(pair, state)
-        const { newTickLower, newTickUpper } = computeFloorAnchoredRangeTicks(pair, wp.tickCurrentIndex, liveFloorTick)
+        // The program anchors on its price average, not on the live spot (verify_spot_vs_twap_guard).
+        const anchorTick = (twapRefPriceX64 !== null ? sqrtPriceX64ToTick(twapRefPriceX64) : null) ?? wp.tickCurrentIndex
+        const liveFloorTick = resolveLiveFloorTick(pair, state, anchorTick)
+        const { newTickLower, newTickUpper } = computeFloorAnchoredRangeTicks(pair, anchorTick, liveFloorTick)
         // Skip pure no-op recenter/rebalance when the computed floor-anchored target range is
         // identical to the current on-chain position range (e.g. OOR spot above hard-bound floor).
         // Also pre-check single-sided OOR -> straddling redeposit feasibility (liq_manager.rs:5021-5030):

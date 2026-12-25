@@ -241,6 +241,8 @@ export interface DecodedManagedPair {
   upperWidthTicks: number
   hysteresisTicks: number
   lastFloorTick: number
+  /** Backing per wrapped atom (Q64) at the last floor update; the program ratchets the floor from it (WrappedAsset pairs) */
+  lastBackingRatioX64?: bigint
   tickSpacingI32: number
   flags: number
   tickSpacing: number
@@ -728,6 +730,8 @@ export function decodeManagedPair(address: PublicKey, raw: Uint8Array): DecodedM
     whirlpoolFeeMode: buf.readUInt8(1094),
     // PairFeeLever burn_split_lever occupies 1096..1120 (current_bps: 1104..1106)
     burnSplitCurrentBps: buf.readUInt16LE(1104),
+    // last_backing_ratio_x64: [u64; 2] occupies 1184..1200
+    lastBackingRatioX64: readU128LE(buf, 1184),
     // 27 * u64/i64 starting at offset 1200
     minRebalanceSlots: buf.readBigUInt64LE(1200),
     lastRebalanceSlot: buf.readBigUInt64LE(1208),
