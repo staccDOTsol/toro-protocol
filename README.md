@@ -1,61 +1,205 @@
-<a href="https://fullstacc.fun"><img src="https://fullstacc.fun/hero.svg" alt="FullStacc Radio — Night Shift 24/7. Listen live." width="100%"></a>
+<a href="https://fullstacc.fun"><img src="https://fullstacc.fun/hero.svg" alt="FullStacc Radio, Night Shift 24/7. Listen live." width="100%"></a>
 
-▶ **[Listen live — FullStacc Radio 24/7](https://fullstacc.fun)** · [Embed the player](https://fullstacc.fun/embed) · [Stream URL](https://fullstacc.fun/stream)
+▶ **[Listen live: FullStacc Radio 24/7](https://fullstacc.fun)** · [Embed the player](https://fullstacc.fun/embed) · [Stream URL](https://fullstacc.fun/stream)
 
 ---
 
 # toro-protocol
 
-Single unified **Anchor v2 (`anchor-lang = "=2.0.0-rc.4"`, Pinocchio `#![no_std]`)** protocol on Solana Mainnet combining:
+**Given X, hold yielding-X.** A bot pays a toll to close an edge. The toll is burned. Your claim on X steps up. That step opens the next edge. You are not the liquidity provider. You are not staking.
 
-1. **Appreciating-Floor StakePool LST Launchpad** (`programs/toro-protocol/src/launchpad.rs`): permissionless launch of Token-2022 transfer-fee SPL/Sanctum StakePool LSTs with on-chain `FeeLever` (`AutoTwap` / `Hybrid` / `CreatorSet`) and permanent `burnt-toroSOL` sink.
-2. **Recursive PR #694 Appreciating Token-Wrap** (`programs/toro-protocol/src/wrap.rs`): `escrow / wrapped_supply` monotonic floor pricing for any SPL or Token-2022 asset (including recursive multi-layer wrapping, e.g. `USDC -> toroUSDC -> toro2USDC`), creator deposit/wrap referral incentives, and permissionless harvest-and-burn cranks.
-3. **PDA-Held `60/40` POL & Conditional `50/50` Graph Engine** (`programs/toro-protocol/src/liq_manager.rs`): mandatory PDA-owned `Asset / toroSOL` Orca Whirlpool pairing (`60%` permanent burn / `40%` LP depth), floor-anchored recentering, adaptive LP fee levers, and `handle_graph` (disc `30`) conditional `50/50` Width-vs-Depth expansion across Tier 0 (`PreferredMember`), Tier 1 (`12Nqk2jy` `proto25` Empire), and Tier 2 (Pyth-verified canonical Orca pools).
-4. **Permissionless OKX PR #4 LST & Composed Router** (`programs/toro-protocol/src/router.rs`): zero-registry `wSOL <-> SPL/T22 LST`, atomic `LST_A <-> LST_B`, and composed `wSOL <-> toroSOL <-> wrapped/launched` swaps with post-CPI balance-delta slippage enforcement and `SlotReferenceFee` (PR #1508) quadratic bot-repetition protection.
-5. **1x Atomic `<= 4,096 B` Solana `TransactionV1` (`0x81`) + Truncation-Proof `emit_cpi!`**: every user and keeper flow executes in a single atomic `TransactionV1` and emits self-CPI events indexed live at **[https://torosol.fun](https://torosol.fun)**.
+This repository holds the Solana program that does this for any X, with its keeper and its router adapters: SOL through a stake pool, any token through a vault. The first coin of the family, [toroSOL](https://github.com/staccDOTsol/torosol), is older and does not depend on this program.
 
-## Authorities, Security & Disclosures
+That is the design. Below is the program as it stands. Every state of the chain on this page was read on 2026-12-25 at slot 485,886,121 (17:48 UTC) unless another time stands next to it. One read-only script reads it again (Python only, no key, nothing is sent):
 
-- **Audit Status**: **Unaudited / Live Mainnet Beta**.
-- **Program Upgrade Authority**: **`331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth`** (active during `v2.x` launchpad rollout on `toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG` / ProgramData `4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw`; the program becomes permanently immutable only after upgrade authority is frozen/revoked).
-- **Per-Mint Token & LP Authorities**:
-  - **Factory launches on `toroWtvp…`**: Each launched LST or wrapped asset has its **own** on-chain program PDA (`LaunchedLst` or `WrapVault`, e.g. `toroUSDC` = `54gbPDBL…`, `toro2USDC` = `7pK3m1kM…`, `toroLST-ARpP` = `CVMAcNmY…`, `stacc` = `GKezbAup…`) holding its Token-2022 `transferFeeConfigAuthority` and `withdrawWithheldAuthority`, and per-pair `ManagedPair` PDAs holding Orca Whirlpool LP NFTs (not `331n`).
-  - **Flagship `toroSOL` (`Gmd2K22W…`)**: Deployed prior to `toroWtvp…` on unmodified Sanctum `SP12tWFx` (`3X1zrKG6…`); its `freezeAuthority` is permanently revoked (`None`), `mintAuthority` is the Sanctum PDA (`yGRadR1W…`), and its StakePool `manager`/`staker` + T22 fee keys are held by operator EOA `331nEBz4…6Mth` (keeper-burned by policy).
-- **Dynamic Per-Mint Token-2022 Transfer Fees**: Transfer fees on launched LSTs and wrapped assets are **dynamically updated on-chain per mint** by permissionless `crank_*_fee_lever` instructions. Do NOT rely on static fee tables; always inspect live `olderTransferFee`, `newerTransferFee`, and the current epoch directly on-chain (`spl-token display <mint> --program-2022`).
-- **Declared Operator Arb-Inducer Flow**: Live DEX volume across `toroSOL` and paired protocol pools includes **declared operator keeper-induced arb flow** (`github.com/staccDOTsol/torosol`) alongside organic DEX trades. Historical floor growth is distinct from new-buyer entry floor, and on-chain redemption floor is distinct from thin-pool DEX spot prices.
-- **Personal / Research Forks Note**: References to `staccDOTsol/agave` or `staccDOTsol/lean-svm-jit` are strictly **personal/research forks and local SBF test toolchains**, NOT Solana mainnet validator or consensus changes.
+```bash
+python3 scripts/check_coins.py
+```
 
-## Live Mainnet Deployment
+## The ratio
 
-| Item | Mainnet Value |
+`ratio = escrow(X) / supply(yielding token)`
+
+It is 1 at the launch. From then on it is what one token pays out, before the exit toll. Take the wrapped SOL coin `GD3zCihwACgDj8fSJKw5nPgPRhgbbscVNtmaW4BThECT`:
+
+**0.002545000 SOL in the vault / 0.002475000 tokens = 1.028283 SOL per token**
+
+One line, no key, nobody to trust. The first answer is the vault, the second the supply:
+
+```bash
+for q in '"getTokenAccountBalance","params":["Gdj1extNe2nypTa7EHh1QJQWbWe6w7ahUU5oZWR5d5vQ"]' '"getTokenSupply","params":["GD3zCihwACgDj8fSJKw5nPgPRhgbbscVNtmaW4BThECT"]'; do curl -s https://api.mainnet-beta.solana.com -H 'content-type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":$q}"; echo; done
+```
+
+## The nine coins that run on it
+
+They are small. Together they hold 0.176 SOL, 1.103 USDC and 0.078 toroSOL. Read them as working examples, not as markets.
+
+| Coin | In the vault or pool | Supply | Ratio | Toll on transfers now, from epoch 1125 (bounds) | To clear now / at the ceilings |
+|---|---|---|---|---|---|
+| xSOL `GD3zCihwACgDj8fSJKw5nPgPRhgbbscVNtmaW4BThECT` | 0.002545000 SOL | 0.002475000 | 1.028283 | 1.50%, 2.00% (1.25% to 3.75%) | 1.21% / 2.03% |
+| xSOL `BiFTmLPu1jvfv3tJ6QLYBTDCHaDTG42sxZL6FAjgdk7w` | 0.001572802 SOL | 0.001508611 | 1.042550 | 1.50%, 2.00% (1.25% to 3.75%) | 0.91% / 2.03% |
+| xSOL `ELL76JT5uHFykrg5EDYo6HFqwNGSTvZ2PExrcr7qf7id` | 0.001908750 SOL | 0.001856250 | 1.028283 | 1.59%, 2.09% (1.25% to 3.75%) | 1.21% / 2.03% |
+| xUSDC `6P4sLxA2jAtPpCovk7q24AJ8ETFWwAu1KBWwVBLDqUJJ` | 1.057349 USDC | 0.000297 | 3,560.098 | 10.00%, 9.50% (5% to 10%) | 7.61% / 10.80% |
+| xUSDC `9XNZc3f2j4eYSPPF5YYbZ8JuCXBgCpk1giSpAdWK5QB` | 0.045451 USDC | 0 | nobody holds any | 10.00%, 9.50% (5% to 10%) | 13.41% / 13.90% |
+| xTORO `8sWLmrh7YcN2dQMk9T9zH6HrP6eCdTzEVa9qiTkEvCEd` | 0.004900500 toroSOL | 0.004851495 | 1.010101 | 9.50%, 9.00% (5% to 10%) | 6.81% / 8.44% |
+| xTORO `2WLijzdi5stcDtPAL1SaCTTTCHFuSsYz1a4NgRb4EYJy` | 0.072821323 toroSOL | 0.001575884 | 46.210 | 1.50%, 3.75% (1.25% to 3.75%) | 8.44% / 8.44% |
+| I057 `8KEDGpE6hmrZDZE4nfiSnpD6ieC3e3zPAvsFMkSY7zFb` | 0.099221206 SOL | 0.095939104 | 1.034210 | 1.75%, 1.50% (1.50% to 5.00%) | 1.16% / 4.12% |
+| toroLST-JAhq `JAhqoPcqNoqjBR6GTekookTJyLvVduqC6ecqCPoq9fYK` | 0.070638684 SOL | 0.070638684 | 1.000000 | 1.50%, 2.25% (1.50% to 5.00%) | 0.65% / no ceiling |
+
+- **The names are only those of torosol.fun.** None of these coins carries a name on the chain, and several share one. The address decides.
+- **"To clear"** is how far the ratio has to climb after your entry before you are ahead of plain X, when you go in and out through the vault or the pool. See "The cap".
+- **46 and 3,560 are not the work of tolls.** On 19 December at 08:11 UTC the operator burned its own tokens of these two coins: [0.069497312 of 0.071073196 xTORO](https://solscan.io/tx/JG8sJLaP5aiMswN5tu7BrV22cEScen8SKSctByBhbYcpJxBJWoksadbcnLTTgsameSRtBnKvPH7LjTseexM58zd) and [10.418569 of 10.424507 xUSDC](https://solscan.io/tx/2L7Bvb7rdW3Y6ejzdFXqyppXsJaNYYgoSNZcxx8AaBEWWkqRU56QVLujxiTvHisRAXBMgAJqRjGEFV2o4g1S2g2). What was in the two vaults then belonged to the few tokens that were left.
+- No yearly figures here: the seven wrapped coins were created and the two pool coins registered between 14 and 19 December 2026.
+
+## One day of one coin
+
+xUSDC `6P4s…` on 25 December. Neither of the two keys is one of the operator's keys named on this page.
+
+| UTC | What happened | In the vault | Supply | Ratio |
+|---|---|---|---|---|
+| before | | 11.340423 USDC | 0.005503 | 2,060.771 |
+| 04:06:33 | `5vmEb…` bought 0.005004 xUSDC from the coin's own Orca pool for 0.0000268 toroSOL, lost 10% of it to the transfer toll and handed 0.004503 back to the vault for 8.945583 USDC. The exit toll of 3.6% stayed in the vault ([transaction](https://solscan.io/tx/4xvSMr87msQ6sYrq9Cu38dCsm1J4GhPmHv4gbTGD5BKSBEAbx4RNH1yyPx1D95K5HUobG6yBoqW4suVoD6JtB9L1)) | 2.394840 USDC | 0.001000 | 2,394.840 |
+| 14:33:36 | `zYxhh…` collected 0.000392 xUSDC of withheld tolls. 0.000263 were burned, for the other 0.000129 the vault paid 0.308934 USDC to the protocol's treasury. In the same transaction the key handed back 0.000311 xUSDC for 1.028557 USDC ([transaction](https://solscan.io/tx/y9bdwAaW947QmjxyocAVnDuEUUJV2LghRaiX5xwxRzzmmA5hiwxGXGUdHC9gPsF67DaQ91EqtU8SLYriEP6NFut)) | 1.057349 USDC | 0.000297 | 3,560.098 |
+
+The ratio rose both times, for whoever held. The one who paid the first time was the pool: nobody had moved its price range since 14 December, so the operator's own liquidity was sold at a price from before the burn. That is the difference between a holder and a liquidity provider.
+
+## The levers: tolls that move by themselves
+
+- **Where they live.** Each coin has its own account (`WrapVault` or `LaunchedLst`) with its levers and a ring of 16 price observations, at least 15 seconds apart (`TwapRingBuffer` in [`crates/toro-common/src/fee_lever.rs`](crates/toro-common/src/fee_lever.rs)). Anybody may send the crank: `crank_lst_fee_lever` in [`launchpad.rs`](programs/toro-protocol/src/launchpad.rs), `crank_wrap_fee_levers` in [`wrap.rs`](programs/toro-protocol/src/wrap.rs).
+- **Toll on transfers** (`apply_twap_snapshot_with_deadband`). Calm: one step toward the resting rate. Movement: up, in proportion to it. A jump beyond the shock mark: straight to the ceiling. Steps under 0.10 points are skipped unless they reach a bound. Token-2022 applies a new toll two epochs later, and while one is waiting no other is written.
+- **Tolls in and out that act at once** (`step_realtime_fee_bps`). Calm, or a market at or below the ratio: one step down toward the minimum. Movement: up. Shock: ceiling.
+- **The ceiling can only fall** (`creator_tune_params` refuses a higher one).
+- **It looks for an optimum, it is not a wall.** A toll that no bot pays burns nothing. In calm it walks down until a crossing pays for some bot; in movement, when crossings pay anyway, it walks up.
+
+The bounds in the source, lowest to highest:
+
+| Lever | Chill | Balanced | MostAggro |
+|---|---|---|---|
+| Toll on transfers | 0.25% to 1% | 0.50% to 2.50% | 1.50% to 5% |
+| Orca pool against toroSOL (`PairFeeLever`, [`liq_manager.rs`](programs/toro-protocol/src/liq_manager.rs)) | 0.15% to 0.60% | 0.25% to 1.20% | 0.30% to 2.50% |
+| The same pool when its price is far from the ratio | 0.02% | 0.02% | 0.02% |
+| Router | 0.02% to 0.15% | 0.05% to 0.30% | 0.10% to 0.50% |
+| Referral share on a wrap | 0.05% to 0.25% | 0.10% to 0.50% | 0.15% to 1% |
+| Stake pool, in and out | 0.10% to 0.50% | 0.25% to 1% | 0.50% to 2% |
+
+**Which coins really run it** (chain, 2026-12-25):
+
+- **All nine coins above.** Each lever has been cranked 3 to 16 times, always by the operator's key `12Nqk2jyA3XNe3rPxAaLFixytmohnMrBfCsdwrCfWNm2`, last on 24 December between 14:06 and 14:37 UTC. I057 and toroLST-JAhq have the MostAggro bounds; the seven wrapped coins have bounds of their own, chosen at their creation.
+- **Not the two Orca pools.** Their levers compute 1.18% (xTORO `8sWL…`) and 0.02% (xUSDC `6P4s…`), but the pools charge a fixed 0.05%, because the pair accounts do not hold the key that sets it.
+- **Not the router.** Its lever has been cranked, but no swap has gone through it: its own counter stands at 0.
+- **Not toroSOL.** Its transfer toll, 3% today, is set by hand with the operator's key `331n…`. No lever acts on it and it has no ceiling.
+
+## The cap
+
+The worst a one-shot holder can still be charged for the way in and the way out: the ceilings of the tolls on that way. The line has to climb by that much after the entry. The climb before the entry is not the buyer's.
+
+- In the table above the first figure uses today's tolls, the second the ceilings, both for the way through the vault or the pool. The two xTORO coins include toroSOL's own 3% each way, which has no ceiling. For toroLST-JAhq the stake pool's tolls are in the hand of a plain wallet, `331n…`, so there is no ceiling to state.
+- On a DEX the toll on transfers applies instead, on each move.
+- An extra toll meets a key from its third trade of a wrapped coin in one slot, or from its seventeenth in about a week (`SlotReferenceFee` in [`slot_reference_fee.rs`](crates/toro-common/src/slot_reference_fee.rs), at most 10%, switched off for xUSDC `6P4s…`). One way in and one way out does not meet it, so it is not part of the cap. So far it has collected nothing.
+
+## The ways out
+
+- **Wrapped coins: at once, from the vault.** `unwrap` pays the ratio minus the exit toll. The toll stays in the vault, so everybody who stays is paid at a higher ratio, and the last holder to leave pays no exit toll at all. After every wrap and unwrap the program checks that the ratio has not fallen (`assert_floor_monotonic` in `wrap.rs`). Eleven unwraps have gone through, by five keys, the last two on 25 December as shown above.
+- **I057, toroLST-JAhq, stacc: from the stake pool's reserve**, through Sanctum's stake pool program. Simulated on 2026-12-25 between slots 485,886,431 and 485,886,543, nothing sent: 0.009590692 I057 pay 0.009854319 SOL, 0.00004747 toroLST-JAhq pay 0.000047398 SOL, 0.01 stacc pay 0.011278487 SOL. All their SOL is in the reserve.
+- **All this holds as long as the program exists.** Its upgrade key is one plain wallet, `331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth`. That wallet can replace or close the program at any time. What closing means shows in the next section.
+
+## What can no longer be paid out
+
+The earlier address of this program, `toroWtvp…`, was [closed on 7 December 2026](https://solscan.io/tx/4TdAYpLMa9nQE8xo3kFugVkbJwM7Lw5QywNDLKmifjC8XJogQmescpPBLZ6FoJ9AogXkFK53YUpMJXuZ2z2DryV1) with the operator's key. A closed address [cannot be deployed to again](https://solana.com/docs/programs/deploying). So no living program can open the vaults that answer to it:
+
+| Coin | Left in the vault | Supply | State |
+|---|---|---|---|
+| toroUSDC `FYyD1er1MQAquZBfncbVbUcoQyrcucyMLrpMTQnUwwG4` | 37.691622 USDC | 16.718758, 7 owners, the largest 97.9% | **cannot be paid out** |
+| toro2USDC `3Sa4PBbWekqtzRZ4ks8zXAyjtgR2fANCFY8nFwWkzKde` | 16.302822 toroUSDC | 0.229674, 7 owners, the largest 78.8% | **cannot be paid out** |
+| bKSH-PUMP `84ox7hwf6UuVgLCzJY1rN2zDBhLP56xmSfrw4qiETRJf` | 0.084596 each of twelve tokens | 0.000477 | cannot be paid out; its program `62c8…` is closed too |
+| toro-kSH `8ahJ2D1VBGACB5y6JTenzDitQqMdGfUfUvZ7m4CV2Cnt` | nothing | 0.007910 | its program `62c8…` is closed too |
+| stacc `8DBGSYB2GZBHcWVnpUdMqyGhMxRbpo7nMFsaUPt7eLFq` | 0.255352848 SOL in its stake pool | 0.225908898 | can be paid out, see above. Its transfer toll is frozen at 5%, and nobody can collect it. The tolls of its pool are frozen too, 2% in and 0.22% out |
+| toroLST-ARpP `ARpP8tFULRYiqoMmdAi4yMycVEuqgBnMkUbj8qBmE1av` | 0.032037798 SOL in its stake pool | 0.028327488 | the pool is alive, the exit was not simulated because no wallet holds any: 96% lie in an Orca pool, the rest in accounts of the closed program. The transfer toll is frozen at 4.25% |
+
+A ratio can still be computed for toroUSDC (2.254 USDC on paper). Nobody will pay it. Do not buy toroUSDC or toro2USDC as a dollar coin.
+
+## Programs and keys
+
+| Program | State |
+|---|---|
+| [`62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP`](https://solscan.io/account/62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP) | alive. Last deployed 2026-12-13 at 16:52:40 UTC (slot 481,081,632), 765,905 bytes, SHA-256 `a7a4bec2ea9c7da69f8c7bafc0c5678a55e2f52d5972d168c4150976cde893a9`, program data [`5BB2Q8MtChtNcJVX89NNoy7nTZtUwi4DtvXUgDKhK3Sb`](https://solscan.io/account/5BB2Q8MtChtNcJVX89NNoy7nTZtUwi4DtvXUgDKhK3Sb), upgrade key `331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth` |
+| [`toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG`](https://solscan.io/account/toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG) | closed on 2026-12-07, for good |
+| [`62c8kgj1MYxCsXqVkxBuTcdKZaBu5rwvkrH1uRpLAiHm`](https://solscan.io/account/62c8kgj1MYxCsXqVkxBuTcdKZaBu5rwvkrH1uRpLAiHm) | closed on 2026-12-08, for good |
+| Sanctum's stake pool program [`SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY`](https://solscan.io/account/SP12tWFxD9oJsVWNavTTBZvMbA6gkAmxtVgxdqvyvhY) | alive, not ours |
+
+**The code in this repository still names the closed address:** `declare_id!` in `programs/toro-protocol/src/lib.rs`, `Anchor.toml`, the keeper's `constants.ts` and both router adapters. As they stand, they call an address that no longer runs anything. Nothing published proves that the binary on the chain was built from this source; what is said above about live coins comes from their accounts, what is said about the rules comes from the source.
+
+## What has run on it so far
+
+All 441 transactions of the living address from its deployment on 13 December to 25 December 2026, 14:33 UTC. The operator's keys `12Nqk…` and `331n…` signed 409 of them, eight other keys 32. Who owns those eight is not known. The list: `getSignaturesForAddress` for `62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP`.
+
+| | Transactions | Signed by |
+|---|---|---|
+| Cranks of the transfer toll levers | 59 | the operator |
+| Cranks of the router's lever and of the protocol share | 165 and 164 | the operator |
+| Coins created or registered | 9 | the operator 4, other keys 5 |
+| Wraps | 14 | the operator 4, other keys 10 |
+| Unwraps | 11 | other keys |
+| Collect and burn | 10 | the operator 4, other keys 6 |
+| Cranks of the two Orca levers | 6 | the operator |
+| Sale of the protocol's share for toroSOL that is burned | 1 | another key |
+| Router swaps, `crank_60_40`, moving a pool's range, `handle_graph` | 0 | |
+
+One transaction can do several of these. The others are preparations: settings, counters for new keys, the two Orca pools, one pool manager handed over, one epoch update.
+
+## What the program does
+
+1. **Launch a coin on a stake pool** ([`launchpad.rs`](programs/toro-protocol/src/launchpad.rs)). Anybody can launch a Token-2022 coin with a toll on transfers on top of an SPL or Sanctum stake pool. Each coin has its own lever (`AutoTwap`, `Hybrid` or `CreatorSet`), and a part of the tolls buys toroSOL that is burned.
+2. **Wrap any token** ([`wrap.rs`](programs/toro-protocol/src/wrap.rs), after PR #694). `escrow / supply` for any SPL or Token-2022 token, also for a wrapped one again (`USDC -> toroUSDC -> toro2USDC`), with a referral share for whoever brings a wrap and a crank that anybody may send to collect and burn. Of the collected tolls a share goes to the protocol's treasury. A falling auction sells that share for toroSOL, which is burned; the price can fall to 0.000001 toroSOL.
+3. **Keep a pool near the ratio** ([`liq_manager.rs`](programs/toro-protocol/src/liq_manager.rs)). A coin can get an Orca pool against toroSOL whose position belongs to the program; two of the nine have one. Of the tolls it collects, 60% are burned and 40% go back into its range (`crank_60_40`; between 40% and 90% burned are allowed). The range can be moved to the ratio, and `handle_graph` can open further pools.
+4. **Route** ([`router.rs`](programs/toro-protocol/src/router.rs), after OKX PR #4). SOL to any pool coin and back, coin to coin, and through toroSOL into wrapped and launched coins. The received amount is checked after every call, and `SlotReferenceFee` (PR #1508) makes repetition in one slot dearer each time.
+5. **One transaction for everything.** Every flow fits into one `TransactionV1` (`0x81`, at most 4,096 bytes) and writes its events through a call to the program itself (`emit_cpi!`), so that no log gets cut. The site of the family is [torosol.fun](https://torosol.fun).
+
+Built with Anchor v2 (`anchor-lang = "=2.0.0-rc.4"`, Pinocchio, `#![no_std]`).
+
+## Disclosures
+
+- **Nobody has audited this program.** It runs on Solana mainnet all the same.
+- **Each coin has its own keys.** For wrapped and launched coins the key that sets and collects the toll on transfers is the coin's own program address (`WrapVault` or `LaunchedLst`), not a person's wallet. Eight of the nine have no creator key either, so their tolls move only through the lever and inside the bounds. toroLST-JAhq has one, the operator's: it can set the transfer toll by hand inside the bounds. toroSOL's are in the hand of the operator, `331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth`; nobody can freeze it, and only the pool program can make new toroSOL.
+- **Tolls change.** Do not rely on a printed one. Read `olderTransferFee`, `newerTransferFee` and the epoch yourself: `spl-token display <mint> --program-2022`.
+- **The operator trades in its own coins, on purpose.** The DEX volume of toroSOL and the paired pools contains declared flow of the operator's scripts ([torosol](https://github.com/staccDOTsol/torosol)). The climb of a ratio in the past is not the return of somebody who enters today, and the ratio is not the price in a thin pool.
+- **Research forks:** links to `staccDOTsol/agave` or `staccDOTsol/lean-svm-jit` mean personal research forks and local test tools, not changes to Solana's validator or consensus.
+
+This page describes a mechanism. It is not advice.
+
+---
+
+## Archive: the first deployment, 1 to 7 December 2026
+
+Everything in this section belongs to the closed address `toroWtvp…`. The links still show what happened then.
+
+| Item | Value then |
 |---|---|
 | Program ID | [`toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG`](https://solscan.io/account/toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG) |
 | ProgramData | [`4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw`](https://solscan.io/account/4jGmdfREbvB4s4sfF8HD2JMnbbJBQ6TeE73j8YvZoYcw) (`811,784` bytes allocated) |
-| Upgrade Authority | [`331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth`](https://solscan.io/account/331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth) (active during `v2.x` beta) |
-| Audit Status | Unaudited / Live Mainnet Beta |
-| Live `v2.2` Deploy Slot / Size | Slot `476107808` · `806,736` bytes (`54` ixs incl. `disc 31`, `disc 55`, `disc 56`) · SHA-256 `f61335638addb2311a9aebd348b8b65f80ffdd6c286012f5f8d6d017acde7f9e` |
-| Live `v2.2` Upgrade / Extend TXs | [Upgrade `L75BNoq…`](https://solscan.io/tx/L75BNoqTvudhTAJEQGfJiZJ2KQDhaeznC7F9MEqBqzAe89GfpcHBfMW9y1DxLFNoNJQurHKxs1U26WmsS2ZMnS8) · [Extend `5jWc4HRS…`](https://solscan.io/tx/5jWc4HRSuW9N1uUPnhz5HGNDrZy1TfwW9i4bTYHpGvFqe26GgNQS5A3ivhj9zFSUde3hVij6jYFvY3hUtft3NKra) |
-| Live `disc 56` PDA Manager TXs (`2/2`) | [`toroLST-ARpP` `4qJ39cD4…`](https://solscan.io/tx/4qJ39cD4bpNwN1zi7pAz7gs1bThi49KbTQdaHSYKRzyd9U6gYUSULiGARG47AgvQAZKTFhXXaGNi8yHrnTxfPivS) · [`stacc` `3Vfvexsi…`](https://solscan.io/tx/3VfvexsiKsErTEYwCqE6dpMtWtrvVjvSuUb37xgukDeBuhcxLSayNqGgPtX5LHKjibBVjt7N78UsCMFEEaHtk8BT) |
-| Initial `v2.0` Deploy TX (Slot `476023942`) | [`3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR`](https://solscan.io/tx/3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR) |
-| `ProtocolConfig` PDA | [`5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf`](https://solscan.io/account/5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf) (`MostAggro`) |
-| `RouterConfig` PDA | [`3fQJyGME4AJrfTCYUh1s6zP4mNGmfio7KW5hLM61UoC6`](https://solscan.io/account/3fQJyGME4AJrfTCYUh1s6zP4mNGmfio7KW5hLM61UoC6) |
-| Flagship `toroSOL` Mint | [`Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt`](https://solscan.io/account/Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt) |
-| BlenderVaults Mainnet Programs | `blender_vaults` [`8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ`](https://solscan.io/account/8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ) · `blender_venue` [`9ENg28pf5XrzQb9syLZyb9VWmUT4widnNyR3aaCN43k7`](https://solscan.io/account/9ENg28pf5XrzQb9syLZyb9VWmUT4widnNyR3aaCN43k7) · `blender_binary` [`55U6wiXKCSjh8YzN1hmcaag2cEmRKW7NXGVpC15dKwen`](https://solscan.io/account/55U6wiXKCSjh8YzN1hmcaag2cEmRKW7NXGVpC15dKwen) |
-| BlenderVaults `toroSOL/USDC` Mainnet Accounts | Vault [`DjZvjPiaZKgmfmgZoypAME6xJKPware2RTb1d62bxFon`](https://solscan.io/account/DjZvjPiaZKgmfmgZoypAME6xJKPware2RTb1d62bxFon) · ShortPool [`GnsbrqxuWD2bgAow7DYxJAdnbEBFANmt2jjKBK7zWDJP`](https://solscan.io/account/GnsbrqxuWD2bgAow7DYxJAdnbEBFANmt2jjKBK7zWDJP) · VenueMarket [`FwX2X3iFyk41A6PwQAYnBfMCf313j4YbptgWWUbiyERi`](https://solscan.io/account/FwX2X3iFyk41A6PwQAYnBfMCf313j4YbptgWWUbiyERi) · VenueBank [`DeNZ5P3ohEDJ4YjRKEMfTPYtDLVVF2BSyLrAYGQu3xuh`](https://solscan.io/account/DeNZ5P3ohEDJ4YjRKEMfTPYtDLVVF2BSyLrAYGQu3xuh) · BinaryMarket [`HnmDxSe9Bmn1cw6LkEhPa46w3avycMMVxjRVjLqCsdDJ`](https://solscan.io/account/HnmDxSe9Bmn1cw6LkEhPa46w3avycMMVxjRVjLqCsdDJ) |
-| Live App & Explorer | [https://torosol.fun](https://torosol.fun) |
+| Upgrade Authority | [`331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth`](https://solscan.io/account/331nEBz4i3XjyaUHVyHnpw9xBoW7D6P1qMPnUPd76Mth) (until the address was closed) |
+| `v2.2`: deploy slot and size | Slot `476107808` · `806,736` bytes (`54` ixs incl. `disc 31`, `disc 55`, `disc 56`) · SHA-256 `f61335638addb2311a9aebd348b8b65f80ffdd6c286012f5f8d6d017acde7f9e` |
+| `v2.2`: upgrade and extend transactions | [Upgrade `L75BNoq…`](https://solscan.io/tx/L75BNoqTvudhTAJEQGfJiZJ2KQDhaeznC7F9MEqBqzAe89GfpcHBfMW9y1DxLFNoNJQurHKxs1U26WmsS2ZMnS8) · [Extend `5jWc4HRS…`](https://solscan.io/tx/5jWc4HRSuW9N1uUPnhz5HGNDrZy1TfwW9i4bTYHpGvFqe26GgNQS5A3ivhj9zFSUde3hVij6jYFvY3hUtft3NKra) |
+| `disc 56`: pool manager handed to the program (2 of 2) | [`toroLST-ARpP` `4qJ39cD4…`](https://solscan.io/tx/4qJ39cD4bpNwN1zi7pAz7gs1bThi49KbTQdaHSYKRzyd9U6gYUSULiGARG47AgvQAZKTFhXXaGNi8yHrnTxfPivS) · [`stacc` `3Vfvexsi…`](https://solscan.io/tx/3VfvexsiKsErTEYwCqE6dpMtWtrvVjvSuUb37xgukDeBuhcxLSayNqGgPtX5LHKjibBVjt7N78UsCMFEEaHtk8BT) |
+| First `v2.0` deploy transaction (slot `476023942`) | [`3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR`](https://solscan.io/tx/3Td1CENn4c91EwQNrHBm6dEXYAQ7rpimm6ARU5K6c4ZtfieaPpTutFCDyF1cWwqyQmem5UMHsPdpJPuF7kgsiCNR) |
+| `ProtocolConfig` | [`5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf`](https://solscan.io/account/5kk4kMach5poWsQcs7pqUWgyd5ALW7xAw7sLatyxfSkf) (`MostAggro`) |
+| `RouterConfig` | [`3fQJyGME4AJrfTCYUh1s6zP4mNGmfio7KW5hLM61UoC6`](https://solscan.io/account/3fQJyGME4AJrfTCYUh1s6zP4mNGmfio7KW5hLM61UoC6) |
+| toroSOL mint (not part of this program, alive) | [`Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt`](https://solscan.io/account/Gmd2K22WVRjhMH7eFfAWNa2y782zKSgHcgd8Gd457Mzt) |
+| BlenderVaults programs (closed as well) | `blender_vaults` [`8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ`](https://solscan.io/account/8gyrzcYivmXj4itFgTTbXbdnusVUQRQ6AyqhQvqo8XXQ) · `blender_venue` [`9ENg28pf5XrzQb9syLZyb9VWmUT4widnNyR3aaCN43k7`](https://solscan.io/account/9ENg28pf5XrzQb9syLZyb9VWmUT4widnNyR3aaCN43k7) · `blender_binary` [`55U6wiXKCSjh8YzN1hmcaag2cEmRKW7NXGVpC15dKwen`](https://solscan.io/account/55U6wiXKCSjh8YzN1hmcaag2cEmRKW7NXGVpC15dKwen) |
+| BlenderVaults `toroSOL/USDC` accounts (leftovers) | Vault [`DjZvjPiaZKgmfmgZoypAME6xJKPware2RTb1d62bxFon`](https://solscan.io/account/DjZvjPiaZKgmfmgZoypAME6xJKPware2RTb1d62bxFon) · ShortPool [`GnsbrqxuWD2bgAow7DYxJAdnbEBFANmt2jjKBK7zWDJP`](https://solscan.io/account/GnsbrqxuWD2bgAow7DYxJAdnbEBFANmt2jjKBK7zWDJP) · VenueMarket [`FwX2X3iFyk41A6PwQAYnBfMCf313j4YbptgWWUbiyERi`](https://solscan.io/account/FwX2X3iFyk41A6PwQAYnBfMCf313j4YbptgWWUbiyERi) · VenueBank [`DeNZ5P3ohEDJ4YjRKEMfTPYtDLVVF2BSyLrAYGQu3xuh`](https://solscan.io/account/DeNZ5P3ohEDJ4YjRKEMfTPYtDLVVF2BSyLrAYGQu3xuh) · BinaryMarket [`HnmDxSe9Bmn1cw6LkEhPa46w3avycMMVxjRVjLqCsdDJ`](https://solscan.io/account/HnmDxSe9Bmn1cw6LkEhPa46w3avycMMVxjRVjLqCsdDJ) |
 
-### Confirmed Mainnet Gate 3 E2E Receipts (`24 / 24` Txs)
+### The 24 test transactions of 1 December
 
-Full catalog of every confirmed mainnet transaction, created mint, StakePool, `WrapVault`, `ManagedPair`, Orca Whirlpool, `0x81` wire size, CU count, and decoded `emit_cpi!` event:
+Every confirmed transaction with the coins, stake pools, vaults, pairs and Orca pools it created, its size, its compute units and its decoded events:
 
 - Markdown report: [docs/MAINNET_E2E_RECEIPTS.md](docs/MAINNET_E2E_RECEIPTS.md)
 - Machine-readable JSON: [receipts/mainnet_e2e_catalog.json](receipts/mainnet_e2e_catalog.json)
 - Reproducible script: [scripts/mainnet_e2e_litany.ts](scripts/mainnet_e2e_litany.ts)
 
-Highlights proved live on mainnet (`100%` `0x81` `TransactionV1`, max `1,421 B <= 4,096 B`):
-- **Recursive PR #694 Shield Stack**: `USDC` -> `toroUSDC` (`FYyD1er1MQAquZBfncbVbUcoQyrcucyMLrpMTQnUwwG4`, `1.000000 -> 1.010452 USDC`, `+1.05%`) -> `toro2USDC` (`3Sa4PBbWekqtzRZ4ks8zXAyjtgR2fANCFY8nFwWkzKde`, `1.000000 -> 1.017923 toroUSDC`, `+1.79%`) = **`1.028562x` stacked USDC floor (`+2.86%`)** at Gate 3 completion (continuing to climb via live fee burns).
-- **Live T22 Transfer-Fee StakePool LST Launch**: `ARpP8tFULRYiqoMmdAi4yMycVEuqgBnMkUbj8qBmE1av` on Sanctum `SP12tWFx...` StakePool `75h5aG9VPdsVrE9jjUF79zVJJgvQMdLmyHP76RUFGyrh` (`1.000000 -> 1.015192 SOL`, `+1.52%`) + atomic OKX PR #4 `swap_lst_to_lst` into `toroSOL`.
-- **PDA-Held `toroUSDC / toroSOL` POL & `handle_graph` (disc `30`)**: `ManagedPair` `DnNSoB1KQrrue2rZdjDgc8eYxBU7KnE1o4AQDZPZ3LNr`, core Whirlpool `AowCFrJnuwXFCqXrukTpnrAwUsN8TjKcLLWdDg5ENrW6`, and Tier-0 `PreferredMember` Width edge `toro2USDC / toroSOL` (`BDVSAJqju1thg2KtCn3ei3QLpjqFoyKeTTo24XzzKwh8`) expanded via [`5Zfsb9qPVK...`](https://solscan.io/tx/5Zfsb9qPVKcRpTnjLjgEjpouagQ7ewySoiGpW8PCp3inkt3YYF5eyxy3rQZs5gMBwFHY6ChaDCF82DAAoH6zNDsB).
+What they showed on mainnet (all as `0x81` `TransactionV1`, the largest 1,421 bytes):
+- **A wrap of a wrap (PR #694)**: `USDC` -> `toroUSDC` (`FYyD1er1MQAquZBfncbVbUcoQyrcucyMLrpMTQnUwwG4`, `1.000000 -> 1.010452 USDC`, `+1.05%`) -> `toro2USDC` (`3Sa4PBbWekqtzRZ4ks8zXAyjtgR2fANCFY8nFwWkzKde`, `1.000000 -> 1.017923 toroUSDC`, `+1.79%`) = **`1.028562x` stacked USDC floor (`+2.86%`)** at the end of the test. Neither coin can be paid out any more.
+- **A coin launched on a stake pool**: `ARpP8tFULRYiqoMmdAi4yMycVEuqgBnMkUbj8qBmE1av` on Sanctum `SP12tWFx...` StakePool `75h5aG9VPdsVrE9jjUF79zVJJgvQMdLmyHP76RUFGyrh` (`1.000000 -> 1.015192 SOL`, `+1.52%`) + atomic OKX PR #4 `swap_lst_to_lst` into `toroSOL`.
+- **A pool position held by the program, and `handle_graph` (disc `30`)**: `ManagedPair` `DnNSoB1KQrrue2rZdjDgc8eYxBU7KnE1o4AQDZPZ3LNr`, core Whirlpool `AowCFrJnuwXFCqXrukTpnrAwUsN8TjKcLLWdDg5ENrW6`, and Tier-0 `PreferredMember` Width edge `toro2USDC / toroSOL` (`BDVSAJqju1thg2KtCn3ei3QLpjqFoyKeTTo24XzzKwh8`) expanded via [`5Zfsb9qPVK...`](https://solscan.io/tx/5Zfsb9qPVKcRpTnjLjgEjpouagQ7ewySoiGpW8PCp3inkt3YYF5eyxy3rQZs5gMBwFHY6ChaDCF82DAAoH6zNDsB).
 
 ## Repository Layout
 
@@ -65,7 +209,7 @@ Highlights proved live on mainnet (`100%` `0x81` `TransactionV1`, max `1,421 B <
 | `crates/toro-common/` | Shared `#![no_std]` math, StakePool/T22/Orca layouts, PR #694 rate math, `FeeLever` TWAP ring buffer, and PR #1508 `SlotReferenceFee` ratchet |
 | `packages/toro-keeper/` | Standalone open-source permissionless keeper CLI & SDK ([`@staccdot/toro-keeper`](packages/toro-keeper/README.md)) |
 | `adapters/` | Zero-registry aggregator adapters ([adapters/toro_router.rs](adapters/toro_router.rs), [adapters/toro_router.ts](adapters/toro_router.ts)) matching OKX PR #4 ergonomics |
-| `scripts/` | Mainnet E2E litany & receipt cataloguer ([scripts/mainnet_e2e_litany.ts](scripts/mainnet_e2e_litany.ts)) |
+| `scripts/` | [scripts/check_coins.py](scripts/check_coins.py) reads every coin from the chain, nothing is sent. [scripts/mainnet_e2e_litany.ts](scripts/mainnet_e2e_litany.ts) made the test transactions of 1 December and their catalog |
 | `docs/` | Mainnet receipts, Anchor v2 build guide, PR #694 / PR #1508 / PR #4 technical specs, and `lean-svm-jit` Anchor v2 patch |
 | `receipts/` | Structured JSON receipt catalog (`mainnet_e2e_catalog.json`) |
 
