@@ -9,6 +9,7 @@ import {
   MIN_PROCEEDS_SPLIT_USD,
 } from './proceeds_split.js'
 import { ToroKeeperRunner, loadKeeperKeypair } from './runner.js'
+import { SERVER_COMMANDS, runServerCommand, type ServerCommand } from './server_cli.js'
 import { generateLaunchdPlist } from './splice.js'
 
 export interface ParsedCliOptions {
@@ -66,6 +67,13 @@ export function formatCliHelp(): string {
     '  --helius-rebate-address <pk>     Optional Helius backrun rebate address (opt-in; only on *.helius-rpc.com)',
     '  --print-launchd                  Print macOS launchd sidecar plist template and exit',
     '  -h, --help                       Show this help message',
+    '',
+    'Server keeper (all permissionless upkeep for toroSOL and what was launched on it):',
+    '  toro-keeper serve                Run as a service; waits below its floor of 0.02 SOL',
+    '  toro-keeper simulate --payer <pubkey>  One full round against mainnet; signs and sends nothing',
+    '  toro-keeper status               Balance, last epoch update per pool, last crank per kind, errors',
+    '  toro-keeper keygen               Make a new key file and print its address',
+    '  Files: --keypair <path>, --record <path>; RPC nodes: TORO_KEEPER_RPC_URLS, separated by commas',
   ].join('\n')
 }
 
@@ -316,6 +324,11 @@ export function parseCliArgs(
 }
 
 async function main(): Promise<void> {
+  const [command, ...rest] = process.argv.slice(2)
+  if (SERVER_COMMANDS.includes(command as ServerCommand)) {
+    await runServerCommand(command as ServerCommand, rest, process.env)
+    return
+  }
   const opts = parseCliArgs(process.argv.slice(2), process.env)
 
   if (opts.help) {
