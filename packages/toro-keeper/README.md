@@ -1,6 +1,8 @@
 # @staccdot/toro-keeper
 
-Permissionless, open-source program keeper for **`toro-protocol`** (`toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG`).
+> **This version calls the closed address `toroWtvp7DNVwSBp3RiYf3g8yydrmRUgmmvfHkwBbqG` and finds nothing to do there.** The keeper that runs on a server since 25 December 2026, for the living program `62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP`, is on the branch [`feat/server-keeper`](https://github.com/staccDOTsol/toro-protocol/tree/feat/server-keeper/packages/toro-keeper).
+
+Permissionless, open-source program keeper for **`toro-protocol`**.
 
 Anyone can run `toro-keeper` with their own Solana wallet to discover live `toro-protocol` accounts, evaluate profitable permissionless cranks, simulate atomically, and earn capped on-chain fee-surplus bounties (`<= 250 bp`).
 
@@ -42,8 +44,10 @@ Anyone can run `toro-keeper` with their own Solana wallet to discover live `toro
 
 ### Install
 
+The package is **not on npm**, and nobody has registered its name there. If a package of this name ever turns up on npm, it is not ours unless this page says so: a keeper gets to read a key file, so don't install it. Build it from this folder; `toro-keeper` below stands for `node dist/cli.js`:
+
 ```bash
-npm install -g @staccdot/toro-keeper
+npm install && npm run build
 ```
 
 ### Dry-Run One Cycle (Safe Default)

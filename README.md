@@ -263,7 +263,7 @@ What they showed on mainnet (all as `0x81` `TransactionV1`, the largest 1,421 by
 |---|---|
 | `programs/toro-protocol/` | Unified Anchor v2 (Pinocchio) on-chain program (`launchpad`, `wrap`, `liq_manager`, `router`, `fee_levers`, `slot_ref_fee`, `cpi`, `state`) + `lean-svm-jit` / `litesvm` adversarial SBF tests |
 | `crates/toro-common/` | Shared `#![no_std]` math, StakePool/T22/Orca layouts, PR #694 rate math, `FeeLever` TWAP ring buffer, and PR #1508 `SlotReferenceFee` ratchet |
-| `packages/toro-keeper/` | Standalone open-source permissionless keeper CLI & SDK ([`@staccdot/toro-keeper`](packages/toro-keeper/README.md)) |
+| `packages/toro-keeper/` | [The keeper](packages/toro-keeper/README.md) in its first version, for the closed address. The one that runs is on the branch [`feat/server-keeper`](https://github.com/staccDOTsol/toro-protocol/tree/feat/server-keeper/packages/toro-keeper). Not on npm |
 | `adapters/` | Zero-registry aggregator adapters ([adapters/toro_router.rs](adapters/toro_router.rs), [adapters/toro_router.ts](adapters/toro_router.ts)) matching OKX PR #4 ergonomics |
 | `scripts/` | [scripts/check_coins.py](scripts/check_coins.py) reads every coin from the chain, nothing is sent. [scripts/mainnet_e2e_litany.ts](scripts/mainnet_e2e_litany.ts) made the test transactions of 1 December and their catalog |
 | `docs/` | Mainnet receipts, Anchor v2 build guide, PR #694 / PR #1508 / PR #4 technical specs, and `lean-svm-jit` Anchor v2 patch |
