@@ -6,17 +6,17 @@
 
 # toro-protocol
 
-**Given X, hold yielding-X.** A bot pays a toll to close an edge. The toll is burned. Your claim on X steps up. That step opens the next edge. You are not the liquidity provider. You are not staking.
+**Given X, hold yielding-X.** A bot pays a toll to close an edge. Part of the toll is burned. Your claim on X steps up. That step opens the next edge. You are not the liquidity provider, and the climb is not a staking yield.
 
 This repository holds the Solana program that does this for any X, with its keeper and its router adapters: SOL through a stake pool, any token through a vault. The first coin of the family, [toroSOL](https://github.com/staccDOTsol/torosol), is older and does not depend on this program.
 
-That is the design. Below is the program as it stands. Every state of the chain on this page was read on 2026-12-25 between slot 485,886,121 (17:48 UTC) and slot 485,940,045 (21:03 UTC) unless another time stands next to it. One read-only script reads it again (Python only, no key, nothing is sent):
+That is the design. Below is the program as it stands. The nine coins were read on 2026-12-26 at 02:12 UTC (slot 486,025,955), every other state of the chain on 2026-12-25 between slot 485,886,121 (17:48 UTC) and slot 485,940,045 (21:03 UTC), unless another time stands next to it. One read-only script reads it again (Python only, no key, nothing is sent):
 
 ```bash
 python3 scripts/check_coins.py
 ```
 
-Live: [torosol.fun](https://torosol.fun/), where each coin has a page of its own with its line, the way in and the way out, and the same numbers as JSON at [torosol.fun/v1/assets](https://torosol.fun/v1/assets).
+Live: [torosol.fun](https://torosol.fun/). Each coin has a page of its own with its line. You can go in with SOL and come out with SOL, whatever the coin is made of. Anybody can make a new one at [torosol.fun/create](https://torosol.fun/create), of SOL, USDC or toroSOL. The same numbers as JSON: [torosol.fun/v1/assets](https://torosol.fun/v1/assets).
 
 ## The ratio
 
@@ -34,37 +34,38 @@ for q in '"getTokenAccountBalance","params":["Gdj1extNe2nypTa7EHh1QJQWbWe6w7ahUU
 
 ## The nine coins that run on it
 
-They are small. Together they hold 0.158 SOL, 1.103 USDC and 0.078 toroSOL. Read them as working examples, not as markets. The name leads to the coin's page on the site, the address to the chain.
+They are small. Together they hold 0.158 SOL, 1.060 USDC and 0.078 toroSOL. Read them as working examples, not as markets. The name leads to the coin's page on the site, the address to the chain.
 
-| Coin | In the vault or pool | Supply | Ratio | Toll on transfers now, from epoch 1125 (bounds) | To clear now / at the ceilings |
+| Coin | In the vault or pool | Supply | Ratio | Toll on transfers now, from epoch 1127 (bounds) | To clear now / at the ceilings |
 |---|---|---|---|---|---|
-| [xSOL](https://torosol.fun/a/GD3zCihwACgDj8fSJKw5nPgPRhgbbscVNtmaW4BThECT) [`GD3z…hECT`](https://solscan.io/token/GD3zCihwACgDj8fSJKw5nPgPRhgbbscVNtmaW4BThECT) | 0.002545000 SOL | 0.002475000 | 1.028283 | 1.50%, 2.00% (1.25% to 3.75%) | 0.50% / 2.03% |
-| [xSOL](https://torosol.fun/a/BiFTmLPu1jvfv3tJ6QLYBTDCHaDTG42sxZL6FAjgdk7w) [`BiFT…dk7w`](https://solscan.io/token/BiFTmLPu1jvfv3tJ6QLYBTDCHaDTG42sxZL6FAjgdk7w) | 0.001572802 SOL | 0.001508611 | 1.042550 | 1.50%, 2.00% (1.25% to 3.75%) | 0.50% / 2.03% |
-| [xSOL](https://torosol.fun/a/ELL76JT5uHFykrg5EDYo6HFqwNGSTvZ2PExrcr7qf7id) [`ELL7…f7id`](https://solscan.io/token/ELL76JT5uHFykrg5EDYo6HFqwNGSTvZ2PExrcr7qf7id) | 0.001908750 SOL | 0.001856250 | 1.028283 | 1.59%, 2.09% (1.25% to 3.75%) | 0.50% / 2.03% |
-| [xUSDC](https://torosol.fun/a/6P4sLxA2jAtPpCovk7q24AJ8ETFWwAu1KBWwVBLDqUJJ) [`6P4s…qUJJ`](https://solscan.io/token/6P4sLxA2jAtPpCovk7q24AJ8ETFWwAu1KBWwVBLDqUJJ) | 1.057349 USDC | 0.000297 | 3,560.098 | 10.00%, 9.50% (5% to 10%) | 9.88% / 10.80% |
-| [xUSDC](https://torosol.fun/a/9XNZc3f2j4eYSPPF5YYbZ8JuCXBgCpk1giSpAdWK5QB) [`9XNZ…K5QB`](https://solscan.io/token/9XNZc3f2j4eYSPPF5YYbZ8JuCXBgCpk1giSpAdWK5QB) | 0.045451 USDC | 0 | nobody holds any | 10.00%, 9.50% (5% to 10%) | 11.51% / 13.90% |
-| [xTORO](https://torosol.fun/a/8sWLmrh7YcN2dQMk9T9zH6HrP6eCdTzEVa9qiTkEvCEd) [`8sWL…vCEd`](https://solscan.io/token/8sWLmrh7YcN2dQMk9T9zH6HrP6eCdTzEVa9qiTkEvCEd) | 0.004831952 toroSOL | 0.004600468 | 1.050317 | 9.50%, 9.00% (5% to 10%) | 6.81% / 8.44% |
-| [xTORO](https://torosol.fun/a/2WLijzdi5stcDtPAL1SaCTTTCHFuSsYz1a4NgRb4EYJy) [`2WLi…EYJy`](https://solscan.io/token/2WLijzdi5stcDtPAL1SaCTTTCHFuSsYz1a4NgRb4EYJy) | 0.072821323 toroSOL | 0.001575884 | 46.210 | 1.50%, 3.75% (1.25% to 3.75%) | 6.81% / 8.44% |
-| [I057](https://torosol.fun/a/8KEDGpE6hmrZDZE4nfiSnpD6ieC3e3zPAvsFMkSY7zFb) [`8KED…7zFb`](https://solscan.io/token/8KEDGpE6hmrZDZE4nfiSnpD6ieC3e3zPAvsFMkSY7zFb) | 0.099221206 SOL | 0.095939104 | 1.034210 | 1.75%, 1.50% (1.50% to 5.00%) | 1.16% / 4.12% |
-| [toroLST-JAhq](https://torosol.fun/a/JAhqoPcqNoqjBR6GTekookTJyLvVduqC6ecqCPoq9fYK) [`JAhq…9fYK`](https://solscan.io/token/JAhqoPcqNoqjBR6GTekookTJyLvVduqC6ecqCPoq9fYK) | 0.052818303 SOL | 0.022501870 | 2.347285 | 1.50%, 2.25% (1.50% to 5.00%) | 0.65% / no ceiling |
+| [xSOL](https://torosol.fun/a/GD3zCihwACgDj8fSJKw5nPgPRhgbbscVNtmaW4BThECT) [`GD3z…hECT`](https://solscan.io/token/GD3zCihwACgDj8fSJKw5nPgPRhgbbscVNtmaW4BThECT) | 0.002545000 SOL | 0.002475000 | 1.028283 | 2.00%, 1.50% (1.25% to 3.75%) | 0.50% / 2.03% |
+| [xSOL](https://torosol.fun/a/BiFTmLPu1jvfv3tJ6QLYBTDCHaDTG42sxZL6FAjgdk7w) [`BiFT…dk7w`](https://solscan.io/token/BiFTmLPu1jvfv3tJ6QLYBTDCHaDTG42sxZL6FAjgdk7w) | 0.001572802 SOL | 0.001508611 | 1.042550 | 2.00%, 1.50% (1.25% to 3.75%) | 0.50% / 2.03% |
+| [xSOL](https://torosol.fun/a/ELL76JT5uHFykrg5EDYo6HFqwNGSTvZ2PExrcr7qf7id) [`ELL7…f7id`](https://solscan.io/token/ELL76JT5uHFykrg5EDYo6HFqwNGSTvZ2PExrcr7qf7id) | 0.001908750 SOL | 0.001856250 | 1.028283 | 2.09%, 1.59% (1.25% to 3.75%) | 0.50% / 2.03% |
+| [xUSDC](https://torosol.fun/a/6P4sLxA2jAtPpCovk7q24AJ8ETFWwAu1KBWwVBLDqUJJ) [`6P4s…qUJJ`](https://solscan.io/token/6P4sLxA2jAtPpCovk7q24AJ8ETFWwAu1KBWwVBLDqUJJ) | 1.014628 USDC | 0.000258 | 3,932.667 | 9.50%, 9.00% (5% to 10%) | 8.51% / 10.80% |
+| [xUSDC](https://torosol.fun/a/9XNZc3f2j4eYSPPF5YYbZ8JuCXBgCpk1giSpAdWK5QB) [`9XNZ…K5QB`](https://solscan.io/token/9XNZc3f2j4eYSPPF5YYbZ8JuCXBgCpk1giSpAdWK5QB) | 0.045451 USDC | 0 | nobody holds any | 9.50%, 9.00% (5% to 10%) | 10.11% / 13.90% |
+| [xTORO](https://torosol.fun/a/8sWLmrh7YcN2dQMk9T9zH6HrP6eCdTzEVa9qiTkEvCEd) [`8sWL…vCEd`](https://solscan.io/token/8sWLmrh7YcN2dQMk9T9zH6HrP6eCdTzEVa9qiTkEvCEd) | 0.004831952 toroSOL | 0.004600468 | 1.050317 | 9.00%, 8.50% (5% to 10%) | 6.81% / 8.44% |
+| [xTORO](https://torosol.fun/a/2WLijzdi5stcDtPAL1SaCTTTCHFuSsYz1a4NgRb4EYJy) [`2WLi…EYJy`](https://solscan.io/token/2WLijzdi5stcDtPAL1SaCTTTCHFuSsYz1a4NgRb4EYJy) | 0.072821323 toroSOL | 0.001575884 | 46.210 | 3.75%, 3.25% (1.25% to 3.75%) | 6.81% / 8.44% |
+| [I057](https://torosol.fun/a/8KEDGpE6hmrZDZE4nfiSnpD6ieC3e3zPAvsFMkSY7zFb) [`8KED…7zFb`](https://solscan.io/token/8KEDGpE6hmrZDZE4nfiSnpD6ieC3e3zPAvsFMkSY7zFb) | 0.099221206 SOL | 0.095939104 | 1.034210 | 1.50%, no change waiting (1.50% to 5.00%) | 1.16% / 4.12% |
+| [toroLST-JAhq](https://torosol.fun/a/JAhqoPcqNoqjBR6GTekookTJyLvVduqC6ecqCPoq9fYK) [`JAhq…9fYK`](https://solscan.io/token/JAhqoPcqNoqjBR6GTekookTJyLvVduqC6ecqCPoq9fYK) | 0.052818303 SOL | 0.022501870 | 2.347285 | 2.25%, 1.50% (1.50% to 5.00%) | 0.65% / no ceiling |
 
 - **The names are only those of torosol.fun.** None of these coins carries a name on the chain, and several share one. The address decides; the full one is behind each short form.
 - **"To clear"** is how far the ratio has to climb after your entry before you are ahead of plain X, when you go in and out through the vault or the pool. See "The cap".
-- **2.35 is the work of tolls that had piled up.** Until 25 December nobody had collected the tolls of toroLST-JAhq, and 99% of its supply lay withheld in accounts. At 19:02 UTC the [keeper](#the-keeper) collected them for the first time and burned 0.0479 of the 0.0706 tokens. For a part of these the pool paid 0.0176 SOL, which bought toroSOL that was burned as well. The rest went to the account for the coin's own pool and to its creator, the operator ([transaction](https://solscan.io/tx/zLziN8xyMBLV9SFTJmCgBryM1MMyjGSaF3D7odzhukxZsZ41zTJMFMsmqeQBccPukQR5J3KcJGRDhseWfqfBPED)). Such a pile is there only once. Today nobody but program accounts and the operator's keys holds this coin.
-- **46 and 3,560 are not the work of tolls.** On 19 December at 08:11 UTC the operator burned its own tokens of these two coins: [0.069497312 of 0.071073196 xTORO](https://solscan.io/tx/JG8sJLaP5aiMswN5tu7BrV22cEScen8SKSctByBhbYcpJxBJWoksadbcnLTTgsameSRtBnKvPH7LjTseexM58zd) and [10.418569 of 10.424507 xUSDC](https://solscan.io/tx/2L7Bvb7rdW3Y6ejzdFXqyppXsJaNYYgoSNZcxx8AaBEWWkqRU56QVLujxiTvHisRAXBMgAJqRjGEFV2o4g1S2g2). What was in the two vaults then belonged to the few tokens that were left.
+- **2.35 is the work of tolls that had piled up.** Until 25 December nobody had collected the tolls of toroLST-JAhq, and 99% of its supply lay withheld in accounts. At 19:02 UTC the [keeper](#the-keeper) collected them for the first time: 0.0706 tokens. 0.0303 were burned. For another 0.0176 the pool paid 0.0176 SOL, which bought 0.0053 toroSOL that was burned as well. 0.0202 went to the account for the coin's own pool, 0.0014 to its creator, the operator, and 0.0011 to the keeper as a tip ([transaction](https://solscan.io/tx/zLziN8xyMBLV9SFTJmCgBryM1MMyjGSaF3D7odzhukxZsZ41zTJMFMsmqeQBccPukQR5J3KcJGRDhseWfqfBPED)). Such a pile is there only once. Today nobody but program accounts and the operator's keys holds this coin.
+- **46 and 3,933 are mostly not the work of tolls.** On 19 December at 08:11 UTC the operator burned its own tokens of these two coins: [0.069497312 of 0.071073196 xTORO](https://solscan.io/tx/JG8sJLaP5aiMswN5tu7BrV22cEScen8SKSctByBhbYcpJxBJWoksadbcnLTTgsameSRtBnKvPH7LjTseexM58zd) and [10.418569 of 10.424507 xUSDC](https://solscan.io/tx/2L7Bvb7rdW3Y6ejzdFXqyppXsJaNYYgoSNZcxx8AaBEWWkqRU56QVLujxiTvHisRAXBMgAJqRjGEFV2o4g1S2g2). What was in the two vaults then belonged to the few tokens that were left.
 - No yearly figures here: the seven wrapped coins were created and the two pool coins registered between 14 and 19 December 2026.
 
 ## One day of one coin
 
-xUSDC `6P4s…` on 25 December. Neither of the two keys is one of the operator's keys named on this page.
+xUSDC `6P4s…` on 25 December. Neither `5vmEb…` nor `zYxhh…` is one of the operator's keys named on this page.
 
 | UTC | What happened | In the vault | Supply | Ratio |
 |---|---|---|---|---|
 | before | | 11.340423 USDC | 0.005503 | 2,060.771 |
 | 04:06:33 | `5vmEb…` bought 0.005004 xUSDC from the coin's own Orca pool for 0.0000268 toroSOL, lost 10% of it to the transfer toll and handed 0.004503 back to the vault for 8.945583 USDC. The exit toll of 3.6% stayed in the vault ([transaction](https://solscan.io/tx/4xvSMr87msQ6sYrq9Cu38dCsm1J4GhPmHv4gbTGD5BKSBEAbx4RNH1yyPx1D95K5HUobG6yBoqW4suVoD6JtB9L1)) | 2.394840 USDC | 0.001000 | 2,394.840 |
-| 14:33:36 | `zYxhh…` collected 0.000392 xUSDC of withheld tolls. 0.000263 were burned, for the other 0.000129 the vault paid 0.308934 USDC to the protocol's treasury. In the same transaction the key handed back 0.000311 xUSDC for 1.028557 USDC ([transaction](https://solscan.io/tx/y9bdwAaW947QmjxyocAVnDuEUUJV2LghRaiX5xwxRzzmmA5hiwxGXGUdHC9gPsF67DaQ91EqtU8SLYriEP6NFut)) | 1.057349 USDC | 0.000297 | 3,560.098 |
+| 14:33:36 | `zYxhh…` collected 0.000516 xUSDC of withheld tolls. 0.000263 were burned, for 0.000129 the vault paid 0.308934 USDC to the protocol's treasury, 0.000117 went to the account for the coin's own pool and 0.000007 to `zYxhh…` as a tip. In the same transaction the key handed back 0.000311 xUSDC for 1.028557 USDC ([transaction](https://solscan.io/tx/y9bdwAaW947QmjxyocAVnDuEUUJV2LghRaiX5xwxRzzmmA5hiwxGXGUdHC9gPsF67DaQ91EqtU8SLYriEP6NFut)) | 1.057349 USDC | 0.000297 | 3,560.098 |
+| 21:31:57 and 21:33:52 | The [keeper](#the-keeper) collected the 0.000050 xUSDC withheld since. 0.000027 were burned, for 0.000012 the vault paid 0.042721 USDC to the protocol's treasury, and 0.000011 went to the account for the coin's own pool ([first](https://solscan.io/tx/2WZx5Ui1bpXbEb7CoTzNPNr1KYvXMFSUFLthdGnQ7p1nqwZC8kQ4rRAHJSBzD8uoPbPWWdBRpEcfKWtPgX2irbLX), [second transaction](https://solscan.io/tx/4UzUg7AU1uR38CwGLauna5WBacTdYVVb3m3kYPcm5PaqP3MpSUFJG4mNEUPs71PnhJjkAkJ4VjCqwhMxpGuGpLdj)) | 1.014628 USDC | 0.000258 | 3,932.667 |
 
-The ratio rose both times, for whoever held. The one who paid the first time was the pool: nobody had moved its price range since 14 December, so the operator's own liquidity was sold at a price from before the burn. That is the difference between a holder and a liquidity provider.
+The ratio rose each time, for whoever held. The one who paid the first time was the pool: nobody had moved its price range since 14 December, so the operator's own liquidity was sold at a price from before the burn. That is the difference between a holder and a liquidity provider.
 
 ## The levers: tolls that move by themselves
 
@@ -92,22 +93,40 @@ The bounds in the source, lowest to highest:
 - **Not the router.** Its lever has been cranked, but no swap has gone through it: its own counter stands at 0.
 - **Not toroSOL.** Its transfer toll, 3% today, is set by hand with the operator's key `331n…`. No lever acts on it and it has no ceiling.
 
+## What becomes of a collected toll
+
+Not all of it is burned. First the protocol's part comes off (25% today; a lever of its own moves it, never above 50%), then a tip of at most 2.5% for whoever sent the crank, and at most 20% for the creator if the coin has one. Of what is left, 50% to 90% is burned, fixed when the coin is made, and the rest goes into the account for the coin's own Orca pool. A wrapped coin without a pool burns all that is left. The protocol's part of a launched coin buys toroSOL that is burned, and that of a coin made of toroSOL is burned as toroSOL; for the other wrapped coins the vault pays it out to the protocol's treasury. So far, up to 2026-12-26 02:15 UTC, as the program's own events say:
+
+| Coin | Collected | Burned | Share burned |
+|---|---|---|---|
+| stacc | 0.132428743 | 0.058827112 | 44.4% |
+| toroLST-ARpP | 0.086641877 | 0.038093248 | 44.0% |
+| toroLST-JAhq | 0.070932862 | 0.030430204 | 42.9% |
+| I057 | 0.006372680 | 0.004367366 | 68.5% |
+| xTORO `8sWL…` | 0.000271380 | 0.000183183 | 67.5% |
+| xSOL `BiFT…` | 0.000143628 | 0.000127115 | 88.5% |
+| xUSDC `6P4s…` | 0.001160 | 0.000629 | 54.2% |
+| toroUSDC, closed | 1.762187 | 1.309944 | 74.3% |
+| toro2USDC, closed | 0.963275 | 0.651985 | 67.7% |
+
+Nothing has been collected yet on the other four coins. The protocol's parts have burned 0.0282 toroSOL on top. toroSOL's own toll does not follow these rules: the operator's key collects it and its script decides, see [where the tolls went](https://github.com/staccDOTsol/torosol#where-the-tolls-went).
+
 ## The cap
 
 The worst a one-shot holder can still be charged for the way in and the way out: the ceilings of the tolls on that way. The line has to climb by that much after the entry. The climb before the entry is not the buyer's.
 
-- In the table above the first figure uses today's tolls, the second the ceilings, both for the way through the vault or the pool. The two xTORO coins include toroSOL's own 3% each way, which has no ceiling. For toroLST-JAhq the stake pool's tolls are in the hand of a plain wallet, `331n…`, so there is no ceiling to state.
+- In [the table of the nine coins](#the-nine-coins-that-run-on-it) the first figure uses today's tolls, the second the ceilings, both for the way through the vault or the pool. The two xTORO coins include toroSOL's own 3% each way, which has no ceiling. For toroLST-JAhq the stake pool's tolls are in the hand of a plain wallet, `331n…`, so there is no ceiling to state.
 - On a DEX the toll on transfers applies instead, on each move.
 - An extra toll meets a key from its third trade of a wrapped coin in one slot, or from its seventeenth in about a week (`SlotReferenceFee` in [`slot_reference_fee.rs`](crates/toro-common/src/slot_reference_fee.rs), at most 10%, switched off for xUSDC `6P4s…`). One way in and one way out does not meet it, so it is not part of the cap. So far it has collected nothing.
 
 ## The ways out
 
-**At once and in any size, for every coin named here that can be paid out.** The whole backing of a wrapped coin lies in its vault, that of I057, toroLST-JAhq, stacc and toroLST-ARpP in the reserve of their stake pool. None of it is staked, so there is nothing to wait for. (toroSOL is staked; [its ways out](https://github.com/staccDOTsol/torosol#the-ways-out) are on its own page.)
+**At once and in any size, for every coin named here that can be paid out.** The whole backing of a wrapped coin lies in its vault, that of I057, toroLST-JAhq, stacc and toroLST-ARpP in the reserve of their stake pool. None of it is staked, so there is no stake to wait for. One pause applies to the four coins on a stake pool and to the SOL way of the coins made of toroSOL: about every 26 hours, at an epoch change, the network pays out staking rewards for some 110 seconds, and until that is over the pool program takes no entry and pays no exit, on any site. (toroSOL is staked; [its ways out](https://github.com/staccDOTsol/torosol#the-ways-out) are on its own page.)
 
 - **Wrapped coins:** `unwrap` pays the ratio minus the exit toll. The toll stays in the vault, so everybody who stays is paid at a higher ratio, and the last holder to leave pays no exit toll at all. After every wrap and unwrap the program checks that the ratio has not fallen (`assert_floor_monotonic` in `wrap.rs`). Eleven unwraps have gone through, by five keys, the last two on 25 December as shown above.
 - **Launched coins:** Sanctum's stake pool program pays from the reserve.
 
-Below, the largest ordinary wallet of each coin leaves with everything it has. The site quoted these exits on 2026-12-25, and a mainnet node ran them without a signature between slots 485,938,781 and 485,939,868 (20:58 to 21:02 UTC). It paid the quoted amount each time, to the last digit. Nothing was sent. xUSDC `9XNZ…` is missing because nobody holds any.
+Below, the largest ordinary wallet of each coin leaves with everything it has. The site quoted these exits on 2026-12-25, and a mainnet node ran them without a signature between slots 485,938,781 and 485,939,868 (20:58 to 21:02 UTC). It paid the quoted amount each time, to the last digit. Nothing was sent. xUSDC `9XNZ…` is missing because nobody holds any. The site can turn what is paid out into SOL on the same way, at the price of the swap, which stands next to the button.
 
 | Coin | Handed in | Paid out | Charged |
 |---|---|---|---|
@@ -168,7 +187,7 @@ The living one in detail: program data [`5BB2Q8MtChtNcJVX89NNoy7nTZtUwi4DtvXUgDK
 
 ## What has run on it so far
 
-All 441 transactions of the living address from its deployment on 13 December to 25 December 2026, 14:33 UTC. The operator's keys `12Nqk…` and `331n…` signed 409 of them, eight other keys 32. Who owns those eight is not known. The list: `getSignaturesForAddress` for `62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP`. What the server keeper has sent since 19:01 UTC comes on top; until 21:08 UTC nobody else has sent anything.
+All 441 transactions of the living address from its deployment on 13 December to 25 December 2026, 14:33 UTC. The operator's keys `12Nqk…` and `331n…` signed 409 of them, eight other keys 32. Who owns those eight is not known. The list: `getSignaturesForAddress` for `62sN5ruWpmEssLxmfwgvEPpsE9oAcUAhJgtWeDdNahHP`. What the server keeper has sent since 19:01 UTC comes on top, 22 transactions up to 2026-12-26 02:15 UTC. Nobody else has sent anything in that time.
 
 | | Transactions | Signed by |
 |---|---|---|
